@@ -242,6 +242,8 @@ ok((await post("/login", {key: "AAAAAAAAAAAAAAAA"})).status === 403, "lost direc
 const e1 = await post("/login", {key: "EEEEEEEEEEEEEEEE"}); await settle();
 const eday = await post("/api", {s: e1.session, op: "day"});
 ok(eday.ok && eday.data.applications_v2.length === 1 && eday.data.news_v2[0].text.includes("report"), "company read also stores v2 applications + news");
+const elat = await post("/api", {s: e1.session, op: "latest"});
+ok(elat.ok && elat.day === eday.day && elat.data.company.ID === 800 && elat.source === "signin", "latest: newest collected day with its record");
 const edays = await post("/api", {s: e1.session, op: "days", days: [eday.day, "2001-01-01", "bad"]});
 ok(edays.ok && edays.days.length === 1 && edays.days[0].data.company.ID === 800 && edays.days[0].source === "signin", "days: full records for listed days only");
 calls = [];

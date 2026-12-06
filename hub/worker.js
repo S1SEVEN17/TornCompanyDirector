@@ -394,6 +394,8 @@ async function runDaily(env) {
 //   import {days:{YYYY-MM-DD: snapshot}}   (director) Company Console history; never overwrites a stored day;
 //                           at most IMPORT_MAX_DAYS per request -> {added, skipped, invalid}
 //   days {days:[...]}       (director) full records for up to 31 listed days - the script's History cache
+//   latest                  (director) the newest day the Hub COLLECTED (not imported) with its full record - what
+//                           every tab of the script shows
 //   reference               torn/companies (position stat requirements), cached a week on the Hub
 //   compositions {ids:[...]}   up to 8 rival companies' position counts, each cached a day on the Hub
 //   check {ids:[...]}       Hiring: up to 10 players' public profiles (name, level, age, last action, job,
@@ -495,13 +497,24 @@ async function doApi(env, ctx, req) {
       have.add(day);
     }
     if (writes.length) await env.DB.batch(writes);
-    const res = {at: Date.now(), added: writes.length, skipped, invalid};
+    // pre_skipped (first batch only): days the script left out because the Hub already had them - counted in the
+    // "Last import" line so it matches what the player was shown before importing.
+    const pre = b.first ? Math.max(0, Math.min(5000, Number(b.pre_skipped) || 0)) : 0;
+    const res = {at: Date.now(), added: writes.length, skipped: skipped + pre, invalid};
     // the last import, as shown under the Import button (batches of one import add up within 10 minutes)
     let prev = null; try { prev = u.last_import ? JSON.parse(u.last_import) : null; } catch (e) { prev = null; }
     const sum = b.first || !prev || Date.now() - prev.at > 10 * 60000 ? res
       : {at: res.at, added: prev.added + res.added, skipped: prev.skipped + res.skipped, invalid: prev.invalid + res.invalid};
     await env.DB.prepare("UPDATE users SET last_import = ? WHERE pid = ?").bind(JSON.stringify(sum), pid).run();
     return json({ok: true, added: res.added, skipped, invalid, total: sum});
+  }
+
+  if (op === "latest") {
+    const no = directorOnly(); if (no) return no;
+    const r = await env.DB.prepare("SELECT day, captured, source, data FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(u.company_id).first();
+    if (!r) return json({ok: true, day: null, data: null});
+    let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
+    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data});
   }
 
   // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
