@@ -30,6 +30,8 @@
 // ROUTES
 //   GET  /            a plain "it's running" line (no data)
 //   POST /login       {key}                 -> {ok, session, me}      sign in / refresh the stored key
+//   GET  /signin      a small sign-in page for a browser (posts to /login). Added Dec 6 2026 so collection
+//                     can start before the userscript exists; the script will sign in through /login itself.
 //   POST /api         {s: session, op, ...} -> JSON                   everything the script reads (see OPS)
 //   POST only for the script routes, so Torn PDA's PDA_httpPost works as well as GM_xmlhttpRequest.
 //
@@ -387,6 +389,54 @@ async function doApi(env, ctx, req) {
   return fail("Unknown request.", 400);
 }
 
+// =====================================================================================================
+// SIGN-IN PAGE (GET /signin) - one self-contained page, no external files. It says plainly what is stored and
+// how the key is used (Torn asks tools that keep a key to tell the player), posts the key to /login and shows
+// who Torn says they are. The session it gets back is not kept by this page - the userscript signs in itself.
+// =====================================================================================================
+const SIGNIN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Torn Company Director Hub</title>
+<style>
+body{margin:0;background:#17171b;color:#e8e8ea;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:460px;margin:0 auto;padding:24px 16px}
+h1{font-size:20px;margin:0 0 4px;color:#f0a020}
+p{margin:8px 0}.dim{color:#a6a6b0;font-size:12.5px}
+label{display:block;font-size:12.5px;color:#a6a6b0;margin:16px 0 4px}
+input{width:100%;box-sizing:border-box;height:44px;background:#0e0e12;border:1px solid #3a3a44;border-radius:8px;color:#e8e8ea;font:15px system-ui,sans-serif;padding:0 12px}
+button{margin-top:12px;width:100%;height:44px;border:none;border-radius:8px;background:#f0a020;color:#141418;font:700 15px system-ui,sans-serif;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+table{width:100%;border-collapse:collapse;margin:14px 0;font-size:12.5px}
+td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{color:#a6a6b0;width:38%}
+#out{margin-top:14px;padding:10px 12px;border-radius:8px;background:#0e0e12;border:1px solid #2a2a31;display:none}
+#out.ok{border-color:#4ade80}#out.bad{border-color:#f87171}
+</style></head><body><main>
+<h1>Torn Company Director Hub</h1>
+<p class="dim">Records your company once a day at 19:00 Torn time, whether or not you have Torn open.</p>
+<table>
+<tr><td>Data storage</td><td>Your API key, encrypted. Your company's daily record. The public list of companies of your type.</td></tr>
+<tr><td>Data sharing</td><td>Your company's record: only players of your company. The public company list: signed-in players with the same company type.</td></tr>
+<tr><td>Purpose of use</td><td>Daily company history and star-rating tracking.</td></tr>
+<tr><td>Key storage</td><td>Stored encrypted on this Hub, used only by its daily timer. Never shown again or sent anywhere but Torn. You can remove it at any time.</td></tr>
+<tr><td>Key access level</td><td>Limited Access (a director's company data needs it).</td></tr>
+</table>
+<form id="f"><label for="k">Torn API key</label>
+<input id="k" name="key" type="password" autocomplete="off" maxlength="16" required>
+<button id="b" type="submit">Sign in</button></form>
+<div id="out" role="status"></div>
+</main><script>
+const f=document.getElementById("f"),b=document.getElementById("b"),o=document.getElementById("out");
+const show=(t,ok)=>{o.textContent=t;o.className=ok?"ok":"bad";o.style.display="block"};
+f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;
+try{const r=await fetch("/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key:document.getElementById("k").value.trim()})});
+const d=await r.json();
+if(!d.ok)show(d.error||"Sign-in failed.",false);
+else{const m=d.me,c=m.company;document.getElementById("k").value="";
+show("Signed in as "+m.name+" ["+m.id+"]. "+(c?(m.director?"Director of ":"Employee of ")+c.name+". ":"No company on record. ")+
+(m.director?"Today's record is being collected now, and then every day at 19:00 Torn time.":"The Hub records a company through its director's key.")+
+(m.director&&m.key.level&&m.key.level<3?" This key is below Limited Access, so the company read will fail - sign in again with a Limited Access key.":""),true)}}
+catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});
+</script></body></html>`;
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -395,6 +445,8 @@ export default {
       if (!env.DB || !env.TCD_SECRET) return fail("The Hub isn't set up yet.", 503);
       if (url.pathname === "/login" && req.method === "POST") return await doLogin(env, ctx, req);
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
+      if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
       if (url.pathname === "/" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       return fail("Not found.", 404);
     } catch (e) {

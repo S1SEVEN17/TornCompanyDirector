@@ -133,6 +133,8 @@ Date.now = realNow;
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");
+const sp = await worker.fetch(new Request("https://hub.test/signin"), env, ctx); const spt = await sp.text();
+ok(sp.status === 200 && spt.includes('fetch("/login"') && spt.includes("Key storage") && !spt.includes("${"), "sign-in page served");
 ok((await worker.fetch(new Request("https://hub.test/api", {method: "OPTIONS"}), env, ctx)).status === 204, "CORS preflight");
 ok((await worker.fetch(new Request("https://hub.test/login", {method: "POST", body: "{}"}), {DB: env.DB}, ctx)).status === 503, "no secret = not set up");
 
