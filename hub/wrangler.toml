@@ -1,0 +1,15 @@
+# Torn Company Director Hub - deployed by .github/workflows/deploy.yml on every push that touches hub/.
+# The D1 database id is not kept here: the deploy looks the database up by name (creating it the first time)
+# and writes a deploy-only copy of this file with the id in it.
+name = "tcd-hub"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = true
+
+# The timer (UTC = Torn time). Torn's company report lands at 18:00 TCT; the user asked for one hour after it
+# "to ensure all company transactions have completed". The later entries are retries: a run only does what the
+# day is still missing, so they cost nothing when 19:00 went well.
+[triggers]
+crons = ["0,20,40 19 * * *", "0 21,23 * * *"]
+
+# Secret (put by the deploy from the repository secret of the same name): TCD_SECRET

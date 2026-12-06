@@ -1,0 +1,79 @@
+-- Torn Company Director Hub - D1 schema. Applied on every deploy (IF NOT EXISTS, so it never drops data).
+-- Columns are only ever ADDED here; a new column goes in as a separate "ALTER TABLE ... ADD COLUMN" line
+-- that the deploy tolerates failing when it already exists.
+
+-- One row per player who signed in. key_sealed = their Torn API key, AES-256-GCM encrypted with a key derived
+-- from the TCD_SECRET worker secret (base64url of iv + ciphertext). The plain key is never stored or logged.
+-- key_state: 'ok' | 'bad' (Torn refused it - the player has to sign in again) | 'none' (the player removed it).
+CREATE TABLE IF NOT EXISTS users (
+  pid          INTEGER PRIMARY KEY,
+  name         TEXT,
+  key_sealed   TEXT,
+  key_state    TEXT NOT NULL DEFAULT 'ok',
+  key_err      TEXT,
+  key_level    INTEGER,            -- Torn access level at sign-in (1 public, 2 minimal, 3 limited, 4 full)
+  company_id   INTEGER,
+  company_name TEXT,
+  company_type INTEGER,
+  director     INTEGER NOT NULL DEFAULT 0,
+  created      INTEGER,
+  last_login   INTEGER,
+  last_pull    INTEGER,            -- last successful own-company read (ms)
+  last_manual  INTEGER             -- last "pull now" asked from the script (ms) - rate limit
+);
+
+-- A director's own company, one row per Torn report day (see hubDay() in worker.js). `data` is Torn's whole
+-- answer for company/?selections=profile,detailed,employees,stock (JSON). The summary columns are copies, so
+-- history lists and charts never have to open the JSON. PRIVATE: only players of that company can read it.
+CREATE TABLE IF NOT EXISTS company_day (
+  company_id       INTEGER NOT NULL,
+  day              TEXT NOT NULL,          -- YYYY-MM-DD, the Torn report day
+  captured         INTEGER NOT NULL,       -- ms
+  by_pid           INTEGER,
+  rating           INTEGER,
+  weekly_income    INTEGER,
+  daily_income     INTEGER,
+  weekly_customers INTEGER,
+  daily_customers  INTEGER,
+  employees        INTEGER,
+  data             TEXT,
+  PRIMARY KEY (company_id, day)
+);
+
+-- The whole field of one company type on one report day: every company Torn's company search returns for that
+-- type (public data). SHARED: any signed-in player may read the field of their own company type.
+CREATE TABLE IF NOT EXISTS field_day (
+  type             INTEGER NOT NULL,
+  day              TEXT NOT NULL,
+  company_id       INTEGER NOT NULL,
+  name             TEXT,
+  rating           INTEGER,
+  weekly_income    INTEGER,
+  daily_income     INTEGER,
+  weekly_customers INTEGER,
+  daily_customers  INTEGER,
+  hired            INTEGER,
+  capacity         INTEGER,
+  PRIMARY KEY (type, day, company_id)
+);
+CREATE INDEX IF NOT EXISTS field_day_rating ON field_day (type, day, rating);
+
+-- One row per (type, day) capture: complete = 1 once every page was read. An incomplete capture is redone.
+CREATE TABLE IF NOT EXISTS field_run (
+  type      INTEGER NOT NULL,
+  day       TEXT NOT NULL,
+  captured  INTEGER,
+  companies INTEGER,
+  complete  INTEGER NOT NULL DEFAULT 0,
+  by_pid    INTEGER,
+  PRIMARY KEY (type, day)
+);
+
+-- What each timed run did (kept 60 days) - for "is the Hub collecting?" checks from the script.
+CREATE TABLE IF NOT EXISTS run_log (
+  id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  at   INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  ok   INTEGER NOT NULL,
+  note TEXT
+);
