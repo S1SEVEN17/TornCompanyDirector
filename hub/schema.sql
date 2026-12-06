@@ -4,6 +4,7 @@
 --   company_day.source   where the day came from: signin | timer | retry | pull | import
 --   users.pull_err, users.pull_err_at   the last failed company read (cleared by the next good one) - warning banner
 --   users.last_import    JSON {at, added, skipped, invalid} of the last Company Console import
+--   users.last_check     last Hiring check request (ms) - rate limit
 
 -- One row per player who signed in. key_sealed = their Torn API key, AES-256-GCM encrypted with a key derived
 -- from the TCD_SECRET worker secret (base64url of iv + ciphertext). The plain key is never stored or logged.
@@ -79,4 +80,12 @@ CREATE TABLE IF NOT EXISTS run_log (
   kind TEXT NOT NULL,
   ok   INTEGER NOT NULL,
   note TEXT
+);
+
+-- Small cache of Torn reads made for the script on request (added Dec 6 2026): k = "ref:<type>" (torn/companies
+-- reference for a company type, weekly) or "comp:<company id>" (a rival's position counts, daily). Public data only.
+CREATE TABLE IF NOT EXISTS kv (
+  k  TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  v  TEXT
 );

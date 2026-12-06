@@ -36,6 +36,7 @@ const KEYS = {
   BBBBBBBBBBBBBBBB: {pid: 222, name: "Rival", job: {job: "Director", company_id: 700, company_name: "Sentinel Group", company_type: 37}, level: 3},
   CCCCCCCCCCCCCCCC: {pid: 333, name: "Worker", job: {job: "Employee", position: "Guard", company_id: 105904, company_name: "FAFO LLC", company_type: 37}, level: 1},
   DDDDDDDDDDDDDDDD: {pid: 444, name: "Jobless", job: {job: "None", company_id: 0}, level: 1},
+  EEEEEEEEEEEEEEEE: {pid: 555, name: "Director5", job: {job: "Director", company_id: 800, company_name: "Late Co", company_type: 37}, level: 3},
 };
 let dead = new Set(), calls = [], fieldSize = 230, failSearchOnce = false;
 globalThis.fetch = async url => {
@@ -45,6 +46,13 @@ globalThis.fetch = async url => {
   const J = o => new Response(JSON.stringify(o));
   if (!who || dead.has(key)) return J({error: {code: 2, error: "Incorrect key"}});
   if (u.pathname === "/user/") return J({player_id: who.pid, name: who.name, job: who.job});
+  const um = /^\/user\/(\d+)$/.exec(u.pathname);
+  if (um) return um[1] === "404" ? J({error: {code: 6, error: "Incorrect ID"}}) : J({player_id: Number(um[1]), name: "P" + um[1], level: 12, age: 300, last_action: {timestamp: 1, status: "Offline"}, job: {job: "None"}, status: {state: "Okay"}, secret: "not passed on"});
+  if (u.pathname === "/v2/company/applications") return J({applications: [{user: {id: 9, name: "Applicant"}, status: "active"}]});
+  if (u.pathname === "/v2/company/news") return J({news: [{id: "n1", text: "Saturday report: We had a total of 73 customers and made a gross income of $78,300,000.", timestamp: 1}]});
+  if (u.pathname === "/v2/torn/companies") return J({companies: [{id: 37, name: "Private Security Firm", positions: [{name: "Guard", working_stats: {required: {manual_labor: 1000, intelligence: 0, endurance: 2000}}}]}]});
+  const cm = /^\/v2\/company\/(\d+)\/employees$/.exec(u.pathname);
+  if (cm) return J({employees: [{id: 1, position: {name: "Guard"}}, {id: 2, position: {name: "Guard"}}, {id: 3, position: {name: "Trainer"}}]});
   if (u.pathname === "/key/") return J({access_level: who.level});
   if (u.pathname === "/company/") {
     if (who.job.job !== "Director") return J({error: {code: 7, error: "Incorrect ID-entity relation"}});
@@ -229,6 +237,25 @@ ok(lost.director === 0 && lost.key_sealed === null && lost.key_state === "none",
 ok((await post("/api", {s: a3.session, op: "me"})).status === 401, "lost director role: signed out everywhere");
 ok(keptDays >= 1 && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 105904")[0].c === keptDays, "lost director role: company days kept");
 ok((await post("/login", {key: "AAAAAAAAAAAAAAAA"})).status === 403, "lost director role: can't sign in again");
+
+// 7e. what the script reads besides its own days
+const e1 = await post("/login", {key: "EEEEEEEEEEEEEEEE"}); await settle();
+const eday = await post("/api", {s: e1.session, op: "day"});
+ok(eday.ok && eday.data.applications_v2.length === 1 && eday.data.news_v2[0].text.includes("report"), "company read also stores v2 applications + news");
+const edays = await post("/api", {s: e1.session, op: "days", days: [eday.day, "2001-01-01", "bad"]});
+ok(edays.ok && edays.days.length === 1 && edays.days[0].data.company.ID === 800 && edays.days[0].source === "signin", "days: full records for listed days only");
+calls = [];
+const ref1 = await post("/api", {s: e1.session, op: "reference"}), ref2 = await post("/api", {s: e1.session, op: "reference"});
+ok(ref1.ok && ref1.data.companies[0].positions[0].name === "Guard" && ref2.ok && calls.filter(c => c.startsWith("/v2/torn/companies")).length === 1, "reference: read once, then cached");
+calls = [];
+const cp1 = await post("/api", {s: e1.session, op: "compositions", ids: [1001, 1002, "x", 1001]}), cp2 = await post("/api", {s: e1.session, op: "compositions", ids: [1001]});
+ok(cp1.ok && cp1.rosters[1001].count === 3 && cp1.rosters[1001].comp.Guard === 2 && Object.keys(cp1.rosters).length === 2 && calls.length === 2 && cp2.rosters[1002] === undefined && cp2.rosters[1001].count === 3, "compositions: position counts, cached a day (" + calls.length + " calls)");
+const ck1 = await post("/api", {s: e1.session, op: "check", ids: [123, 404, 125]});
+ok(ck1.ok && ck1.players[123].name === "P123" && ck1.players[123].level === 12 && ck1.players[404].error === 6 && !JSON.stringify(ck1).includes("not passed on"), "check: public profile fields only, not-found marked");
+const ck2 = await post("/api", {s: e1.session, op: "check", ids: [126]});
+ok(ck2.status === 429 && ck2.retry_in > 0, "check: one request per 10 s");
+const many = Array.from({length: 15}, (_, i) => 200 + i); env.DB._db.prepare("UPDATE users SET last_check = NULL WHERE pid = 555").run();
+ok(Object.keys((await post("/api", {s: e1.session, op: "check", ids: many})).players).length === 10, "check: at most 10 players per request");
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);

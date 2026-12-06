@@ -23,7 +23,13 @@
 //   - Keys are stored encrypted (AES-256-GCM, key derived from the TCD_SECRET secret), never logged, never sent
 //     back to any browser. A player can remove theirs at any time (op "forget").
 //   - Every Torn call carries comment=TornCompanyDirector.
-//   - Per director per day: ONE call (company profile+detailed+employees+stock in one request).
+//   - Per director per day: THREE calls - v1 company profile+detailed+employees+stock in one request, then v2
+//     company/applications and v2 company/news (the script's Hiring and History tabs need them; added Dec 6 2026
+//     when the script was built to show only Hub snapshots).
+//   - Asked for by the script, cached and rate-limited here (the device never calls Torn and never holds the key):
+//     torn/companies position requirements (once a week per company type), rival rosters for the Roster benchmark
+//     (once a day per rival, at most 8 per request) and Hiring player checks (at most 10 players per request, one
+//     request per 10 seconds per director = at most 60 reads a minute).
 //   - Per company type per day: one company-search call per 100 companies, made with ONE player's key.
 //   - Work that is already done for the day is never repeated, so the retry runs cost nothing when all is well.
 //
@@ -73,6 +79,11 @@ const IMPORT_MAX_DAYS = 60;       // days per import request (the script sends b
 const IMPORT_MAX_DAY_BYTES = 200000;   // one imported day's JSON at most
 const BODY_MAX = 1000000;         // request size limit (an import batch is the biggest request)
 // where a stored day came from (company_day.source) - shown next to each day in the script and on the account page
+const REF_TTL = 7 * 864e5;        // torn/companies reference data: re-read weekly
+const COMP_TTL = 864e5;           // a rival's roster: re-read daily
+const COMP_MAX = 8;               // rivals per compositions request (the Console compared the 8 closest above)
+const CHECK_MAX = 10;             // players per Hiring check request
+const CHECK_GAP_MS = 10000;       // one check request per 10 s per director
 const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Pull Data", import: "imported from Company Console"};
 
 const enc = new TextEncoder();
@@ -263,6 +274,13 @@ async function pullCompany(env, u, force, source) {
     await pullFailed(env, u, why);
     return "fail: " + (e.code ? "Torn " + e.code : e.message);
   }
+  // v2 applications + news (non-fatal: the day is still stored without them). The script turns this raw answer into
+  // the same shape the Company Console built from Torn, so every tab reads it unchanged.
+  try { await sleep(TORN_GAP_MS); const a = await torn(`https://api.torn.com/v2/company/applications?key=${encodeURIComponent(key)}`); d.applications_v2 = Array.isArray(a && a.applications) ? a.applications : []; }
+  catch (e) { d.applications_v2 = null; }
+  try { await sleep(TORN_GAP_MS); const n = await torn(`https://api.torn.com/v2/company/news?striptags=true&limit=100&sort=DESC&cat=all&key=${encodeURIComponent(key)}`);
+    const list = n && (n.news || n.company_news); d.news_v2 = Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map(k => Object.assign({id: k}, list[k])) : null; }
+  catch (e) { d.news_v2 = null; }
   const c = d.company || {};
   const cid = num(c.ID) || u.company_id;
   await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source)
@@ -375,6 +393,11 @@ async function runDaily(env) {
 //   export                  (director) every stored day with its full record - "Download my data"
 //   import {days:{YYYY-MM-DD: snapshot}}   (director) Company Console history; never overwrites a stored day;
 //                           at most IMPORT_MAX_DAYS per request -> {added, skipped, invalid}
+//   days {days:[...]}       (director) full records for up to 31 listed days - the script's History cache
+//   reference               torn/companies (position stat requirements), cached a week on the Hub
+//   compositions {ids:[...]}   up to 8 rival companies' position counts, each cached a day on the Hub
+//   check {ids:[...]}       Hiring: up to 10 players' public profiles (name, level, age, last action, job,
+//                           status); one request per 10 s
 //   field {day}             the field of my company type on a day (default: latest complete capture)
 //   field_days              which days the field was captured
 //   stars {weeks}           per captured Sunday (default 8, max 52) + the latest day: for each rating, how many
@@ -479,6 +502,90 @@ async function doApi(env, ctx, req) {
       : {at: res.at, added: prev.added + res.added, skipped: prev.skipped + res.skipped, invalid: prev.invalid + res.invalid};
     await env.DB.prepare("UPDATE users SET last_import = ? WHERE pid = ?").bind(JSON.stringify(sum), pid).run();
     return json({ok: true, added: res.added, skipped, invalid, total: sum});
+  }
+
+  // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
+  // doesn't have yet (or whose `captured` changed, e.g. after Pull Data).
+  if (op === "days") {
+    const no = directorOnly(); if (no) return no;
+    const want = Array.isArray(b.days) ? b.days.filter(x => /^\d{4}-\d{2}-\d{2}$/.test(String(x))).slice(0, 31) : [];
+    const out = [];
+    for (const day of want) {
+      const r = await env.DB.prepare("SELECT day, captured, source, data FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
+      if (!r) continue;
+      let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
+      out.push({day: r.day, captured: r.captured, source: r.source, data});
+    }
+    return json({ok: true, days: out});
+  }
+
+  // Reads made with the director's stored key on the script's behalf. A key Torn refuses is retired as usual.
+  const withKey = async () => {
+    if (u.key_state !== "ok" || !u.key_sealed) return null;
+    try { return await openKey(env, u.key_sealed); } catch (e) { return null; }
+  };
+  const tornFail = async e => { await keyFailed(env, u, e); return fail(e.code ? "Torn said: " + e.message : "Couldn't reach Torn just now.", e.code ? 502 : 504, {torn_code: e.code || null}); };
+
+  // POSITION REQUIREMENTS (torn/companies) - public reference data, one read a week for everyone.
+  if (op === "reference") {
+    const hit = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'ref:all'").first();
+    if (hit && Date.now() - hit.at < REF_TTL && !b.force) return json({ok: true, at: hit.at, data: JSON.parse(hit.v)});
+    const key = await withKey(); if (!key) return hit ? json({ok: true, at: hit.at, data: JSON.parse(hit.v), stale: true}) : fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+    let d; try { d = await torn(`https://api.torn.com/v2/torn/companies?key=${encodeURIComponent(key)}`); }
+    catch (e) { if (hit) return json({ok: true, at: hit.at, data: JSON.parse(hit.v), stale: true}); return tornFail(e); }
+    await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('ref:all', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(Date.now(), JSON.stringify(d)).run();
+    return json({ok: true, at: Date.now(), data: d});
+  }
+
+  // RIVAL ROSTERS for the Roster benchmark: per company, how many employees hold each position (Torn v2
+  // company/<id>/employees - the same read the Company Console made). Cached a day per company on the Hub.
+  if (op === "compositions") {
+    const ids = Array.isArray(b.ids) ? [...new Set(b.ids.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, COMP_MAX) : [];
+    const out = {}; let key = null, fresh = 0;
+    for (const id of ids) {
+      const hit = await env.DB.prepare("SELECT at, v FROM kv WHERE k = ?").bind("comp:" + id).first();
+      if (hit && Date.now() - hit.at < COMP_TTL) { out[id] = JSON.parse(hit.v); continue; }
+      if (key === null) key = (await withKey()) || "";
+      if (!key) { out[id] = hit ? JSON.parse(hit.v) : null; continue; }
+      if (fresh++) await sleep(TORN_GAP_MS);
+      try {
+        const r = await torn(`https://api.torn.com/v2/company/${id}/employees?striptags=true&key=${encodeURIComponent(key)}`);
+        const list = r && (r.employees || r.company_employees);
+        const arr = Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map(k => list[k]) : [];
+        const comp = {};
+        arr.forEach(e => { const pos = (e.position && e.position.name) || e.position || ""; if (pos) comp[pos] = (comp[pos] || 0) + 1; });
+        const v = {count: arr.length, comp};
+        await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind("comp:" + id, Date.now(), JSON.stringify(v)).run();
+        out[id] = v;
+      } catch (e) {
+        if (await keyFailed(env, u, e)) return fail("Torn refused your stored key - sign in again.", 409, {signin: true});
+        if (e.code === 5) { out[id] = hit ? JSON.parse(hit.v) : null; key = ""; continue; }   // too many requests: stop reading, use what's cached
+        out[id] = hit ? JSON.parse(hit.v) : null;
+      }
+    }
+    return json({ok: true, rosters: out});
+  }
+
+  // HIRING CHECKS: public profiles of up to CHECK_MAX players per request, one request per CHECK_GAP_MS.
+  if (op === "check") {
+    const ids = Array.isArray(b.ids) ? [...new Set(b.ids.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, CHECK_MAX) : [];
+    if (!ids.length) return fail("Which players?", 400);
+    if (u.last_check && Date.now() - u.last_check < CHECK_GAP_MS) return fail("Checking too quickly.", 429, {retry_in: CHECK_GAP_MS - (Date.now() - u.last_check)});
+    const key = await withKey(); if (!key) return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+    await env.DB.prepare("UPDATE users SET last_check = ? WHERE pid = ?").bind(Date.now(), pid).run();
+    const out = {};
+    for (let i = 0; i < ids.length; i++) {
+      if (i) await sleep(TORN_GAP_MS);
+      try {
+        const d = await torn(`https://api.torn.com/user/${ids[i]}?selections=profile&key=${encodeURIComponent(key)}`);
+        out[ids[i]] = {name: d.name, level: d.level, age: d.age, last_action: d.last_action || null, job: d.job || null, status: d.status || null};
+      } catch (e) {
+        if (await keyFailed(env, u, e)) return json({ok: false, error: "Torn refused your stored key - sign in again.", signin: true, players: out}, 409);
+        if (e.code === 5) return json({ok: true, players: out, stopped: "too many requests"});
+        out[ids[i]] = {error: e.code || "failed"};
+      }
+    }
+    return json({ok: true, players: out});
   }
 
   if (op === "day") {
