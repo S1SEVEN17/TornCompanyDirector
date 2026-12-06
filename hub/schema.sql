@@ -1,6 +1,9 @@
 -- Torn Company Director Hub - D1 schema. Applied on every deploy (IF NOT EXISTS, so it never drops data).
--- Columns are only ever ADDED here; a new column goes in as a separate "ALTER TABLE ... ADD COLUMN" line
--- that the deploy tolerates failing when it already exists.
+-- Columns are only ever ADDED: a new column goes in alter.sql as an "ALTER TABLE ... ADD COLUMN" line, which the
+-- deploy runs one at a time and tolerates failing when the column already exists. Columns added that way so far:
+--   company_day.source   where the day came from: signin | timer | retry | pull | import
+--   users.pull_err, users.pull_err_at   the last failed company read (cleared by the next good one) - warning banner
+--   users.last_import    JSON {at, added, skipped, invalid} of the last Company Console import
 
 -- One row per player who signed in. key_sealed = their Torn API key, AES-256-GCM encrypted with a key derived
 -- from the TCD_SECRET worker secret (base64url of iv + ciphertext). The plain key is never stored or logged.

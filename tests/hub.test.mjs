@@ -11,6 +11,10 @@ const worker = (await import(path.join(here, "../hub/worker.js"))).default;
 function d1() {
   const db = new DatabaseSync(":memory:");
   db.exec(readFileSync(path.join(here, "../hub/schema.sql"), "utf8"));
+  // the columns added later, applied the way the deploy does (one at a time; twice to prove re-running is harmless)
+  for (let i = 0; i < 2; i++) readFileSync(path.join(here, "../hub/alter.sql"), "utf8").split("\n").filter(l => l.startsWith("ALTER")).forEach(l => {
+    try { db.exec(l); } catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
+  });
   const fix = v => (v === undefined ? null : typeof v === "boolean" ? (v ? 1 : 0) : v);
   const prep = sql => {
     // D1 allows ?1 ?2 numbered parameters reused; node:sqlite does too.
@@ -76,6 +80,7 @@ ok(!JSON.stringify(a).includes("AAAAAAAAAAAAAAAA"), "key is not echoed back");
 const stored = q("SELECT key_sealed FROM users WHERE pid = 974757")[0].key_sealed;
 ok(stored && !stored.includes("AAAAAAAA"), "key stored sealed, not plain");
 ok(q("SELECT COUNT(*) c FROM company_day")[0].c === 1, "sign-in collects the company at once");
+ok(q("SELECT source FROM company_day")[0].source === "signin", "sign-in day tagged source signin");
 ok(q("SELECT companies, complete FROM field_run")[0].companies === 230, "sign-in collects the field (3 pages, 230 companies)");
 ok(q("SELECT COUNT(*) c FROM field_day")[0].c === 230, "field rows written");
 
@@ -99,7 +104,38 @@ ok(c.ok && !c.me.director && c.me.company.id === 105904, "employee signs in, not
 ok(d.ok && d.me.company === null, "jobless player signs in with no company");
 // privacy: each director sees only their own company; the employee sees their company's
 const ha = await post("/api", {s: a.session, op: "history"}), hb = await post("/api", {s: b.session, op: "history"}), hd = await post("/api", {s: d.session, op: "history"});
-ok(ha.company === 105904 && hb.company === 700 && ha.days.length === 1 && hd.days.length === 0, "history is per company");
+ok(ha.company === 105904 && hb.company === 700 && ha.days.length === 1 && hd.status === 403, "history is per company (jobless: none)");
+ok((await post("/api", {s: c.session, op: "history"})).status === 403, "directors only: an employee can't read the company's days");
+ok((await post("/api", {s: c.session, op: "day"})).status === 403 && (await post("/api", {s: c.session, op: "export"})).status === 403, "directors only: day + export refused to an employee");
+const cdata = await post("/api", {s: c.session, op: "data"});
+ok(cdata.ok && cdata.director_only && cdata.days.length === 0 && cdata.field.companies === 230, "employee's data view: no stored days, shared field still visible");
+const cme = await post("/api", {s: c.session, op: "me"});
+ok(cme.ok && cme.today_captured === null && cme.warning === null, "employee's me: no company record, no warning");
+// import (Company Console history)
+const snap = (dd, extra) => Object.assign({ts: Date.parse(dd + "T18:30:00Z"), reportTs: Date.parse(dd + "T18:07:00Z") / 1000, locked: true, rating: 7, weeklyIncome: 500000000,
+  dailyIncome: 70000000, weeklyCustomers: 470, dailyCustomers: 70, employees: 6, emp: [{id: 1, name: "Harlan", position: "Guard", total: 120}], stock: []}, extra || {});
+const today0 = me.day, y1 = new Date(Date.parse(today0 + "T12:00:00Z") - 864e5).toISOString().slice(0, 10), y2 = new Date(Date.parse(today0 + "T12:00:00Z") - 2 * 864e5).toISOString().slice(0, 10);
+const fut = new Date(Date.parse(today0 + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
+ok((await post("/api", {s: c.session, op: "import", days: {[y1]: snap(y1)}})).status === 403, "import: employee refused");
+const before0 = q("SELECT data FROM company_day WHERE company_id = 105904 AND day = ?", today0)[0].data;
+const im = await post("/api", {s: a.session, op: "import", first: true, days: {[today0]: snap(today0), [y1]: snap(y1), [y2]: snap(y2), "2026-13-99x": snap(y1), [fut]: snap(fut), "2026-01-04": snap("2026-01-04", {weekly: true})}});
+ok(im.ok && im.added === 2 && im.skipped === 1 && im.invalid === 3, "import: 2 added, today's collected day skipped, 3 unusable (" + JSON.stringify(im) + ")");
+ok(q("SELECT data FROM company_day WHERE company_id = 105904 AND day = ?", today0)[0].data === before0, "import never overwrites a collected day");
+const irow = q("SELECT source, rating, weekly_income, captured, data FROM company_day WHERE company_id = 105904 AND day = ?", y1)[0];
+ok(irow.source === "import" && irow.rating === 7 && irow.weekly_income === 500000000 && irow.captured === Date.parse(y1 + "T18:07:00Z") && JSON.parse(irow.data).console.emp[0].name === "Harlan", "imported day stored with summary columns + console snapshot");
+const im2 = await post("/api", {s: a.session, op: "import", days: {[y1]: snap(y1)}});
+ok(im2.ok && im2.added === 0 && im2.skipped === 1 && im2.total.added === 2 && im2.total.skipped === 2, "import again: skipped, running total kept for the batch");
+const big = {}; for (let i = 0; i < 61; i++) big["2025-01-" + String(i).padStart(2, "0")] = snap(y1);
+ok((await post("/api", {s: a.session, op: "import", days: big})).status === 400, "import: more than 60 days per request refused");
+const hist = await post("/api", {s: a.session, op: "history"});
+ok(hist.days.length === 3 && hist.days.some(x => x.source === "import") && hist.days.some(x => x.source === "signin"), "history lists imported + collected days with their source");
+const iday = await post("/api", {s: a.session, op: "day", day: y1});
+ok(iday.ok && iday.data.console && iday.data.console.rating === 7, "day returns an imported day's console snapshot");
+const ex = await post("/api", {s: a.session, op: "export"});
+ok(ex.ok && ex.days.length === 3 && ex.days[0].day === y2 && ex.days.every(x => x.data && typeof x.data === "object") && ex.company.id === 105904 && !JSON.stringify(ex).includes("AAAAAAAAAAAAAAAA"), "export: every day with its full record, oldest first, no key");
+const ad = await post("/api", {s: a.session, op: "data"});
+ok(ad.imported === 2 && ad.days.length === 3 && (await post("/api", {s: a.session, op: "me"})).me.last_import.added === 2, "data + me report the import");
+await post("/api", {s: a.session, op: "delete_day", day: y1}); await post("/api", {s: a.session, op: "delete_day", day: y2});
 const day = await post("/api", {s: b.session, op: "day"});
 ok(day.ok && day.data.company.ID === 700, "day returns the caller's own company only");
 const fld = await post("/api", {s: c.session, op: "field"});
@@ -116,16 +152,22 @@ dead.add("AAAAAAAAAAAAAAAA"); failSearchOnce = true; calls = [];
 await worker.scheduled({}, env, ctx); await settle();
 ok(q("SELECT key_state FROM users WHERE pid = 974757")[0].key_state === "bad", "refused key marked bad");
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 2, "other company still collected next day");
+ok(["timer", "retry"].includes(q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source), "timed run tags its day timer/retry");
 ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 1, "field not marked complete after a 429");
 await worker.scheduled({}, env, ctx); await settle();
 ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 2, "retry run completes the field");
 const me2 = await post("/api", {s: a.session, op: "me"});
 ok(me2.me.key.state === "bad", "player is told their key stopped working");
+ok(me2.warning && me2.warning.kind === "key", "collection warning: key refused");
 ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refused with a bad key");
 
 // 7. pull limit + forget
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
-ok(p1.ok && p1.result.company === "have" && p2.status === 429, "pull: nothing to do, then rate limited");
+ok(p1.ok && p1.result.company === "have" && p2.status === 429 && p2.retry_in > 0, "pull: nothing to do, then rate limited");
+ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Pull Data is available again");
+env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 222").run();
+const pf = await post("/api", {s: b.session, op: "pull", force: true});
+ok(pf.ok && pf.result.company === "done" && q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source === "pull", "Pull Data (force) re-reads today, source pull");
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
 const dsum = await post("/api", {s: b.session, op: "data"});
 ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 230, "data: stored days + shared field summary");
@@ -141,6 +183,7 @@ const home0 = await worker.fetch(new Request("https://hub.test/"), env, ctx);
 ok(home0.status === 302 && home0.headers.get("Location") === "/signin", "/ without a pass goes to sign-in");
 const home1 = await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: ck}}), env, ctx); const homeT = await home1.text();
 ok(home1.status === 200 && homeT.includes("Logged in as") && homeT.includes("logout_delete") && !homeT.includes("${"), "/ with a pass serves the account page");
+ok(homeT.includes("Download my data") && homeT.includes("Pull Data") && homeT.includes("Collection problem"), "account page has Download my data, Pull Data and the warning line");
 const viaCookie = await (await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "me"})}), env, ctx)).json();
 ok(viaCookie.ok && viaCookie.me.id === 222, "/api accepts the pass cookie");
 // signout (Logout - Continue Collection): cookie cleared, key kept, session still good elsewhere
@@ -162,6 +205,24 @@ ok((await post("/api", {s: b2.session, op: "data"})).days.length >= 2, "signing 
 await post("/api", {s: b2.session, op: "logout_delete", confirm: "DELETE"});
 ok(q("SELECT key_sealed, key_state FROM users WHERE pid = 222")[0].key_sealed === null && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 0, "logout_delete removes the key and the company's days");
 ok(q("SELECT COUNT(*) c FROM field_day")[0].c > 0, "the shared field is not deleted");
+Date.now = realNow;
+
+// 7c. collection warning: nothing before 19:00, "failed" after a failed read, "missing" after the last retry
+dead.delete("AAAAAAAAAAAAAAAA");
+const a3 = await post("/login", {key: "AAAAAAAAAAAAAAAA"}); await settle();
+const rday = (await post("/api", {s: a3.session, op: "me"})).day;
+env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 105904").run();
+const at = (hh, mm) => Date.parse(rday + "T" + hh + ":" + mm + ":00Z");
+Date.now = () => at("18", "30");
+ok((await post("/api", {s: a3.session, op: "me"})).warning === null, "warning: none before the 19:00 run");
+env.DB._db.prepare("UPDATE users SET pull_err = 'Torn 5: Too many requests', pull_err_at = ? WHERE pid = 974757").run(at("19", "00"));
+Date.now = () => at("19", "30");
+const w1 = (await post("/api", {s: a3.session, op: "me"})).warning;
+ok(w1 && w1.kind === "failed" && w1.text.includes("Too many requests"), "warning: today's read failed");
+env.DB._db.prepare("UPDATE users SET pull_err = NULL, pull_err_at = NULL WHERE pid = 974757").run();
+Date.now = () => at("23", "30");
+const w2 = (await post("/api", {s: a3.session, op: "me"})).warning;
+ok(w2 && w2.kind === "missing", "warning: still missing after the last retry");
 Date.now = realNow;
 
 // 8. misc

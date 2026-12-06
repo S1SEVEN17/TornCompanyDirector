@@ -53,6 +53,14 @@ jobs:
           else
             echo "::error::Database schema not applied"; grep -iE "error|auth|permission" "$RUNNER_TEMP/d1.log" | sed -E 's#[^ ]*/[^ ]*#<path>#g' | head -5; exit 1
           fi
+          # columns added later (alter.sql): one statement at a time; "duplicate column" just means it is already there
+          added=0
+          while IFS= read -r stmt; do
+            case "$stmt" in ALTER*) ;; *) continue ;; esac
+            if npx wrangler d1 execute tcd-hub --remote --command="$stmt" -y -c wrangler.deploy.toml > "$RUNNER_TEMP/alter.log" 2>&1; then added=$((added+1))
+            elif ! grep -qi "duplicate column" "$RUNNER_TEMP/alter.log"; then echo "::error::A database column could not be added"; exit 1; fi
+          done < alter.sql
+          echo "Database columns: $added added"
           if npx wrangler deploy -c wrangler.deploy.toml > "$RUNNER_TEMP/deploy.log" 2>&1; then
             echo "Worker: deployed"
           else

@@ -39,6 +39,21 @@
 //
 // SETTINGS: binding DB (D1), secret TCD_SECRET (any long random text; changing it signs everyone out AND makes
 // the stored keys unreadable - players then just sign in again).
+//
+// LATER DECISIONS (user, Dec 6 2026, before the script was built):
+//   - "Add an import button onto the new script." -> op "import": the script reads the Company Console's history
+//     (its Firebase cloud copy, or an Export JSON file) and sends it here in batches. Days already stored are never
+//     overwritten; imported days are tagged source = "import".
+//   - Collection warning banner (script + this page) and "add an option to run another data pull as well. 'Pull
+//     Data' button" -> op "me" returns `warning`; op "pull" with force:true re-reads the company now (10-min limit).
+//   - "Download my data" -> op "export" (one JSON of every stored day).
+//   - Who can read a company's stored days: "Directors only." -> history / day / data days / export / import /
+//     delete are the director's alone. Employees still sign in and see the shared field of their company type.
+//   - Weekly income "always rolls over for 7 days total. However, that weekly income is checked on Sundays and the
+//     star ranking goes up or down based on it compared to other companies weekly income." -> op "stars" works from
+//     the Sunday field captures.
+//   - The script shows ONLY Hub snapshots (no live Torn calls from the device); its "Refresh Hub" button re-reads
+//     the Hub with a cooldown kept in the script.
 // =====================================================================================================
 
 const API_COMMENT = "TornCompanyDirector";
@@ -48,6 +63,12 @@ const MAX_PAGES = 40;             // safety cap: 4,000 companies of one type
 const TORN_GAP_MS = 350;          // pause between Torn calls made with the same key
 const MANUAL_GAP_MS = 10 * 60 * 1000;   // "pull now" from the script: once per 10 minutes per player
 const REPORT_HOUR = 18;           // Torn's daily company report (TCT = UTC)
+const RUN_HOUR = 19;              // the timed run (wrangler.toml); the last retry is 23:00
+const IMPORT_MAX_DAYS = 60;       // days per import request (the script sends bigger histories in batches)
+const IMPORT_MAX_DAY_BYTES = 200000;   // one imported day's JSON at most
+const BODY_MAX = 1000000;         // request size limit (an import batch is the biggest request)
+// where a stored day came from (company_day.source) - shown next to each day in the script and on the account page
+const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Pull Data", import: "imported from Company Console"};
 
 const enc = new TextEncoder();
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -129,7 +150,7 @@ const json = (obj, status, extra) => new Response(JSON.stringify(obj), {status: 
 const fail = (msg, status, extra) => json({ok: false, error: msg, ...(extra || {})}, status || 400);
 async function body(req) {
   const t = await req.text();
-  if (t.length > 200000) throw new Error("request too large");
+  if (t.length > BODY_MAX) throw new Error("request too large");
   try { return JSON.parse(t || "{}"); } catch (e) { throw new Error("request is not JSON"); }
 }
 async function log(env, kind, ok, note) {
@@ -143,7 +164,28 @@ const publicUser = u => ({
   company: u.company_id ? {id: u.company_id, name: u.company_name, type: u.company_type} : null,
   key: {state: u.key_state, level: u.key_level, error: u.key_err || null},
   last_pull: u.last_pull || null, since: u.created || null,
+  last_import: (() => { try { return u.last_import ? JSON.parse(u.last_import) : null; } catch (e) { return null; } })(),
 });
+
+// COLLECTION WARNING (user, Dec 6 2026: approved "If a timed run fails ... show a red line at the top of the script
+// and on the Hub, instead of a day just quietly going missing"). One line or null, for the signed-in player only.
+//   - Torn refused the stored key                          -> collection is paused until they sign in again
+//   - a director's key is below Limited Access             -> the company can't be read
+//   - today's company read failed (after 19:00 TCT)        -> what went wrong; the retries are listed
+//   - today's record still missing after the last retry    -> suggest Pull Data
+// Before 19:00 TCT on a report day nothing is expected yet, so nothing is reported.
+function warningFor(u, todayCaptured, now) {
+  now = now || Date.now();
+  if (u.key_state === "bad") return {kind: "key", text: "Torn refused your stored key" + (u.key_err ? " (" + u.key_err + ")" : "") + ". Collection is paused until you sign in again with a working key."};
+  if (!u.director || !u.company_id || u.key_state !== "ok") return null;
+  if (u.key_level && u.key_level < 3) return {kind: "level", text: "Your stored key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."};
+  if (todayCaptured) return null;
+  const runAt = Date.parse(hubDay(now) + "T" + String(RUN_HOUR).padStart(2, "0") + ":00:00Z");
+  if (now < runAt) return null;
+  if (u.pull_err && u.pull_err_at >= runAt) return {kind: "failed", text: "Today's collection failed (" + u.pull_err + "). The Hub retries at 19:20, 19:40, 21:00 and 23:00 TCT, or use Pull Data."};
+  if (now > runAt + (4 * 60 + 10) * 60000) return {kind: "missing", text: "Today's record is still missing after every retry. Use Pull Data to try again."};
+  return null;
+}
 
 // =====================================================================================================
 // SIGN IN - {key}. The key is checked with Torn (who is this, which company, are they its director), then stored
@@ -172,7 +214,7 @@ async function doLogin(env, ctx, req) {
           cid, cid ? String(job.company_name || "") : null, cid ? num(job.company_type) : null, director ? 1 : 0, now).run();
   const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
   // start collecting straight away instead of waiting for 19:00 (only what today is still missing)
-  ctx.waitUntil(collectFor(env, u).catch(() => {}));
+  ctx.waitUntil(collectFor(env, u, false, "signin").catch(() => {}));
   const session = await makeSession(env, pid);
   return json({ok: true, session, me: publicUser(u), day: hubDay()}, 200, {"Set-Cookie": setCookie(session, SESSION_DAYS * 86400)});
 }
@@ -187,33 +229,41 @@ async function keyFailed(env, u, e) {
   return true;
 }
 
+// A failed company read is remembered (users.pull_err / pull_err_at) for the collection warning; a good one clears it.
+async function pullFailed(env, u, why) {
+  await env.DB.prepare("UPDATE users SET pull_err = ?, pull_err_at = ? WHERE pid = ?").bind(String(why).slice(0, 200), Date.now(), u.pid).run();
+}
+
 // One director's own company for today's report day. Returns "done" | "have" | "skip" | "fail: …".
-async function pullCompany(env, u, force) {
+// source = where the day came from (see SOURCES): signin | timer | retry | pull.
+async function pullCompany(env, u, force, source) {
   if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
   const day = hubDay();
   if (!force) {
     const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
     if (have) return "have";
   }
-  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return "fail: stored key unreadable"; }
+  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { await pullFailed(env, u, "stored key unreadable"); return "fail: stored key unreadable"; }
   let d;
   try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees,stock&key=${encodeURIComponent(key)}`); }
   catch (e) {
     // 7 = "incorrect ID-entity relation": no longer the director of a company
     if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0 WHERE pid = ?").bind(u.pid).run(); return "skip"; }
     await keyFailed(env, u, e);
+    const why = e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : e.message;
+    await pullFailed(env, u, why);
     return "fail: " + (e.code ? "Torn " + e.code : e.message);
   }
   const c = d.company || {};
   const cid = num(c.ID) || u.company_id;
-  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(company_id, day) DO UPDATE SET captured = excluded.captured, by_pid = excluded.by_pid, rating = excluded.rating,
         weekly_income = excluded.weekly_income, daily_income = excluded.daily_income, weekly_customers = excluded.weekly_customers,
-        daily_customers = excluded.daily_customers, employees = excluded.employees, data = excluded.data`)
+        daily_customers = excluded.daily_customers, employees = excluded.employees, data = excluded.data, source = excluded.source`)
     .bind(cid, day, Date.now(), u.pid, num(c.rating), num(c.weekly_income), num(c.daily_income), num(c.weekly_customers), num(c.daily_customers),
-          num(c.employees_hired), JSON.stringify(d)).run();
-  await env.DB.prepare("UPDATE users SET last_pull = ?, company_id = ?, company_name = ?, company_type = ? WHERE pid = ?")
+          num(c.employees_hired), JSON.stringify(d), SOURCES[source] ? source : null).run();
+  await env.DB.prepare("UPDATE users SET last_pull = ?, pull_err = NULL, pull_err_at = NULL, company_id = ?, company_name = ?, company_type = ? WHERE pid = ?")
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
   return "done";
 }
@@ -270,8 +320,8 @@ async function pullField(env, type, users) {
 }
 
 // everything one player's sign-in / "pull now" can fill in for today
-async function collectFor(env, u, force) {
-  const out = {company: await pullCompany(env, u, force), field: "skip"};
+async function collectFor(env, u, force, source) {
+  const out = {company: await pullCompany(env, u, force, source), field: "skip"};
   if (u.company_type) out.field = await pullField(env, u.company_type, [u]);
   return out;
 }
@@ -283,9 +333,12 @@ async function runDaily(env) {
   // own companies: one director per company is enough (two directors can't exist, but a key may be stored twice
   // over time) - the first key that works wins
   const seen = new Set();
+  // the 19:00 run is "timer"; anything later the same report day is a "retry"
+  const nowD = new Date(Date.now());
+  const source = nowD.getUTCHours() === RUN_HOUR && nowD.getUTCMinutes() < 10 ? "timer" : "retry";
   for (const u of users) {
     if (!u.director || !u.company_id || seen.has(u.company_id)) continue;
-    const r = await pullCompany(env, u, false);
+    const r = await pullCompany(env, u, false, source);
     if (r === "done") { done++; seen.add(u.company_id); await sleep(TORN_GAP_MS); }
     else if (r === "have") { have++; seen.add(u.company_id); }
     else if (r.startsWith("fail")) bad++;
@@ -304,11 +357,15 @@ async function runDaily(env) {
 
 // =====================================================================================================
 // OPS - POST /api {s, op, ...}
-//   me                      who am I, key state, what the Hub last did
+//   me                      who am I, key state, what the Hub last did, `warning` (collection warning line or null)
 //   pull                    read my company + my type's field now if today is missing (10-minute limit); force:true
-//                           re-reads my own company even if today is already stored
-//   history {days}          my company's stored days, summary columns only (default 120, max 800)
-//   day {day}               my company's full stored record for one day (Torn's whole answer)
+//                           re-reads my own company even if today is already stored ("Pull Data"; source "pull")
+//   history {days}          (director) my company's stored days, summary columns + source (default 120, max 800)
+//   day {day}               (director) my company's full stored record for one day: Torn's whole answer, or for an
+//                           imported day {console: <the Company Console's snapshot>}
+//   export                  (director) every stored day with its full record - "Download my data"
+//   import {days:{YYYY-MM-DD: snapshot}}   (director) Company Console history; never overwrites a stored day;
+//                           at most IMPORT_MAX_DAYS per request -> {added, skipped, invalid}
 //   field {day}             the field of my company type on a day (default: latest complete capture)
 //   field_days              which days the field was captured
 //   stars {weeks}           per captured Sunday (default 8, max 52) + the latest day: for each rating, how many
@@ -335,31 +392,85 @@ async function doApi(env, ctx, req) {
   const op = String(b.op || "");
   const signedOut = {"Set-Cookie": setCookie("", 0)};
 
+  // A company's stored days are its DIRECTOR's alone (user, Dec 6 2026: "Directors only.").
+  const directorOnly = () => (!u.director || !u.company_id) ? fail("Only your company's director can see or change its stored days.", 403, {director_only: true}) : null;
+
   if (op === "me") {
     const last = await env.DB.prepare("SELECT at, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 1").first();
-    const today = u.company_id ? await env.DB.prepare("SELECT captured FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first() : null;
-    return json({ok: true, me: publicUser(u), day: hubDay(), today_captured: today ? today.captured : null,
-      last_run: last ? {at: last.at, ok: !!last.ok} : null, schedule: "19:00 TCT daily, retried 19:20, 19:40, 21:00 and 23:00"});
+    const today = u.director && u.company_id ? await env.DB.prepare("SELECT captured, source FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first() : null;
+    return json({ok: true, me: publicUser(u), day: hubDay(), today_captured: today ? today.captured : null, today_source: today ? today.source : null,
+      last_run: last ? {at: last.at, ok: !!last.ok} : null, warning: warningFor(u, today ? today.captured : null),
+      pull_ready_in: u.last_manual ? Math.max(0, MANUAL_GAP_MS - (Date.now() - u.last_manual)) : 0,
+      schedule: "19:00 TCT daily, retried 19:20, 19:40, 21:00 and 23:00"});
   }
 
   if (op === "pull") {
     if (u.key_state !== "ok") return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
-    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Already refreshed in the last 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
+    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Pull Data can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
     await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), pid).run();
-    const r = await collectFor(env, u, !!b.force);
+    const r = await collectFor(env, u, !!b.force, "pull");
     return json({ok: true, result: r, day: hubDay()});
   }
 
   if (op === "history") {
-    if (!u.company_id) return json({ok: true, days: []});
+    const no = directorOnly(); if (no) return no;
     const n = Math.max(1, Math.min(800, Number(b.days) || 120));
-    const rows = (await env.DB.prepare(`SELECT day, captured, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees
+    const rows = (await env.DB.prepare(`SELECT day, captured, source, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees
         FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT ?`).bind(u.company_id, n).all()).results || [];
     return json({ok: true, company: u.company_id, days: rows});
   }
 
+  // DOWNLOAD MY DATA (user approved, Dec 6 2026): every stored day with its full record, as one JSON answer.
+  if (op === "export") {
+    const no = directorOnly(); if (no) return no;
+    const rows = (await env.DB.prepare(`SELECT day, captured, source, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data
+        FROM company_day WHERE company_id = ? ORDER BY day`).bind(u.company_id).all()).results || [];
+    rows.forEach(r => { try { r.data = JSON.parse(r.data); } catch (e) { r.data = null; } });
+    return json({ok: true, hub: "Torn Company Director Hub", exported: Date.now(), company: {id: u.company_id, name: u.company_name, type: u.company_type},
+      director: {id: u.pid, name: u.name}, days: rows});
+  }
+
+  // IMPORT COMPANY CONSOLE HISTORY (user, Dec 6 2026: "Add an import button onto the new script."). The script reads
+  // the Console's history (Firebase cloud copy or Export JSON) on the device and sends it here, IMPORT_MAX_DAYS at a
+  // time. Each entry is the Console's own daily snapshot, stored as-is under {console: …}; the summary columns are
+  // copied from it so History and Finance can list imported days like collected ones.
+  //   - a day the Hub already has is NEVER overwritten (skipped)
+  //   - weekly roll-ups and partial entries from the Console, malformed days and days after today are refused (invalid)
+  if (op === "import") {
+    const no = directorOnly(); if (no) return no;
+    const src = b.days && typeof b.days === "object" && !Array.isArray(b.days) ? b.days : null;
+    if (!src) return fail("Nothing to import.", 400);
+    const keys = Object.keys(src);
+    if (keys.length > IMPORT_MAX_DAYS) return fail("Send at most " + IMPORT_MAX_DAYS + " days at a time.", 400);
+    const have = new Set(((await env.DB.prepare("SELECT day FROM company_day WHERE company_id = ?").bind(u.company_id).all()).results || []).map(r => r.day));
+    const today = hubDay();
+    const st = env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import') ON CONFLICT(company_id, day) DO NOTHING`);
+    const writes = [];
+    let skipped = 0, invalid = 0;
+    for (const day of keys) {
+      const s = src[day];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day > today || !s || typeof s !== "object" || Array.isArray(s) || s.weekly || s.partial) { invalid++; continue; }
+      if (have.has(day)) { skipped++; continue; }
+      const text = JSON.stringify({console: s});
+      if (text.length > IMPORT_MAX_DAY_BYTES) { invalid++; continue; }
+      const captured = (num(s.reportTs) ? num(s.reportTs) * 1000 : null) || num(s.ts) || Date.parse(day + "T18:00:00Z");
+      writes.push(st.bind(u.company_id, day, captured, pid, num(s.rating), num(s.weeklyIncome), num(s.dailyIncome), num(s.weeklyCustomers),
+        num(s.dailyCustomers), num(s.employees), text));
+      have.add(day);
+    }
+    if (writes.length) await env.DB.batch(writes);
+    const res = {at: Date.now(), added: writes.length, skipped, invalid};
+    // the last import, as shown under the Import button (batches of one import add up within 10 minutes)
+    let prev = null; try { prev = u.last_import ? JSON.parse(u.last_import) : null; } catch (e) { prev = null; }
+    const sum = b.first || !prev || Date.now() - prev.at > 10 * 60000 ? res
+      : {at: res.at, added: prev.added + res.added, skipped: prev.skipped + res.skipped, invalid: prev.invalid + res.invalid};
+    await env.DB.prepare("UPDATE users SET last_import = ? WHERE pid = ?").bind(JSON.stringify(sum), pid).run();
+    return json({ok: true, added: res.added, skipped, invalid, total: sum});
+  }
+
   if (op === "day") {
-    if (!u.company_id) return fail("No company on record for you.", 404);
+    const no = directorOnly(); if (no) return no;
     const day = /^\d{4}-\d{2}-\d{2}$/.test(String(b.day || "")) ? b.day : hubDay();
     const row = await env.DB.prepare("SELECT day, captured, data FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
     if (!row) return fail("Nothing stored for that day.", 404);
@@ -401,18 +512,20 @@ async function doApi(env, ctx, req) {
   }
 
   // What the Hub holds for my company (the account page and the script's "Logged in as" section).
+  // Directors only: an employee gets an empty list and director_only:true (the page says why).
   if (op === "data") {
-    const days = u.company_id ? ((await env.DB.prepare("SELECT day, captured, length(data) AS bytes FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(u.company_id).all()).results || []) : [];
+    const days = u.director && u.company_id ? ((await env.DB.prepare("SELECT day, captured, source, length(data) AS bytes FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(u.company_id).all()).results || []) : [];
     let field = {companies: null, days: 0};
     if (u.company_type) {
       const f = await env.DB.prepare("SELECT COUNT(*) AS days FROM field_run WHERE type = ? AND complete = 1").bind(u.company_type).first();
       const l = await env.DB.prepare("SELECT companies FROM field_run WHERE type = ? AND complete = 1 ORDER BY day DESC LIMIT 1").bind(u.company_type).first();
       field = {companies: l ? l.companies : null, days: f ? f.days : 0};
     }
-    return json({ok: true, company: u.company_id || null, days, bytes: days.reduce((t, d) => t + (d.bytes || 0), 0), field});
+    return json({ok: true, company: u.company_id || null, director_only: !u.director, days, bytes: days.reduce((t, d) => t + (d.bytes || 0), 0),
+      imported: days.filter(d => d.source === "import").length, field});
   }
 
-  // Deleting stored days: the company's director only (an employee can read their company's record, not remove it).
+  // Deleting stored days: the company's director only.
   if (op === "delete_day" || op === "delete_data") {
     if (!u.director || !u.company_id) return fail("Only the company's director can delete its stored days.", 403);
     if (op === "delete_day") {
@@ -460,7 +573,10 @@ async function doApi(env, ctx, req) {
 //   Logout - Stop Collection                -> op logout         removes the stored key (collection STOPS), keeps
 //                                                                the stored days, signed out everywhere
 //   Logout - Stop Collection & Delete Data  -> op logout_delete  key + every stored day gone; asks to type DELETE
-//   The four buttons are stacked together at the bottom of the page.
+//   The four buttons are stacked together at the bottom of the page, with "Download my data" (op export) above them.
+//   Also (Dec 6 2026): the collection warning line at the top (op me -> warning), a Pull Data button under Hub
+//   collection (op pull force:true, once per 10 minutes), each day's source + an "Imported" tag, and - directors
+//   only - stored days are listed only for the company's director.
 // The shared public company list is never deleted by these - it isn't tied to a player.
 // =====================================================================================================
 const PAGE_CSS = `
@@ -505,6 +621,9 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 #veil ul{margin:6px 0 10px;padding-left:18px}
 .two-btn{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
 .stack p{margin:4px 0 14px}.stack p:last-child{margin-bottom:0}
+.tag{font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:4px;background:#1f2a3a;color:#8ab4f8;margin-left:6px}
+.warn{background:#2a1416;border:1px solid #f87171;border-radius:10px;padding:10px 12px;margin:12px 0 0;display:flex;gap:10px;align-items:flex-start}
+.warn b{color:#f87171}
 `;
 const PAGE_HEAD = title => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>${title}</title><style>${PAGE_CSS}</style></head><body><main>`;
@@ -533,6 +652,8 @@ const D=s=>{const d=new Date(s+"T12:00:00Z");return d.toLocaleDateString("en-GB"
 const T=ms=>ms?new Date(ms).toISOString().slice(11,16)+" TCT":"";
 const DT=ms=>ms?new Date(ms).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}):"—";
 const size=b=>b>=1048576?(b/1048576).toFixed(1)+" MB":b>=1024?Math.round(b/1024)+" KB":(b||0)+" bytes";
+const SRC={signin:"first sign-in",timer:"timer",retry:"retry",pull:"Pull Data",import:"imported from Company Console"};
+const mins=ms=>Math.max(1,Math.ceil(ms/60000));
 const cell=(k,v,c)=>{const e=el("div","cell");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));return e};
 const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));if(s)e.append(el("div","k",s));return e};
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),19,0,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
@@ -541,6 +662,8 @@ let ME=null,DATA=null,showAll=false;
 async function load(){try{const a=await api("me"),b=await api("data");if(!a.ok||!b.ok){say((a.error||b.error)||"Could not load.",false);return}ME=a;DATA=b;draw()}
 catch(e){if(e.message!=="signin")say("Couldn't reach the Hub - try again.",false)}}
 function draw(){const m=ME.me,c=m.company,d=DATA;app.textContent="";
+// --- collection warning (user approved: a red line instead of a day quietly going missing) ---
+if(ME.warning){const w=el("div","warn");w.setAttribute("role","alert");const t=el("div");t.append(el("b","","Collection problem"),el("div","",ME.warning.text));w.append(t);app.append(w)}
 // --- Logged in as ---
 app.append(el("h2","","Logged in as"));
 const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));nm.append(b,el("div","dim",c?c.name:"No company on record"));
@@ -558,20 +681,30 @@ const hg=el("div","grid"),nr=nextRun(),on=m.key.state==="ok";
 hg.append(tile("Today's record",!m.director?"Not a director":ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured):"report day "+ME.day),
 tile("Last timed run",ME.last_run?(ME.last_run.ok?"OK":"Had a problem"):"None yet",ME.last_run?(ME.last_run.ok?"ok":"bad"):"",ME.last_run?DT(ME.last_run.at)+", "+T(ME.last_run.at):"first run at 19:00 TCT"),
 tile("Next run",on?nr.in:"Paused",on?"":"bad",on?nr.at:"no usable key"));app.append(hg);
+// PULL DATA (user, Dec 6 2026: "add an option to run another data pull as well") - reads the company from Torn
+// now and replaces today's stored record with the fresher read. Once every 10 minutes (the Hub enforces it).
+if(m.director&&c&&on){const pb=el("button","b2 full","Pull Data");pb.type="button";const pn=el("p","dim","");
+const wait=ME.pull_ready_in||0;pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":"Reads your company from Torn now and replaces today's record with the fresher read. Once every 10 minutes.";if(wait>0)pb.disabled=true;
+pb.onclick=async()=>{pb.disabled=true;pb.textContent="Pulling…";const r=await api("pull",{force:true});
+if(r.ok){const res=r.result||{};say(res.company==="done"?"Pulled. Today's record was updated.":res.company&&res.company.startsWith("fail")?"Torn didn't answer: "+res.company.slice(6):"Nothing new to pull.",res.company==="done");load()}
+else{say(r.retry_in?"Pull Data can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not pull."),false);pb.textContent="Pull Data"}};app.append(pb,pn)}
 // --- data ---
 app.append(el("h2","","Your company's data on the Hub"));
 if(!c){app.append(el("p","dim","No company is on record for you, so nothing is stored."))}
-else{const tg=el("div","grid two");tg.append(tile("Days recorded",String(d.days.length),"amber"),tile("Stored size",size(d.bytes)),
+else if(d.director_only){app.append(el("p","dim","Your company's stored days can be seen only by its director."))}
+else{const tg=el("div","grid two");tg.append(tile("Days recorded",String(d.days.length),"amber",d.imported?(d.days.length-d.imported)+" collected · "+d.imported+" imported":""),tile("Stored size",size(d.bytes)),
 tile("First day",d.days.length?D(d.days[d.days.length-1].day):"—"),tile("Latest day",d.days.length?D(d.days[0].day):"—"));app.append(tg);
 const what=el("div","card");what.append(el("b","","Each day's record holds"),el("p","dim","Rating, daily and weekly income and customers; company funds, popularity, efficiency, environment and advertising budget; every employee's position, working stats, effectiveness and wage; stock, prices and amounts sold."),
-el("p","dim","Readable only by players of "+c.name+"."));app.append(what);
-if(d.days.length){const list=el("div","days");(showAll?d.days:d.days.slice(0,5)).forEach(x=>{const row=el("div","day"),t=el("div");t.append(el("b","",D(x.day)),el("div","k","collected "+DT(x.captured)+", "+T(x.captured)+" · "+size(x.bytes)));row.append(t);
+el("p","dim",(d.imported?"Imported days hold what the Company Console recorded: no per-employee wages or raw working stats. ":"")+"Readable only by the director of "+c.name+"."));app.append(what);
+if(m.last_import)app.append(el("p","dim","Last import: "+DT(m.last_import.at)+", "+T(m.last_import.at)+" · "+m.last_import.added+" day"+(m.last_import.added===1?"":"s")+" added, "+m.last_import.skipped+" skipped (already on the Hub)"+(m.last_import.invalid?", "+m.last_import.invalid+" not usable":"")+"."));
+if(d.days.length){const list=el("div","days");(showAll?d.days:d.days.slice(0,5)).forEach(x=>{const row=el("div","day"),t=el("div"),nb=el("b","",D(x.day));if(x.source==="import")nb.append(el("span","tag","Imported"));
+t.append(nb,el("div","k",(x.source==="import"?"from Company Console · recorded "+T(x.captured):"collected "+DT(x.captured)+", "+T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:""))+" · "+size(x.bytes)));row.append(t);
 if(m.director){const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
 del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};row.append(del)}
 list.append(row)});
 if(d.days.length>5){const row=el("div","day"),mb=el("button","b5 full",showAll?"Show fewer":"Show all "+d.days.length+" days");mb.type="button";mb.style.width="100%";mb.onclick=()=>{showAll=!showAll;draw()};row.append(mb);list.append(row)}
 app.append(list)}
-if(!m.director)app.append(el("p","dim","Only the company's director can delete its stored days."))}
+}
 // --- shared ---
 app.append(el("h2","","Shared data"));
 const sh=el("div","card"),sg=el("div","grid two");sg.append(cell("Companies of your type",d.field.companies===null?"—":String(d.field.companies)),cell("Days captured",String(d.field.days)));
@@ -583,7 +716,13 @@ sh.append(sg,el("p","dim","The daily list of companies of your type is public To
 app.append(el("h2","","Data and log out"));
 const grp=el("div","card stack");
 const act=(cls,label,note,fn,off)=>{const bt=el("button",cls+" full",label);bt.type="button";if(off)bt.disabled=true;bt.onclick=()=>fn(bt);grp.append(bt,el("p","dim",note))};
-if(m.director&&c)act("b3","Delete my company's data","Deletes every stored day for "+c.name+". You stay signed in and collection continues from the next run.",async bt=>{
+// DOWNLOAD MY DATA (user approved, Dec 6 2026) - one JSON file of every stored day, saved on this device
+if(m.director&&c)act("b5","Download my data","Saves every stored day for "+c.name+" as one JSON file on this device.",async bt=>{bt.disabled=true;
+try{const r=await api("export");if(!r.ok){say(r.error||"Could not download.",false);return}
+const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(r,null,1)],{type:"application/json"}));
+a.download="torn-company-director-"+c.id+"-"+new Date().toISOString().slice(0,10)+".json";document.body.append(a);a.click();a.remove();
+setTimeout(()=>URL.revokeObjectURL(a.href),5000);say("Downloaded "+r.days.length+" stored day"+(r.days.length===1?"":"s")+".",true)}finally{bt.disabled=false}},!d.days.length);
+if(m.director&&c)act("b3","Delete my company's data","Deletes every stored day for "+c.name+", including imported days. You stay signed in and collection continues from the next run.",async bt=>{
 if(!confirm("Delete all "+d.days.length+" stored days for "+c.name+"? This cannot be undone. You stay signed in and collection continues from the next run."))return;bt.disabled=true;
 const r=await api("delete_data");if(r.ok){say("All stored days deleted.",true);load()}else{say(r.error||"Could not delete.",false);bt.disabled=false}},!d.days.length);
 act("b2","Logout - Continue Collection","Signs this browser out. Your key stays on the Hub and daily collection continues.",async bt=>{
@@ -628,7 +767,7 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 <p class="dim">Records your company once a day at 19:00 Torn time, whether or not you have Torn open.</p>
 <table>
 <tr><td>Data storage</td><td>Your API key, encrypted. Your company's daily record. The public list of companies of your type.</td></tr>
-<tr><td>Data sharing</td><td>Your company's record: only players of your company. The public company list: signed-in players with the same company type.</td></tr>
+<tr><td>Data sharing</td><td>Your company's record: only your company's director. The public company list: signed-in players with the same company type.</td></tr>
 <tr><td>Purpose of use</td><td>Daily company history and star-rating tracking.</td></tr>
 <tr><td>Key storage</td><td>Stored encrypted on this Hub, used only by its daily timer. Never shown again or sent anywhere but Torn. You can remove it at any time.</td></tr>
 <tr><td>Key access level</td><td>Limited Access (a director's company data needs it).</td></tr>
