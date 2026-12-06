@@ -1,0 +1,42 @@
+# Hub status (Actions -> Hub status -> Run workflow): prints COUNTS ONLY from the Hub's database, to check that
+# collection is landing. This is a public repository, so nothing private is printed: no names, no keys, no
+# company figures - only how many rows exist per day and what the timed runs reported.
+name: Hub status
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Counts
+        working-directory: hub
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npm install --no-save --silent wrangler@4 >/dev/null 2>&1
+          D1=$(npx wrangler d1 list --json 2>/dev/null | python3 -c "import json,sys
+          try: print(next((d.get('uuid') or d.get('id')) for d in json.load(sys.stdin) if d.get('name')=='tcd-hub'))
+          except Exception: pass")
+          [ -n "$D1" ] || { echo "::error::database not found"; exit 1; }
+          cp wrangler.toml wrangler.deploy.toml
+          printf '\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "tcd-hub"\ndatabase_id = "%s"\n' "$D1" >> wrangler.deploy.toml
+          q() { npx wrangler d1 execute tcd-hub --remote -y -c wrangler.deploy.toml --json --command "$1" 2>/dev/null | python3 -c "import json,sys
+          try:
+              for r in json.load(sys.stdin)[0]['results']: print('  ' + ' | '.join(f'{k}={v}' for k,v in r.items()))
+          except Exception as e: print('  (no rows / unreadable)')"; }
+          echo "STATUS players:";        q "SELECT COUNT(*) AS signed_in, SUM(director) AS directors, SUM(key_state='ok') AS keys_ok, SUM(key_state='bad') AS keys_bad FROM users"
+          echo "STATUS company days:";   q "SELECT day, COUNT(*) AS companies, MAX(length(data)) AS largest_record_bytes, SUM(rating IS NOT NULL) AS with_rating, SUM(weekly_income IS NOT NULL) AS with_income, SUM(employees IS NOT NULL) AS with_staff FROM company_day GROUP BY day ORDER BY day DESC LIMIT 10"
+          echo "STATUS field captures:"; q "SELECT type, day, companies, complete FROM field_run ORDER BY day DESC LIMIT 10"
+          echo "STATUS field rows:";     q "SELECT day, COUNT(*) AS rows_stored, SUM(rating IS NOT NULL) AS with_rating, SUM(weekly_income > 0) AS with_income, COUNT(DISTINCT rating) AS ratings_seen FROM field_day GROUP BY day ORDER BY day DESC LIMIT 5"
+          echo "STATUS timed runs:";     q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log ORDER BY id DESC LIMIT 6"
