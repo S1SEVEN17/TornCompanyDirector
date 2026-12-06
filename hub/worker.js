@@ -28,7 +28,9 @@
 //   - Work that is already done for the day is never repeated, so the retry runs cost nothing when all is well.
 //
 // ROUTES
-//   GET  /            a plain "it's running" line (no data)
+//   GET  /            the signed-in player's ACCOUNT PAGE (who they are, what the Hub holds for their company,
+//                     delete a day / all days, log out, log out and delete). Not signed in -> /signin.
+//   GET  /ping        a plain "it's running" line (no data)
 //   POST /login       {key}                 -> {ok, session, me}      sign in / refresh the stored key
 //   GET  /signin      a small sign-in page for a browser (posts to /login). Added Dec 6 2026 so collection
 //                     can start before the userscript exists; the script will sign in through /login itself.
@@ -96,6 +98,12 @@ async function readSession(env, s) {
   } catch (e) { return null; }
 }
 
+// The Hub's own pages keep the same session in a cookie ("tcd_s": HttpOnly, Secure, SameSite=Strict) so the
+// account page works in a browser. The userscript does not use the cookie - it sends the session in the body.
+const COOKIE = "tcd_s";
+const setCookie = (v, maxAge) => `${COOKIE}=${v}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Strict`;
+const cookieSession = req => { const m = (req.headers.get("Cookie") || "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`)); return m ? m[1] : ""; };
+
 // ---------- Torn ----------
 // The key travels in the URL (Torn's API takes it no other way) - URLs are never logged here.
 async function torn(url) {
@@ -116,8 +124,8 @@ const CORS = {
   "Access-Control-Allow-Headers": "Content-Type",
   "Access-Control-Max-Age": "86400",
 };
-const json = (obj, status) => new Response(JSON.stringify(obj), {status: status || 200,
-  headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...CORS}});
+const json = (obj, status, extra) => new Response(JSON.stringify(obj), {status: status || 200,
+  headers: {"Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...CORS, ...(extra || {})}});
 const fail = (msg, status, extra) => json({ok: false, error: msg, ...(extra || {})}, status || 400);
 async function body(req) {
   const t = await req.text();
@@ -165,7 +173,8 @@ async function doLogin(env, ctx, req) {
   const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
   // start collecting straight away instead of waiting for 19:00 (only what today is still missing)
   ctx.waitUntil(collectFor(env, u).catch(() => {}));
-  return json({ok: true, session: await makeSession(env, pid), me: publicUser(u), day: hubDay()});
+  const session = await makeSession(env, pid);
+  return json({ok: true, session, me: publicUser(u), day: hubDay()}, 200, {"Set-Cookie": setCookie(session, SESSION_DAYS * 86400)});
 }
 
 // =====================================================================================================
@@ -304,16 +313,24 @@ async function runDaily(env) {
 //   field_days              which days the field was captured
 //   stars {weeks}           per captured Sunday (default 8, max 52) + the latest day: for each rating, how many
 //                           companies and their lowest / highest weekly income - what the star-threshold tracker draws
-//   forget {data}           remove my stored key (data:true also deletes my company's stored days when I'm its
-//                           director)
+//   data                    what the Hub holds for my company: each stored day (when collected, size) + the
+//                           shared field's size
+//   delete_day {day}        (director) delete one stored day        delete_data   (director) delete every stored day
+//   logout                  remove my stored key -> collection stops, signed out everywhere; stored days are kept
+//   logout_delete {confirm:"DELETE"}   remove my key AND (director) every stored day of my company
+//   forget {data}           older name for the two above (data:true = also delete)
 // =====================================================================================================
 async function doApi(env, ctx, req) {
   let b; try { b = await body(req); } catch (e) { return fail(e.message); }
-  const pid = await readSession(env, b.s);
+  const pid = await readSession(env, b.s || cookieSession(req));
   if (!pid) return fail("Sign in again.", 401, {signin: true});
   const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
-  if (!u) return fail("Sign in again.", 401, {signin: true});
+  // LOGGED OUT = no stored key (user, Dec 6 2026: "Logging out would stop collection"). Logging out removes the
+  // key, and a player with no key is signed out on EVERY device - an old session stops working without any
+  // session list to keep. (A key Torn rejected, state 'bad', still lets them in to see why and sign in again.)
+  if (!u || u.key_state === "none") return fail("Sign in again.", 401, {signin: true});
   const op = String(b.op || "");
+  const signedOut = {"Set-Cookie": setCookie("", 0)};
 
   if (op === "me") {
     const last = await env.DB.prepare("SELECT at, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 1").first();
@@ -380,14 +397,195 @@ async function doApi(env, ctx, req) {
     return json({ok: true, type: u.company_type, latest: days[0] ? out[days[0]] : null, weeks: sundays.map(d => out[d])});
   }
 
-  if (op === "forget") {
-    await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
-    if (b.data && u.director && u.company_id) await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+  // What the Hub holds for my company (the account page and the script's "Logged in as" section).
+  if (op === "data") {
+    const days = u.company_id ? ((await env.DB.prepare("SELECT day, captured, length(data) AS bytes FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(u.company_id).all()).results || []) : [];
+    let field = {companies: null, days: 0};
+    if (u.company_type) {
+      const f = await env.DB.prepare("SELECT COUNT(*) AS days FROM field_run WHERE type = ? AND complete = 1").bind(u.company_type).first();
+      const l = await env.DB.prepare("SELECT companies FROM field_run WHERE type = ? AND complete = 1 ORDER BY day DESC LIMIT 1").bind(u.company_type).first();
+      field = {companies: l ? l.companies : null, days: f ? f.days : 0};
+    }
+    return json({ok: true, company: u.company_id || null, days, bytes: days.reduce((t, d) => t + (d.bytes || 0), 0), field});
+  }
+
+  // Deleting stored days: the company's director only (an employee can read their company's record, not remove it).
+  if (op === "delete_day" || op === "delete_data") {
+    if (!u.director || !u.company_id) return fail("Only the company's director can delete its stored days.", 403);
+    if (op === "delete_day") {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(b.day || ""))) return fail("Which day?", 400);
+      await env.DB.prepare("DELETE FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, b.day).run();
+    } else {
+      await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+    }
     return json({ok: true});
+  }
+
+  // LOG OUT: the stored key is removed, so collection stops; the stored days stay for when they sign in again.
+  if (op === "logout") {
+    await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
+    return json({ok: true}, 200, signedOut);
+  }
+
+  // LOG OUT AND DELETE MY DATA: key gone, and (for a director) every stored day of their company. The caller has
+  // to send confirm:"DELETE" - the pages ask the player to type it. ("forget" with data:true is the older name.)
+  if (op === "logout_delete" || op === "forget") {
+    const wipe = op === "logout_delete" ? true : !!b.data;
+    if (op === "logout_delete" && b.confirm !== "DELETE") return fail("Type DELETE to confirm.", 400);
+    await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
+    if (wipe && u.director && u.company_id) await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+    return json({ok: true}, 200, signedOut);
   }
 
   return fail("Unknown request.", 400);
 }
+
+// =====================================================================================================
+// ACCOUNT PAGE (GET /) - the Hub's own page for a signed-in player (user, Dec 6 2026: "There needs to be a
+// 'Logged in as' section that shows your companies data that has been collected on the hub. This information
+// needs to be able to be deleted, as well as a logout button, and a 'logout and delete my data'" and then
+// "I wanted the logout buttons on the HUB. Having the options on the tool are good still too, but primarily want
+// the option enabled on the HUB.").
+// One self-contained page. It reads everything through POST /api with the pass cookie (ops me + data) and draws
+// it with textContent only, so nothing stored can turn into markup.
+//   Log out                     -> op logout         removes the stored key (collection STOPS - user: "Logging out
+//                                                    would stop collection"), keeps the stored days, clears the pass
+//   Delete a day / all my data  -> op delete_day / delete_data   (director only; stays signed in)
+//   Log out and delete my data  -> op logout_delete  key + every stored day gone, pass cleared; asks to type DELETE
+// The shared public company list is never deleted by these - it isn't tied to a player.
+// =====================================================================================================
+const PAGE_CSS = `
+body{margin:0;background:#17171b;color:#e8e8ea;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:560px;margin:0 auto;padding:20px 14px 40px}
+h1{font-size:20px;margin:0 0 2px;color:#f0a020}
+h2{font-size:13.5px;margin:22px 0 8px;color:#f0a020}
+h2.red{color:#f87171}
+p{margin:6px 0}.dim{color:#a6a6b0;font-size:12.5px}
+.card{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:12px}
+.card.red{border-color:#f87171}
+.who{display:flex;align-items:center;gap:10px}
+.who b{font-size:17px}.who span.id{color:#a6a6b0;font-size:12.5px;font-weight:400}
+.badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px;background:#3a2a10;color:#f0c060;margin-left:auto;flex:none}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:10px 0}
+.grid.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.cell{background:#17171b;border-radius:7px;padding:6px 9px;min-width:0}
+.tile{background:#0e0e12;border:1px solid #2a2a31;border-radius:9px;padding:8px 10px;min-width:0}
+.k{font-size:11px;color:#a6a6b0}.v{font-size:15px;font-weight:700;overflow-wrap:anywhere}
+.ok{color:#4ade80}.bad{color:#f87171}.amber{color:#f0a020}
+button{min-height:44px;padding:0 16px;border-radius:8px;font:700 14px system-ui,sans-serif;cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.b1{border:none;background:#f0a020;color:#141418}
+.b2{border:1px solid #f0a020;background:transparent;color:#f0a020}
+.b3{border:1px solid #f87171;background:transparent;color:#f87171}
+.b4{border:none;background:#f87171;color:#141418}
+.b5{border:1px solid #34343c;background:transparent;color:#c8c8d0}
+.full{width:100%}
+.days{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;margin:10px 0}
+.day{display:flex;align-items:center;gap:10px;padding:8px 12px}
+.day + .day{border-top:1px solid #2a2a31}
+.day div{flex:1;min-width:0}
+.day button{min-height:40px;width:44px;padding:0;flex:none}
+input{width:100%;box-sizing:border-box;height:44px;background:#0e0e12;border:1px solid #3a3a44;border-radius:8px;color:#e8e8ea;font:15px system-ui,sans-serif;padding:0 12px}
+label{display:block;font-size:12.5px;color:#a6a6b0;margin:14px 0 4px}
+table{width:100%;border-collapse:collapse;margin:14px 0;font-size:12.5px}
+td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{color:#a6a6b0;width:38%}
+#msg{margin:12px 0;padding:10px 12px;border-radius:8px;background:#0e0e12;border:1px solid #2a2a31;display:none}
+#msg.ok{border-color:#4ade80;color:#e8e8ea}#msg.bad{border-color:#f87171;color:#e8e8ea}
+#veil{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;padding:14px}
+#veil .card{max-width:420px;width:100%;background:#17171b}
+#veil ul{margin:6px 0 10px;padding-left:18px}
+.two-btn{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+`;
+const PAGE_HEAD = title => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>${title}</title><style>${PAGE_CSS}</style></head><body><main>`;
+
+const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `
+<h1>Torn Company Director Hub</h1>
+<p class="dim">Records your company once a day at 19:00 Torn time, whether or not you have Torn open.</p>
+<div id="msg" role="status"></div>
+<div id="app"><p class="dim">Loading…</p></div>
+</main>
+<div id="veil" role="dialog" aria-modal="true" aria-labelledby="vt"><div class="card red">
+<b id="vt" style="font-size:16px">Log out and delete my data?</b>
+<p class="dim" style="margin-top:10px">Removed from the Hub:</p><ul id="vl"></ul>
+<p class="dim">Not removed: the shared public list of companies of your type, which isn't tied to you.</p>
+<p style="color:#f0c060;font-size:12.5px">This cannot be undone. Signing in again later starts a new history from that day.</p>
+<label for="vc">Type DELETE to confirm</label><input id="vc" autocomplete="off">
+<div class="two-btn"><button class="b5" id="vn" type="button">Cancel</button><button class="b4" id="vy" type="button" disabled>Delete and log out</button></div>
+</div></div>
+<script>
+const $=id=>document.getElementById(id),app=$("app"),msg=$("msg");
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
+const say=(t,ok)=>{msg.textContent=t;msg.className=ok?"ok":"bad";msg.style.display="block";msg.scrollIntoView({block:"nearest"})};
+async function api(op,extra){const r=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(Object.assign({op},extra||{}))});
+const d=await r.json();if(d.signin){location.href="/signin";throw new Error("signin")}return d}
+const D=s=>{const d=new Date(s+"T12:00:00Z");return d.toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric",timeZone:"UTC"})};
+const T=ms=>ms?new Date(ms).toISOString().slice(11,16)+" TCT":"";
+const DT=ms=>ms?new Date(ms).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}):"—";
+const size=b=>b>=1048576?(b/1048576).toFixed(1)+" MB":b>=1024?Math.round(b/1024)+" KB":(b||0)+" bytes";
+const cell=(k,v,c)=>{const e=el("div","cell");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));return e};
+const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));if(s)e.append(el("div","k",s));return e};
+function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),19,0,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
+const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 19:00"}}
+let ME=null,DATA=null,showAll=false;
+async function load(){try{const a=await api("me"),b=await api("data");if(!a.ok||!b.ok){say((a.error||b.error)||"Could not load.",false);return}ME=a;DATA=b;draw()}
+catch(e){if(e.message!=="signin")say("Couldn't reach the Hub - try again.",false)}}
+function draw(){const m=ME.me,c=m.company,d=DATA;app.textContent="";
+// --- Logged in as ---
+app.append(el("h2","","Logged in as"));
+const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));nm.append(b,el("div","dim",c?c.name:"No company on record"));
+who.append(nm);if(c)who.append(el("span","badge",m.director?"Director":"Employee"));card.append(who);
+const g=el("div","grid");g.append(cell("Signed in since",DT(m.since)),cell("Stored key",m.key.state==="ok"?"Working":m.key.state==="bad"?"Rejected by Torn":"Removed",m.key.state==="ok"?"ok":"bad"),
+cell("Key access",({1:"Public",2:"Minimal",3:"Limited",4:"Full"})[m.key.level]||"Unknown"));card.append(g);
+if(m.key.state==="bad")card.append(el("p","bad","Torn refused your stored key"+(m.key.error?" ("+m.key.error+")":"")+". Collection is paused - sign in again with a working key."));
+if(m.director&&m.key.level&&m.key.level<3)card.append(el("p","bad","This key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."));
+card.append(el("p","dim","Your key is stored encrypted on the Hub and used only by its daily timer."));
+const lo=el("button","b2 full","Log out");lo.type="button";lo.onclick=async()=>{if(!confirm("Log out? Your stored key is removed and daily collection stops. Your stored days are kept and are there when you sign in again."))return;
+lo.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);lo.disabled=false}};
+card.append(lo,el("p","dim","Removes your stored key and signs you out, so daily collection stops. Your stored days are kept."));
+if(m.key.state!=="ok"){const si=el("button","b1 full","Sign in again");si.type="button";si.onclick=()=>location.href="/signin";card.append(si)}
+app.append(card);
+// --- Hub collection ---
+app.append(el("h2","","Hub collection"));
+const hg=el("div","grid"),nr=nextRun(),on=m.key.state==="ok";
+hg.append(tile("Today's record",!m.director?"Not a director":ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured):"report day "+ME.day),
+tile("Last timed run",ME.last_run?(ME.last_run.ok?"OK":"Had a problem"):"None yet",ME.last_run?(ME.last_run.ok?"ok":"bad"):"",ME.last_run?DT(ME.last_run.at)+", "+T(ME.last_run.at):"first run at 19:00 TCT"),
+tile("Next run",on?nr.in:"Paused",on?"":"bad",on?nr.at:"no usable key"));app.append(hg);
+// --- data ---
+app.append(el("h2","","Your company's data on the Hub"));
+if(!c){app.append(el("p","dim","No company is on record for you, so nothing is stored."))}
+else{const tg=el("div","grid two");tg.append(tile("Days recorded",String(d.days.length),"amber"),tile("Stored size",size(d.bytes)),
+tile("First day",d.days.length?D(d.days[d.days.length-1].day):"—"),tile("Latest day",d.days.length?D(d.days[0].day):"—"));app.append(tg);
+const what=el("div","card");what.append(el("b","","Each day's record holds"),el("p","dim","Rating, daily and weekly income and customers; company funds, popularity, efficiency, environment and advertising budget; every employee's position, working stats, effectiveness and wage; stock, prices and amounts sold."),
+el("p","dim","Readable only by players of "+c.name+"."));app.append(what);
+if(d.days.length){const list=el("div","days");(showAll?d.days:d.days.slice(0,5)).forEach(x=>{const row=el("div","day"),t=el("div");t.append(el("b","",D(x.day)),el("div","k","collected "+DT(x.captured)+", "+T(x.captured)+" · "+size(x.bytes)));row.append(t);
+if(m.director){const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
+del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};row.append(del)}
+list.append(row)});
+if(d.days.length>5){const row=el("div","day"),mb=el("button","b5 full",showAll?"Show fewer":"Show all "+d.days.length+" days");mb.type="button";mb.style.width="100%";mb.onclick=()=>{showAll=!showAll;draw()};row.append(mb);list.append(row)}
+app.append(list)}
+if(m.director){const da=el("button","b3 full","Delete all my company's data");da.type="button";da.disabled=!d.days.length;
+da.onclick=async()=>{if(!confirm("Delete all "+d.days.length+" stored days for "+c.name+"? This cannot be undone. You stay signed in and collection continues from the next run."))return;da.disabled=true;
+const r=await api("delete_data");if(r.ok){say("All stored days deleted.",true);load()}else{say(r.error||"Could not delete.",false);da.disabled=false}};
+app.append(da,el("p","dim","Deletes every stored day for "+c.name+" from the Hub. You stay signed in and collection continues from the next run."))}
+else app.append(el("p","dim","Only the company's director can delete its stored days."))}
+// --- shared ---
+app.append(el("h2","","Shared data"));
+const sh=el("div","card"),sg=el("div","grid two");sg.append(cell("Companies of your type",d.field.companies===null?"—":String(d.field.companies)),cell("Days captured",String(d.field.days)));
+sh.append(sg,el("p","dim","The daily list of companies of your type is public Torn data. It is shared with other signed-in players of the same company type and isn't tied to you, so it is not removed when you delete your data."));app.append(sh);
+// --- leave ---
+const lh=el("h2","red","Leave the Hub");app.append(lh);
+const lc=el("div","card red"),ld=el("button","b4 full","Log out and delete my data");ld.type="button";
+ld.onclick=()=>{const ul=$("vl");ul.textContent="";ul.append(el("li","","Your stored Torn API key"));
+if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stored day"+(d.days.length===1?"":"s"):"Any stored days")+" for "+c.name));
+ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()};
+lc.append(ld,el("p","dim",m.director&&c?"Removes your stored key and every stored day for "+c.name+", then signs you out. The Hub stops collecting for your company. This cannot be undone.":"Removes your stored key and signs you out. This cannot be undone."));app.append(lc)}
+$("vc").addEventListener("input",()=>{$("vy").disabled=$("vc").value.trim()!=="DELETE"});
+$("vn").onclick=()=>{$("veil").style.display="none"};
+$("vy").onclick=async()=>{$("vy").disabled=true;try{const r=await api("logout_delete",{confirm:"DELETE"});if(r.ok)location.href="/signin?gone=1";else{$("veil").style.display="none";say(r.error||"Could not delete.",false)}}catch(e){$("veil").style.display="none"}};
+document.addEventListener("keydown",e=>{if(e.key==="Escape")$("veil").style.display="none"});
+load();
+</script></body></html>`;
 
 // =====================================================================================================
 // SIGN-IN PAGE (GET /signin) - one self-contained page, no external files. It says plainly what is stored and
@@ -426,6 +624,8 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 </main><script>
 const f=document.getElementById("f"),b=document.getElementById("b"),o=document.getElementById("out");
 const show=(t,ok)=>{o.textContent=t;o.className=ok?"ok":"bad";o.style.display="block"};
+if(/[?&]out=1/.test(location.search))show("Logged out. Your stored key was removed and daily collection has stopped. Your stored days are kept.",true);
+if(/[?&]gone=1/.test(location.search))show("Logged out. Your stored key and your company's stored days were deleted.",true);
 f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;
 try{const r=await fetch("/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({key:document.getElementById("k").value.trim()})});
 const d=await r.json();
@@ -433,7 +633,8 @@ if(!d.ok)show(d.error||"Sign-in failed.",false);
 else{const m=d.me,c=m.company;document.getElementById("k").value="";
 show("Signed in as "+m.name+" ["+m.id+"]. "+(c?(m.director?"Director of ":"Employee of ")+c.name+". ":"No company on record. ")+
 (m.director?"Today's record is being collected now, and then every day at 19:00 Torn time.":"The Hub records a company through its director's key.")+
-(m.director&&m.key.level&&m.key.level<3?" This key is below Limited Access, so the company read will fail - sign in again with a Limited Access key.":""),true)}}
+(m.director&&m.key.level&&m.key.level<3?" This key is below Limited Access, so the company read will fail - sign in again with a Limited Access key.":"")+" Opening your account…",true);
+setTimeout(()=>{location.href="/"},1200)}}
 catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});
 </script></body></html>`;
 
@@ -447,7 +648,15 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
-      if (url.pathname === "/" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
+      if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
+      if (url.pathname === "/" && req.method === "GET") {
+        // the account page for a signed-in player; anyone else goes to the sign-in page
+        const pid = await readSession(env, cookieSession(req));
+        const u = pid ? await env.DB.prepare("SELECT key_state FROM users WHERE pid = ?").bind(pid).first() : null;
+        if (!u || u.key_state === "none") return new Response(null, {status: 302, headers: {Location: "/signin", "Cache-Control": "no-store"}});
+        return new Response(ACCOUNT_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+          "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}});
+      }
       return fail("Not found.", 404);
     } catch (e) {
       return fail("Something went wrong on the Hub.", 500);

@@ -126,12 +126,42 @@ ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refuse
 // 7. pull limit + forget
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
 ok(p1.ok && p1.result.company === "have" && p2.status === 429, "pull: nothing to do, then rate limited");
-await post("/api", {s: b.session, op: "forget", data: true});
-ok(q("SELECT key_sealed, key_state FROM users WHERE pid = 222")[0].key_sealed === null && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 0, "forget removes the key and the company's days");
+// 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
+const dsum = await post("/api", {s: b.session, op: "data"});
+ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 230, "data: stored days + shared field summary");
+ok((await post("/api", {s: c.session, op: "delete_data"})).status === 403, "an employee cannot delete the company's days");
+await post("/api", {s: b.session, op: "delete_day", day: dsum.days[1].day});
+ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 1, "delete_day removes one day");
+ok((await post("/api", {s: b.session, op: "logout_delete"})).status === 400, "logout_delete needs DELETE typed");
+// cookie: /login sets it, / serves the page with it, /api works with the cookie alone
+const lr = await worker.fetch(new Request("https://hub.test/login", {method: "POST", body: JSON.stringify({key: "BBBBBBBBBBBBBBBB"})}), env, ctx); await settle();
+const ck = (lr.headers.get("Set-Cookie") || "").split(";")[0];
+ok(/^tcd_s=tcd1\./.test(ck) && /HttpOnly/.test(lr.headers.get("Set-Cookie")) && /SameSite=Strict/.test(lr.headers.get("Set-Cookie")), "login sets an HttpOnly pass cookie");
+const home0 = await worker.fetch(new Request("https://hub.test/"), env, ctx);
+ok(home0.status === 302 && home0.headers.get("Location") === "/signin", "/ without a pass goes to sign-in");
+const home1 = await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: ck}}), env, ctx); const homeT = await home1.text();
+ok(home1.status === 200 && homeT.includes("Logged in as") && homeT.includes("logout_delete") && !homeT.includes("${"), "/ with a pass serves the account page");
+const viaCookie = await (await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "me"})}), env, ctx)).json();
+ok(viaCookie.ok && viaCookie.me.id === 222, "/api accepts the pass cookie");
+// logout: key gone, days kept, every session dead, timer skips them
+const lo = await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "logout"})}), env, ctx);
+ok((await lo.json()).ok && /tcd_s=;.*Max-Age=0/.test(lo.headers.get("Set-Cookie")), "logout clears the cookie");
+ok(q("SELECT key_sealed, key_state FROM users WHERE pid = 222")[0].key_sealed === null && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 1, "logout removes the key, keeps the stored days");
+ok((await post("/api", {s: b.session, op: "me"})).status === 401, "after logout the old session is dead on every device");
+ok((await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: ck}}), env, ctx)).status === 302, "after logout / goes to sign-in");
+const before = q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c; Date.now = () => realNow() + 2 * 86400000;
+await worker.scheduled({}, env, ctx); await settle();
+ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === before, "logged-out company is not collected (collection stopped)");
+// sign in again: days are still there; then log out and delete
+const b2 = await post("/login", {key: "BBBBBBBBBBBBBBBB"}); await settle();
+ok((await post("/api", {s: b2.session, op: "data"})).days.length >= 2, "signing in again finds the kept days and resumes collection");
+await post("/api", {s: b2.session, op: "logout_delete", confirm: "DELETE"});
+ok(q("SELECT key_sealed, key_state FROM users WHERE pid = 222")[0].key_sealed === null && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 0, "logout_delete removes the key and the company's days");
+ok(q("SELECT COUNT(*) c FROM field_day")[0].c > 0, "the shared field is not deleted");
 Date.now = realNow;
 
 // 8. misc
-const g = await worker.fetch(new Request("https://hub.test/"), env, ctx);
+const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");
 const sp = await worker.fetch(new Request("https://hub.test/signin"), env, ctx); const spt = await sp.text();
 ok(sp.status === 200 && spt.includes('fetch("/login"') && spt.includes("Key storage") && !spt.includes("${"), "sign-in page served");
