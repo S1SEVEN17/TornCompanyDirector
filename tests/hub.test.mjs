@@ -143,6 +143,10 @@ const home1 = await worker.fetch(new Request("https://hub.test/", {headers: {Coo
 ok(home1.status === 200 && homeT.includes("Logged in as") && homeT.includes("logout_delete") && !homeT.includes("${"), "/ with a pass serves the account page");
 const viaCookie = await (await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "me"})}), env, ctx)).json();
 ok(viaCookie.ok && viaCookie.me.id === 222, "/api accepts the pass cookie");
+// signout (Logout - Continue Collection): cookie cleared, key kept, session still good elsewhere
+const so = await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "signout"})}), env, ctx);
+ok((await so.json()).ok && /tcd_s=;.*Max-Age=0/.test(so.headers.get("Set-Cookie")) && q("SELECT key_state FROM users WHERE pid = 222")[0].key_state === "ok", "signout clears the cookie and keeps the key (collection continues)");
+ok(homeT.includes("Logout - Continue Collection") && homeT.includes("Logout - Stop Collection & Delete Data"), "page has the three log-out options");
 // logout: key gone, days kept, every session dead, timer skips them
 const lo = await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "logout"})}), env, ctx);
 ok((await lo.json()).ok && /tcd_s=;.*Max-Age=0/.test(lo.headers.get("Set-Cookie")), "logout clears the cookie");

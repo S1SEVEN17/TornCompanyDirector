@@ -316,8 +316,11 @@ async function runDaily(env) {
 //   data                    what the Hub holds for my company: each stored day (when collected, size) + the
 //                           shared field's size
 //   delete_day {day}        (director) delete one stored day        delete_data   (director) delete every stored day
-//   logout                  remove my stored key -> collection stops, signed out everywhere; stored days are kept
-//   logout_delete {confirm:"DELETE"}   remove my key AND (director) every stored day of my company
+//   signout                 "Logout - Continue Collection": clear this browser's pass only; key and collection stay
+//   logout                  "Logout - Stop Collection": remove my stored key -> collection stops, signed out
+//                           everywhere; stored days are kept
+//   logout_delete {confirm:"DELETE"}   "Logout - Stop Collection & Delete Data": remove my key AND (director) every
+//                           stored day of my company
 //   forget {data}           older name for the two above (data:true = also delete)
 // =====================================================================================================
 async function doApi(env, ctx, req) {
@@ -421,7 +424,11 @@ async function doApi(env, ctx, req) {
     return json({ok: true});
   }
 
-  // LOG OUT: the stored key is removed, so collection stops; the stored days stay for when they sign in again.
+  // LOGOUT - CONTINUE COLLECTION (user, Dec 6 2026: three log-out options): only this browser's pass is cleared.
+  // The stored key stays, so the timer keeps recording, and other devices stay signed in.
+  if (op === "signout") return json({ok: true}, 200, signedOut);
+
+  // LOGOUT - STOP COLLECTION: the stored key is removed, so collection stops; the stored days stay for when they sign in again.
   if (op === "logout") {
     await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
     return json({ok: true}, 200, signedOut);
@@ -448,10 +455,12 @@ async function doApi(env, ctx, req) {
 // the option enabled on the HUB.").
 // One self-contained page. It reads everything through POST /api with the pass cookie (ops me + data) and draws
 // it with textContent only, so nothing stored can turn into markup.
-//   Log out                     -> op logout         removes the stored key (collection STOPS - user: "Logging out
-//                                                    would stop collection"), keeps the stored days, clears the pass
-//   Delete a day / all my data  -> op delete_day / delete_data   (director only; stays signed in)
-//   Log out and delete my data  -> op logout_delete  key + every stored day gone, pass cleared; asks to type DELETE
+//   Delete a day / all my data              -> op delete_day / delete_data   (director only; stays signed in)
+//   Logout - Continue Collection            -> op signout        this browser's pass only; key + collection stay
+//   Logout - Stop Collection                -> op logout         removes the stored key (collection STOPS), keeps
+//                                                                the stored days, signed out everywhere
+//   Logout - Stop Collection & Delete Data  -> op logout_delete  key + every stored day gone; asks to type DELETE
+//   The four buttons are stacked together at the bottom of the page.
 // The shared public company list is never deleted by these - it isn't tied to a player.
 // =====================================================================================================
 const PAGE_CSS = `
@@ -495,6 +504,7 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 #veil .card{max-width:420px;width:100%;background:#17171b}
 #veil ul{margin:6px 0 10px;padding-left:18px}
 .two-btn{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.stack p{margin:4px 0 14px}.stack p:last-child{margin-bottom:0}
 `;
 const PAGE_HEAD = title => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>${title}</title><style>${PAGE_CSS}</style></head><body><main>`;
@@ -506,7 +516,7 @@ const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `
 <div id="app"><p class="dim">Loading…</p></div>
 </main>
 <div id="veil" role="dialog" aria-modal="true" aria-labelledby="vt"><div class="card red">
-<b id="vt" style="font-size:16px">Log out and delete my data?</b>
+<b id="vt" style="font-size:16px">Log out, stop collection and delete data?</b>
 <p class="dim" style="margin-top:10px">Removed from the Hub:</p><ul id="vl"></ul>
 <p class="dim">Not removed: the shared public list of companies of your type, which isn't tied to you.</p>
 <p style="color:#f0c060;font-size:12.5px">This cannot be undone. Signing in again later starts a new history from that day.</p>
@@ -540,9 +550,6 @@ cell("Key access",({1:"Public",2:"Minimal",3:"Limited",4:"Full"})[m.key.level]||
 if(m.key.state==="bad")card.append(el("p","bad","Torn refused your stored key"+(m.key.error?" ("+m.key.error+")":"")+". Collection is paused - sign in again with a working key."));
 if(m.director&&m.key.level&&m.key.level<3)card.append(el("p","bad","This key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."));
 card.append(el("p","dim","Your key is stored encrypted on the Hub and used only by its daily timer."));
-const lo=el("button","b2 full","Log out");lo.type="button";lo.onclick=async()=>{if(!confirm("Log out? Your stored key is removed and daily collection stops. Your stored days are kept and are there when you sign in again."))return;
-lo.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);lo.disabled=false}};
-card.append(lo,el("p","dim","Removes your stored key and signs you out, so daily collection stops. Your stored days are kept."));
 if(m.key.state!=="ok"){const si=el("button","b1 full","Sign in again");si.type="button";si.onclick=()=>location.href="/signin";card.append(si)}
 app.append(card);
 // --- Hub collection ---
@@ -564,22 +571,31 @@ del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? Th
 list.append(row)});
 if(d.days.length>5){const row=el("div","day"),mb=el("button","b5 full",showAll?"Show fewer":"Show all "+d.days.length+" days");mb.type="button";mb.style.width="100%";mb.onclick=()=>{showAll=!showAll;draw()};row.append(mb);list.append(row)}
 app.append(list)}
-if(m.director){const da=el("button","b3 full","Delete all my company's data");da.type="button";da.disabled=!d.days.length;
-da.onclick=async()=>{if(!confirm("Delete all "+d.days.length+" stored days for "+c.name+"? This cannot be undone. You stay signed in and collection continues from the next run."))return;da.disabled=true;
-const r=await api("delete_data");if(r.ok){say("All stored days deleted.",true);load()}else{say(r.error||"Could not delete.",false);da.disabled=false}};
-app.append(da,el("p","dim","Deletes every stored day for "+c.name+" from the Hub. You stay signed in and collection continues from the next run."))}
-else app.append(el("p","dim","Only the company's director can delete its stored days."))}
+if(!m.director)app.append(el("p","dim","Only the company's director can delete its stored days."))}
 // --- shared ---
 app.append(el("h2","","Shared data"));
 const sh=el("div","card"),sg=el("div","grid two");sg.append(cell("Companies of your type",d.field.companies===null?"—":String(d.field.companies)),cell("Days captured",String(d.field.days)));
 sh.append(sg,el("p","dim","The daily list of companies of your type is public Torn data. It is shared with other signed-in players of the same company type and isn't tied to you, so it is not removed when you delete your data."));app.append(sh);
-// --- leave ---
-const lh=el("h2","red","Leave the Hub");app.append(lh);
-const lc=el("div","card red"),ld=el("button","b4 full","Log out and delete my data");ld.type="button";
-ld.onclick=()=>{const ul=$("vl");ul.textContent="";ul.append(el("li","","Your stored Torn API key"));
+// --- data and log out: the four actions grouped and stacked at the bottom (user, Dec 6 2026: "Log Out should have 3
+// separate options. Stack these options ontop of eachother at the bottom of the page so that they're grouped together,
+// with the 'Delete my companies data' button." - Logout - Continue Collection / Stop Collection / Stop Collection &
+// Delete Data) ---
+app.append(el("h2","","Data and log out"));
+const grp=el("div","card stack");
+const act=(cls,label,note,fn,off)=>{const bt=el("button",cls+" full",label);bt.type="button";if(off)bt.disabled=true;bt.onclick=()=>fn(bt);grp.append(bt,el("p","dim",note))};
+if(m.director&&c)act("b3","Delete my company's data","Deletes every stored day for "+c.name+". You stay signed in and collection continues from the next run.",async bt=>{
+if(!confirm("Delete all "+d.days.length+" stored days for "+c.name+"? This cannot be undone. You stay signed in and collection continues from the next run."))return;bt.disabled=true;
+const r=await api("delete_data");if(r.ok){say("All stored days deleted.",true);load()}else{say(r.error||"Could not delete.",false);bt.disabled=false}},!d.days.length);
+act("b2","Logout - Continue Collection","Signs this browser out. Your key stays on the Hub and daily collection continues.",async bt=>{
+bt.disabled=true;const r=await api("signout");if(r.ok)location.href="/signin?bye=1";else{say(r.error||"Could not log out.",false);bt.disabled=false}});
+act("b2","Logout - Stop Collection","Removes your stored key and signs you out everywhere, so daily collection stops. Your stored days are kept for when you sign in again.",async bt=>{
+if(!confirm("Log out and stop collection? Your stored key is removed and the Hub stops recording your company. Your stored days are kept."))return;
+bt.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);bt.disabled=false}});
+act("b4","Logout - Stop Collection & Delete Data",m.director&&c?"Removes your stored key and every stored day for "+c.name+", and signs you out everywhere. This cannot be undone.":"Removes your stored key and signs you out everywhere. This cannot be undone.",()=>{
+const ul=$("vl");ul.textContent="";ul.append(el("li","","Your stored Torn API key"));
 if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stored day"+(d.days.length===1?"":"s"):"Any stored days")+" for "+c.name));
-ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()};
-lc.append(ld,el("p","dim",m.director&&c?"Removes your stored key and every stored day for "+c.name+", then signs you out. The Hub stops collecting for your company. This cannot be undone.":"Removes your stored key and signs you out. This cannot be undone."));app.append(lc)}
+ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()});
+app.append(grp)}
 $("vc").addEventListener("input",()=>{$("vy").disabled=$("vc").value.trim()!=="DELETE"});
 $("vn").onclick=()=>{$("veil").style.display="none"};
 $("vy").onclick=async()=>{$("vy").disabled=true;try{const r=await api("logout_delete",{confirm:"DELETE"});if(r.ok)location.href="/signin?gone=1";else{$("veil").style.display="none";say(r.error||"Could not delete.",false)}}catch(e){$("veil").style.display="none"}};
@@ -624,6 +640,7 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 </main><script>
 const f=document.getElementById("f"),b=document.getElementById("b"),o=document.getElementById("out");
 const show=(t,ok)=>{o.textContent=t;o.className=ok?"ok":"bad";o.style.display="block"};
+if(/[?&]bye=1/.test(location.search))show("Logged out of this browser. Your key is still on the Hub and daily collection continues.",true);
 if(/[?&]out=1/.test(location.search))show("Logged out. Your stored key was removed and daily collection has stopped. Your stored days are kept.",true);
 if(/[?&]gone=1/.test(location.search))show("Logged out. Your stored key and your company's stored days were deleted.",true);
 f.addEventListener("submit",async e=>{e.preventDefault();b.disabled=true;
