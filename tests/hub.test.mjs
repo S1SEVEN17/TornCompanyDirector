@@ -99,24 +99,19 @@ ok(q("SELECT ok FROM run_log WHERE kind='daily'").length === 1, "run logged");
 const b = await post("/login", {key: "BBBBBBBBBBBBBBBB"}); await settle();
 const c = await post("/login", {key: "CCCCCCCCCCCCCCCC"}); await settle();
 const d = await post("/login", {key: "DDDDDDDDDDDDDDDD"}); await settle();
+// DIRECTORS ONLY: an employee and a jobless player get an error and nothing is stored for them
+ok(c.status === 403 && c.not_director && !c.session && d.status === 403 && !d.session, "non-directors can't sign in");
+ok(q("SELECT COUNT(*) c FROM users WHERE pid IN (333, 444)")[0].c === 0, "nothing stored for a non-director");
 ok(q("SELECT COUNT(*) c FROM company_day")[0].c === 2, "second director's company collected");
-ok(c.ok && !c.me.director && c.me.company.id === 105904, "employee signs in, not a director");
-ok(d.ok && d.me.company === null, "jobless player signs in with no company");
 // privacy: each director sees only their own company; the employee sees their company's
-const ha = await post("/api", {s: a.session, op: "history"}), hb = await post("/api", {s: b.session, op: "history"}), hd = await post("/api", {s: d.session, op: "history"});
-ok(ha.company === 105904 && hb.company === 700 && ha.days.length === 1 && hd.status === 403, "history is per company (jobless: none)");
-ok((await post("/api", {s: c.session, op: "history"})).status === 403, "directors only: an employee can't read the company's days");
-ok((await post("/api", {s: c.session, op: "day"})).status === 403 && (await post("/api", {s: c.session, op: "export"})).status === 403, "directors only: day + export refused to an employee");
-const cdata = await post("/api", {s: c.session, op: "data"});
-ok(cdata.ok && cdata.director_only && cdata.days.length === 0 && cdata.field.companies === 230, "employee's data view: no stored days, shared field still visible");
-const cme = await post("/api", {s: c.session, op: "me"});
-ok(cme.ok && cme.today_captured === null && cme.warning === null, "employee's me: no company record, no warning");
+const ha = await post("/api", {s: a.session, op: "history"}), hb = await post("/api", {s: b.session, op: "history"});
+ok(ha.company === 105904 && hb.company === 700 && ha.days.length === 1, "history is per company");
+
 // import (Company Console history)
 const snap = (dd, extra) => Object.assign({ts: Date.parse(dd + "T18:30:00Z"), reportTs: Date.parse(dd + "T18:07:00Z") / 1000, locked: true, rating: 7, weeklyIncome: 500000000,
   dailyIncome: 70000000, weeklyCustomers: 470, dailyCustomers: 70, employees: 6, emp: [{id: 1, name: "Harlan", position: "Guard", total: 120}], stock: []}, extra || {});
 const today0 = me.day, y1 = new Date(Date.parse(today0 + "T12:00:00Z") - 864e5).toISOString().slice(0, 10), y2 = new Date(Date.parse(today0 + "T12:00:00Z") - 2 * 864e5).toISOString().slice(0, 10);
 const fut = new Date(Date.parse(today0 + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
-ok((await post("/api", {s: c.session, op: "import", days: {[y1]: snap(y1)}})).status === 403, "import: employee refused");
 const before0 = q("SELECT data FROM company_day WHERE company_id = 105904 AND day = ?", today0)[0].data;
 const im = await post("/api", {s: a.session, op: "import", first: true, days: {[today0]: snap(today0), [y1]: snap(y1), [y2]: snap(y2), "2026-13-99x": snap(y1), [fut]: snap(fut), "2026-01-04": snap("2026-01-04", {weekly: true})}});
 ok(im.ok && im.added === 2 && im.skipped === 1 && im.invalid === 3, "import: 2 added, today's collected day skipped, 3 unusable (" + JSON.stringify(im) + ")");
@@ -138,9 +133,8 @@ ok(ad.imported === 2 && ad.days.length === 3 && (await post("/api", {s: a.sessio
 await post("/api", {s: a.session, op: "delete_day", day: y1}); await post("/api", {s: a.session, op: "delete_day", day: y2});
 const day = await post("/api", {s: b.session, op: "day"});
 ok(day.ok && day.data.company.ID === 700, "day returns the caller's own company only");
-const fld = await post("/api", {s: c.session, op: "field"});
+const fld = await post("/api", {s: a.session, op: "field"});
 ok(fld.ok && fld.companies.length === 230 && fld.companies[0].weekly_income >= fld.companies[1].weekly_income, "field shared with same-type players, sorted");
-ok((await post("/api", {s: d.session, op: "field"})).status === 404, "no field for a player without a company");
 
 // 5. stars
 const st = await post("/api", {s: a.session, op: "stars"});
@@ -171,7 +165,6 @@ ok(pf.ok && pf.result.company === "done" && q("SELECT source FROM company_day WH
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
 const dsum = await post("/api", {s: b.session, op: "data"});
 ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 230, "data: stored days + shared field summary");
-ok((await post("/api", {s: c.session, op: "delete_data"})).status === 403, "an employee cannot delete the company's days");
 await post("/api", {s: b.session, op: "delete_day", day: dsum.days[1].day});
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 1, "delete_day removes one day");
 ok((await post("/api", {s: b.session, op: "logout_delete"})).status === 400, "logout_delete needs DELETE typed");
@@ -224,6 +217,18 @@ Date.now = () => at("23", "30");
 const w2 = (await post("/api", {s: a3.session, op: "me"})).warning;
 ok(w2 && w2.kind === "missing", "warning: still missing after the last retry");
 Date.now = realNow;
+
+// 7d. a director who loses the role: the company read gets Torn 7 -> key removed, signed out, days kept; can't sign in
+await post("/api", {s: a3.session, op: "pull"});           // re-collect today so there is a day to keep
+const keptDays = q("SELECT COUNT(*) c FROM company_day WHERE company_id = 105904")[0].c;
+KEYS.AAAAAAAAAAAAAAAA.job = {job: "Employee", position: "Guard", company_id: 105904, company_name: "FAFO LLC", company_type: 37};
+env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 974757").run();
+await post("/api", {s: a3.session, op: "pull", force: true});
+const lost = q("SELECT director, key_sealed, key_state FROM users WHERE pid = 974757")[0];
+ok(lost.director === 0 && lost.key_sealed === null && lost.key_state === "none", "lost director role: stored key removed, collection stops");
+ok((await post("/api", {s: a3.session, op: "me"})).status === 401, "lost director role: signed out everywhere");
+ok(keptDays >= 1 && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 105904")[0].c === keptDays, "lost director role: company days kept");
+ok((await post("/login", {key: "AAAAAAAAAAAAAAAA"})).status === 403, "lost director role: can't sign in again");
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);

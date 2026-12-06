@@ -52,6 +52,11 @@
 //   - Weekly income "always rolls over for 7 days total. However, that weekly income is checked on Sundays and the
 //     star ranking goes up or down based on it compared to other companies weekly income." -> op "stars" works from
 //     the Sunday field captures.
+//   - "Employees should not be able to use this tool at all. Signing in while not a director should just give you
+//     an error." -> /login refuses anyone Torn doesn't list as a company director, and stores nothing for them. A
+//     director who later loses the role (Torn error 7 on the company read) has their stored key removed - collection
+//     stops and they are signed out everywhere; their company's stored days are kept for the next director sign-in.
+//   - Refresh Hub cooldown in the script: 2 minutes (user, Dec 6 2026: "2 minutes is fine for the cooldown.").
 //   - The script shows ONLY Hub snapshots (no live Torn calls from the device); its "Refresh Hub" button re-reads
 //     the Hub with a cooldown kept in the script.
 // =====================================================================================================
@@ -205,6 +210,9 @@ async function doLogin(env, ctx, req) {
   const job = prof.job || {};
   const cid = num(job.company_id) || null;
   const director = !!cid && /director/i.test(String(job.job || job.position || ""));
+  // DIRECTORS ONLY (user, Dec 6 2026): a player who isn't a company director gets an error and nothing is stored.
+  if (!director) return fail("Torn Company Director is for company directors only. Torn doesn't list " + String(prof.name || "this player") +
+    " as the director of a company, so nothing was stored.", 403, {not_director: true});
   const now = Date.now();
   await env.DB.prepare(`INSERT INTO users (pid, name, key_sealed, key_state, key_err, key_level, company_id, company_name, company_type, director, created, last_login)
       VALUES (?1, ?2, ?3, 'ok', NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
@@ -247,8 +255,9 @@ async function pullCompany(env, u, force, source) {
   let d;
   try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees,stock&key=${encodeURIComponent(key)}`); }
   catch (e) {
-    // 7 = "incorrect ID-entity relation": no longer the director of a company
-    if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0 WHERE pid = ?").bind(u.pid).run(); return "skip"; }
+    // 7 = "incorrect ID-entity relation": no longer the director of a company. Directors only -> their stored key is
+    // removed (collection stops, signed out everywhere); the company's stored days are kept.
+    if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
     await keyFailed(env, u, e);
     const why = e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : e.message;
     await pullFailed(env, u, why);
@@ -390,6 +399,9 @@ async function doApi(env, ctx, req) {
   // session list to keep. (A key Torn rejected, state 'bad', still lets them in to see why and sign in again.)
   if (!u || u.key_state === "none") return fail("Sign in again.", 401, {signin: true});
   const op = String(b.op || "");
+  // DIRECTORS ONLY: a stored player who isn't (or is no longer) a director can only log out.
+  if (!u.director && !["signout", "logout", "logout_delete", "forget"].includes(op))
+    return fail("Torn Company Director is for company directors only.", 403, {not_director: true, signin: true});
   const signedOut = {"Set-Cookie": setCookie("", 0)};
 
   // A company's stored days are its DIRECTOR's alone (user, Dec 6 2026: "Directors only.").
@@ -771,6 +783,7 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 <tr><td>Purpose of use</td><td>Daily company history and star-rating tracking.</td></tr>
 <tr><td>Key storage</td><td>Stored encrypted on this Hub, used only by its daily timer. Never shown again or sent anywhere but Torn. You can remove it at any time.</td></tr>
 <tr><td>Key access level</td><td>Limited Access (a director's company data needs it).</td></tr>
+<tr><td>Who can sign in</td><td>Company directors only.</td></tr>
 </table>
 <form id="f"><label for="k">Torn API key</label>
 <input id="k" name="key" type="password" autocomplete="off" maxlength="16" required>
@@ -808,8 +821,8 @@ export default {
       if (url.pathname === "/" && req.method === "GET") {
         // the account page for a signed-in player; anyone else goes to the sign-in page
         const pid = await readSession(env, cookieSession(req));
-        const u = pid ? await env.DB.prepare("SELECT key_state FROM users WHERE pid = ?").bind(pid).first() : null;
-        if (!u || u.key_state === "none") return new Response(null, {status: 302, headers: {Location: "/signin", "Cache-Control": "no-store"}});
+        const u = pid ? await env.DB.prepare("SELECT key_state, director FROM users WHERE pid = ?").bind(pid).first() : null;
+        if (!u || u.key_state === "none" || !u.director) return new Response(null, {status: 302, headers: {Location: "/signin", "Cache-Control": "no-store"}});
         return new Response(ACCOUNT_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
           "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}});
       }
