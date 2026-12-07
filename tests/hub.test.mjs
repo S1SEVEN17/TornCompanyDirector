@@ -259,6 +259,22 @@ ok(ck2.status === 429 && ck2.retry_in > 0, "check: one request per 10 s");
 const many = Array.from({length: 15}, (_, i) => 200 + i); env.DB._db.prepare("UPDATE users SET last_check = NULL WHERE pid = 555").run();
 ok(Object.keys((await post("/api", {s: e1.session, op: "check", ids: many})).players).length === 10, "check: at most 10 players per request");
 
+// 7f. opt-in settings sync
+const sx = await post("/login", {key: "EEEEEEEEEEEEEEEE"}); await settle();
+ok((await post("/api", {s: sx.session, op: "settings_get"})).updated === null, "settings sync: nothing saved until turned on");
+const sp1 = await post("/api", {s: sx.session, op: "settings_put", updated: 2000, data: {positions: {Guard: {man: 1}}}});
+const sp2 = await post("/api", {s: sx.session, op: "settings_put", updated: 1000, data: {positions: {Guard: {man: 99}}}});
+const sg = await post("/api", {s: sx.session, op: "settings_get"});
+ok(sp1.ok && sp1.kept && sp2.ok && !sp2.kept && sg.updated === 2000 && sg.data.positions.Guard.man === 1, "settings sync: newest copy wins");
+ok((await post("/api", {s: sx.session, op: "me"})).settings_updated === 2000, "me reports when settings were last synced");
+ok((await post("/api", {s: sx.session, op: "settings_put", data: {x: "y".repeat(100001)}})).status === 413, "settings sync: size limit");
+ok((await post("/api", {s: sx.session, op: "export"})).synced_settings.data.positions.Guard.man === 1, "export includes synced settings");
+await post("/api", {s: sx.session, op: "settings_delete"});
+ok((await post("/api", {s: sx.session, op: "settings_get"})).updated === null, "settings sync: turned off removes the Hub copy");
+await post("/api", {s: sx.session, op: "settings_put", updated: 3000, data: {a: 1}});
+await post("/api", {s: sx.session, op: "logout_delete", confirm: "DELETE"});
+ok(q("SELECT COUNT(*) c FROM user_settings WHERE pid = 555")[0].c === 0, "Stop Collection & Delete Data removes synced settings");
+
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");

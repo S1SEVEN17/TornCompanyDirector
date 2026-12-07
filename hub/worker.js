@@ -84,6 +84,7 @@ const COMP_TTL = 864e5;           // a rival's roster: re-read daily
 const COMP_MAX = 8;               // rivals per compositions request (the Console compared the 8 closest above)
 const CHECK_MAX = 10;             // players per Hiring check request
 const CHECK_GAP_MS = 10000;       // one check request per 10 s per director
+const SETTINGS_MAX = 100000;     // synced settings JSON at most
 const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Pull Data", import: "imported from Company Console"};
 
 const enc = new TextEncoder();
@@ -398,6 +399,10 @@ async function runDaily(env) {
 //                           every tab of the script shows
 //   reference               torn/companies (position stat requirements), cached a week on the Hub
 //   compositions {ids:[...]}   up to 8 rival companies' position counts, each cached a day on the Hub
+//   settings_get            OPT-IN SETTINGS SYNC (user, Dec 7 2026: "Yes, make this an opt-in setting."): the copy
+//                           saved by "Sync settings between devices" -> {updated, data} (updated null = none)
+//   settings_put {data, updated}   save it (newest `updated` wins; at most SETTINGS_MAX bytes)
+//   settings_delete         remove it (the script does this when sync is turned off)
 //   check {ids:[...]}       Hiring: up to 10 players' public profiles (name, level, age, last action, job,
 //                           status); one request per 10 s
 //   field {day}             the field of my company type on a day (default: latest complete capture)
@@ -438,6 +443,7 @@ async function doApi(env, ctx, req) {
     return json({ok: true, me: publicUser(u), day: hubDay(), today_captured: today ? today.captured : null, today_source: today ? today.source : null,
       last_run: last ? {at: last.at, ok: !!last.ok} : null, warning: warningFor(u, today ? today.captured : null),
       pull_ready_in: u.last_manual ? Math.max(0, MANUAL_GAP_MS - (Date.now() - u.last_manual)) : 0,
+      settings_updated: ((await env.DB.prepare("SELECT updated FROM user_settings WHERE pid = ?").bind(pid).first()) || {}).updated || null,
       schedule: "19:00 TCT daily, retried 19:20, 19:40, 21:00 and 23:00"});
   }
 
@@ -463,8 +469,10 @@ async function doApi(env, ctx, req) {
     const rows = (await env.DB.prepare(`SELECT day, captured, source, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data
         FROM company_day WHERE company_id = ? ORDER BY day`).bind(u.company_id).all()).results || [];
     rows.forEach(r => { try { r.data = JSON.parse(r.data); } catch (e) { r.data = null; } });
+    const st = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(pid).first();
+    let settings = null; if (st) { try { settings = {updated: st.updated, data: JSON.parse(st.data)}; } catch (e) { settings = null; } }
     return json({ok: true, hub: "Torn Company Director Hub", exported: Date.now(), company: {id: u.company_id, name: u.company_name, type: u.company_type},
-      director: {id: u.pid, name: u.name}, days: rows});
+      director: {id: u.pid, name: u.name}, days: rows, synced_settings: settings});
   }
 
   // IMPORT COMPANY CONSOLE HISTORY (user, Dec 6 2026: "Add an import button onto the new script."). The script reads
@@ -507,6 +515,27 @@ async function doApi(env, ctx, req) {
       : {at: res.at, added: prev.added + res.added, skipped: prev.skipped + res.skipped, invalid: prev.invalid + res.invalid};
     await env.DB.prepare("UPDATE users SET last_import = ? WHERE pid = ?").bind(JSON.stringify(sum), pid).run();
     return json({ok: true, added: res.added, skipped, invalid, total: sum});
+  }
+
+  if (op === "settings_get") {
+    const r = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(pid).first();
+    let data = null; if (r) { try { data = JSON.parse(r.data); } catch (e) { data = null; } }
+    return json({ok: true, updated: r ? r.updated : null, data});
+  }
+  if (op === "settings_put") {
+    if (!b.data || typeof b.data !== "object" || Array.isArray(b.data)) return fail("Nothing to save.", 400);
+    const text = JSON.stringify(b.data);
+    if (text.length > SETTINGS_MAX) return fail("Those settings are too large to sync.", 413);
+    const at = Math.min(Date.now() + 60000, Number(b.updated) || Date.now());
+    // newest wins: an older copy (a device that was offline) never replaces a newer one
+    await env.DB.prepare(`INSERT INTO user_settings (pid, updated, data) VALUES (?, ?, ?)
+        ON CONFLICT(pid) DO UPDATE SET updated = excluded.updated, data = excluded.data WHERE excluded.updated >= user_settings.updated`).bind(pid, at, text).run();
+    const r = await env.DB.prepare("SELECT updated FROM user_settings WHERE pid = ?").bind(pid).first();
+    return json({ok: true, updated: r ? r.updated : at, kept: !!r && r.updated === at});
+  }
+  if (op === "settings_delete") {
+    await env.DB.prepare("DELETE FROM user_settings WHERE pid = ?").bind(pid).run();
+    return json({ok: true});
   }
 
   if (op === "latest") {
@@ -686,6 +715,8 @@ async function doApi(env, ctx, req) {
     if (op === "logout_delete" && b.confirm !== "DELETE") return fail("Type DELETE to confirm.", 400);
     await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
     if (wipe && u.director && u.company_id) await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+    // the opt-in synced settings are this player's data too
+    if (wipe) await env.DB.prepare("DELETE FROM user_settings WHERE pid = ?").bind(pid).run();
     return json({ok: true}, 200, signedOut);
   }
 
@@ -862,9 +893,10 @@ bt.disabled=true;const r=await api("signout");if(r.ok)location.href="/signin?bye
 act("b2","Logout - Stop Collection","Removes your stored key and signs you out everywhere, so daily collection stops. Your stored days are kept for when you sign in again.",async bt=>{
 if(!confirm("Log out and stop collection? Your stored key is removed and the Hub stops recording your company. Your stored days are kept."))return;
 bt.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);bt.disabled=false}});
-act("b4","Logout - Stop Collection & Delete Data",m.director&&c?"Removes your stored key and every stored day for "+c.name+", and signs you out everywhere. This cannot be undone.":"Removes your stored key and signs you out everywhere. This cannot be undone.",()=>{
+act("b4","Logout - Stop Collection & Delete Data",m.director&&c?"Removes your stored key, every stored day for "+c.name+" and any synced settings, and signs you out everywhere. This cannot be undone.":"Removes your stored key and signs you out everywhere. This cannot be undone.",()=>{
 const ul=$("vl");ul.textContent="";ul.append(el("li","","Your stored Torn API key"));
 if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stored day"+(d.days.length===1?"":"s"):"Any stored days")+" for "+c.name));
+if(ME.settings_updated)ul.append(el("li","","Your synced settings (position requirements, roster plan, wage rules)"));
 ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()});
 app.append(grp)}
 $("vc").addEventListener("input",()=>{$("vy").disabled=$("vc").value.trim()!=="DELETE"});

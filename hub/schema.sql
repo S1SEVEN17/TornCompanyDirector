@@ -89,3 +89,12 @@ CREATE TABLE IF NOT EXISTS kv (
   at INTEGER NOT NULL,
   v  TEXT
 );
+
+-- Opt-in settings sync (added Dec 7 2026; user: "Yes, make this an opt-in setting."): one row per player who turned
+-- "Sync settings between devices" on in the script - position requirements, roster plan and wage rules, as JSON.
+-- Removed when they turn it off, and by "Logout - Stop Collection & Delete Data".
+CREATE TABLE IF NOT EXISTS user_settings (
+  pid     INTEGER PRIMARY KEY,
+  updated INTEGER NOT NULL,     -- ms, set by the device that saved it (newest wins)
+  data    TEXT NOT NULL
+);
