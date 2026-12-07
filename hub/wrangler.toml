@@ -6,10 +6,14 @@ main = "worker.js"
 compatibility_date = "2025-06-01"
 workers_dev = true
 
-# The timer (UTC = Torn time). Torn's company report lands at 18:00 TCT; the user asked for one hour after it
-# "to ensure all company transactions have completed". The later entries are retries: a run only does what the
-# day is still missing, so they cost nothing when 19:00 went well.
+# The timer (UTC = Torn time). Dec 7 2026 (user): "move the hub read to 18:05 with reads every 5 minutes until a new
+# record is captured. Once captured, no more polls. Sometimes Torn takes 15-30 minutes to fully process all company
+# updates" and "An update should happen by 19:00." and trains: "Start at 18:05 and end when there are no trains
+# remaining, every 15 minutes."
+#   - every 5 minutes 18:05-18:55: the daily read (only companies still missing today's record)
+#   - every 15 minutes the rest of the day, 19:00 included: 19:00 is the daily read's last try; every run also does
+#     the staff updates (trains) - see worker.js scheduled()
 [triggers]
-crons = ["0,20,40 19 * * *", "0 21,23 * * *"]
+crons = ["5-55/5 18 * * *", "0,15,30,45 0-17,19-23 * * *"]
 
 # Secret (put by the deploy from the repository secret of the same name): TCD_SECRET

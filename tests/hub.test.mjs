@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const worker = (await import(path.join(here, "../hub/worker.js"))).default;
+// A fixed clock: 18:40 TCT today - inside the 18:05-19:00 daily read window, and after 18:30 so the field is read too.
+const T0 = Date.parse(new Date().toISOString().slice(0, 10) + "T18:40:00Z");
+Date.now = () => T0;
 
 // ---- D1 stand-in ----
 function d1() {
@@ -39,6 +42,8 @@ const KEYS = {
   EEEEEEEEEEEEEEEE: {pid: 555, name: "Director5", job: {job: "Director", company_id: 800, company_name: "Late Co", company_type: 37}, level: 3},
 };
 let dead = new Set(), calls = [], fieldSize = 230, failSearchOnce = false;
+// stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
+let stale = false, trainsLeft = 9;
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || ""));
@@ -56,8 +61,11 @@ globalThis.fetch = async url => {
   if (u.pathname === "/key/") return J({access_level: who.level});
   if (u.pathname === "/company/") {
     if (who.job.job !== "Director") return J({error: {code: 7, error: "Incorrect ID-entity relation"}});
-    return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: 7, weekly_income: 512000000, daily_income: 78300000,
-      weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1}, company_employees: {101: {name: "Harlan"}}, company_stock: {}});
+    // the day's figures change every report day (so the rollover check sees a new day), unless `stale`
+    const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5) - (stale ? 1 : 0), v = (dn % 100) * 1000;
+    return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: 7, weekly_income: 512000000 + v, daily_income: 78300000 + v,
+      weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1, trains_available: trainsLeft},
+      company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50}}, company_stock: {}});
   }
   if (u.pathname === "/v2/company/search") {
     if (failSearchOnce) { failSearchOnce = false; return J({error: {code: 5, error: "Too many requests"}}); }
@@ -99,9 +107,9 @@ const me = await post("/api", {s: a.session, op: "me"});
 ok(me.ok && me.me.id === 974757 && me.today_captured, "me");
 
 // 3. the timed run does nothing twice
-calls = []; await worker.scheduled({}, env, ctx); await settle();
+calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(calls.length === 0, "timed run makes no Torn call when the day is complete (made " + calls.length + ")");
-ok(q("SELECT ok FROM run_log WHERE kind='daily'").length === 1, "run logged");
+ok(q("SELECT ok FROM run_log WHERE kind='daily'").length === 0, "a run with nothing to do writes no log line (the 5-minute runs stay quiet)");
 
 // 4. a second company, an employee and a jobless player
 const b = await post("/login", {key: "BBBBBBBBBBBBBBBB"}); await settle();
@@ -151,12 +159,12 @@ ok(st.ok && st.latest && st.latest.ratings.length >= 2 && st.latest.ratings[0].r
 // 6. next day: a dead key is retired, the other director is still collected, the field survives a 429
 const realNow = Date.now; Date.now = () => realNow() + 86400000;
 dead.add("AAAAAAAAAAAAAAAA"); failSearchOnce = true; calls = [];
-await worker.scheduled({}, env, ctx); await settle();
+await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(q("SELECT key_state FROM users WHERE pid = 974757")[0].key_state === "bad", "refused key marked bad");
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 2, "other company still collected next day");
 ok(["timer", "retry"].includes(q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source), "timed run tags its day timer/retry");
 ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 1, "field not marked complete after a 429");
-await worker.scheduled({}, env, ctx); await settle();
+await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 2, "retry run completes the field");
 const me2 = await post("/api", {s: a.session, op: "me"});
 ok(me2.me.key.state === "bad", "player is told their key stopped working");
@@ -165,11 +173,10 @@ ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refuse
 
 // 7. pull limit + forget
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
-ok(p1.ok && p1.result.company === "have" && p2.status === 429 && p2.retry_in > 0, "pull: nothing to do, then rate limited");
-ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Pull Data is available again");
-env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 222").run();
-const pf = await post("/api", {s: b.session, op: "pull", force: true});
-ok(pf.ok && pf.result.company === "done" && q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source === "pull", "Pull Data (force) re-reads today, source pull");
+ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0, "Update HUB on a stored day: staff update, then rate limited");
+ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Update HUB is available again");
+const kept700 = q("SELECT data, source, staff_at, trains_left FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
+ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the staff update sits beside it");
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
 const dsum = await post("/api", {s: b.session, op: "data"});
 ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 230, "data: stored days + shared field summary");
@@ -184,7 +191,7 @@ const home0 = await worker.fetch(new Request("https://hub.test/"), env, ctx);
 ok(home0.status === 302 && home0.headers.get("Location") === "/signin", "/ without a pass goes to sign-in");
 const home1 = await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: ck}}), env, ctx); const homeT = await home1.text();
 ok(home1.status === 200 && homeT.includes("Logged in as") && homeT.includes("logout_delete") && !homeT.includes("${"), "/ with a pass serves the account page");
-ok(homeT.includes("Download my data") && homeT.includes("Pull Data") && homeT.includes("Collection problem"), "account page has Download my data, Pull Data and the warning line");
+ok(homeT.includes("Download my data") && homeT.includes("Update HUB") && homeT.includes("Collection problem"), "account page has Download my data, Update HUB and the warning line");
 const viaCookie = await (await worker.fetch(new Request("https://hub.test/api", {method: "POST", headers: {Cookie: ck}, body: JSON.stringify({op: "me"})}), env, ctx)).json();
 ok(viaCookie.ok && viaCookie.me.id === 222, "/api accepts the pass cookie");
 // signout (Logout - Continue Collection): cookie cleared, key kept, session still good elsewhere
@@ -198,7 +205,7 @@ ok(q("SELECT key_sealed, key_state FROM users WHERE pid = 222")[0].key_sealed ==
 ok((await post("/api", {s: b.session, op: "me"})).status === 401, "after logout the old session is dead on every device");
 ok((await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: ck}}), env, ctx)).status === 302, "after logout / goes to sign-in");
 const before = q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c; Date.now = () => realNow() + 2 * 86400000;
-await worker.scheduled({}, env, ctx); await settle();
+await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === before, "logged-out company is not collected (collection stopped)");
 // sign in again: days are still there; then log out and delete
 const b2 = await post("/login", {key: "BBBBBBBBBBBBBBBB"}); await settle();
@@ -215,15 +222,17 @@ const rday = (await post("/api", {s: a3.session, op: "me"})).day;
 env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 105904").run();
 const at = (hh, mm) => Date.parse(rday + "T" + hh + ":" + mm + ":00Z");
 Date.now = () => at("18", "30");
-ok((await post("/api", {s: a3.session, op: "me"})).warning === null, "warning: none before the 19:00 run");
+ok((await post("/api", {s: a3.session, op: "me"})).warning === null, "warning: none while the 5-minute reads run");
+Date.now = () => at("19", "01");
+ok((await post("/api", {s: a3.session, op: "me"})).warning === null, "warning: the 19:00 read gets two minutes");
 env.DB._db.prepare("UPDATE users SET pull_err = 'Torn 5: Too many requests', pull_err_at = ? WHERE pid = 974757").run(at("19", "00"));
 Date.now = () => at("19", "30");
 const w1 = (await post("/api", {s: a3.session, op: "me"})).warning;
-ok(w1 && w1.kind === "failed" && w1.text.includes("Too many requests"), "warning: today's read failed");
+ok(w1 && w1.kind === "missing" && w1.text.includes("failed to pull today's data") && w1.text.includes("Too many requests") && w1.text.includes("Update HUB"), "warning after 19:00: failed to pull today's data, why, Update HUB");
 env.DB._db.prepare("UPDATE users SET pull_err = NULL, pull_err_at = NULL WHERE pid = 974757").run();
 Date.now = () => at("23", "30");
 const w2 = (await post("/api", {s: a3.session, op: "me"})).warning;
-ok(w2 && w2.kind === "missing", "warning: still missing after the last retry");
+ok(w2 && w2.kind === "missing", "warning: still missing late in the day");
 Date.now = realNow;
 
 // 7d. a director who loses the role: the company read gets Torn 7 -> key removed, signed out, days kept; can't sign in
@@ -274,6 +283,58 @@ ok((await post("/api", {s: sx.session, op: "settings_get"})).updated === null, "
 await post("/api", {s: sx.session, op: "settings_put", updated: 3000, data: {a: 1}});
 await post("/api", {s: sx.session, op: "logout_delete", confirm: "DELETE"});
 ok(q("SELECT COUNT(*) c FROM user_settings WHERE pid = 555")[0].c === 0, "Stop Collection & Delete Data removes synced settings");
+
+// 7g. Dec 7 2026: the 18:05 window with the rollover check, and the 15-minute staff updates until 0 trains
+dead.clear(); stale = false; trainsLeft = 9;
+KEYS.FFFFFFFFFFFFFFFF = {pid: 666, name: "Director6", job: {job: "Director", company_id: 900, company_name: "Window Co", company_type: 37}, level: 3};
+const f1 = await post("/login", {key: "FFFFFFFFFFFFFFFF"}); await settle();
+const fday0 = (await post("/api", {s: f1.session, op: "me"})).day;
+const nextDay = new Date(Date.parse(fday0 + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
+const atN = (hh, mm) => Date.parse(nextDay + "T" + hh + ":" + mm + ":00Z");
+const rows900 = () => q("SELECT day, source, trains_left, staff_at FROM company_day WHERE company_id = 900 ORDER BY day");
+const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); };
+// keep the other signed-in companies out of the counts
+env.DB._db.prepare("UPDATE users SET key_state = 'none' WHERE pid <> 666").run();
+await tick("17", "45");
+ok(rows900().length === 1 && calls.filter(c => c.startsWith("/company/")).length === 1, "17:45: yesterday's day still gets its 15-minute staff update (trains left)");
+stale = true;
+await tick("18", "05");
+ok(rows900().length === 1 && calls.filter(c => c.startsWith("/company/")).length === 1, "18:05: Torn still shows yesterday's figures -> nothing stored");
+await tick("18", "10");
+ok(rows900().length === 1, "18:10: still not processed -> still nothing stored");
+stale = false;
+await tick("18", "15");
+ok(rows900().length === 2 && rows900()[1].day === nextDay && rows900()[1].source === "retry" && rows900()[1].trains_left === 9, "18:15: Torn processed the day -> stored (retry), trains noted");
+await tick("18", "20");
+ok(calls.filter(c => c.startsWith("/company/")).length === 0, "18:20: day stored, no staff update due yet -> no Torn call");
+trainsLeft = 4;
+await tick("18", "30");
+ok(calls.filter(c => c === "/company/?detailed,employees").length === 1 && rows900()[1].trains_left === 4, "18:30: staff update (one call: detailed+employees), 4 trains left");
+const lat = await post("/api", {s: f1.session, op: "latest"});
+ok(lat.ok && lat.staff && lat.staff.trains_left === 4 && lat.staff.company_employees[101].manual_labor === 1250 && lat.data.company_detailed.trains_available === 9, "latest: the day's record unchanged + the newest staff update beside it");
+await tick("18", "35");
+ok(calls.length === 0 || calls.every(c => !c.startsWith("/company/")), "18:35: next staff update not due (15 minutes)");
+trainsLeft = 0;
+await tick("18", "45");
+ok(rows900()[1].trains_left === 0, "18:45: staff update sees 0 trains");
+await tick("19", "00"); await tick("19", "15"); await tick("21", "00");
+ok(calls.filter(c => c.startsWith("/company/")).length === 0, "0 trains left: no more staff updates that day");
+const mf = await post("/api", {s: f1.session, op: "me"});
+ok(mf.today_trains_left === 0 && mf.today_staff_at > 0 && mf.warning === null, "me: today's trains + staff time, no warning");
+// a day Torn never processes by 19:00 -> warning; Update HUB tries again
+const nextDay2 = new Date(Date.parse(nextDay + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
+const atM = (hh, mm) => Date.parse(nextDay2 + "T" + hh + ":" + mm + ":00Z");
+stale = true;
+for (const t of [["18", "05"], ["18", "30"], ["19", "00"]]) { Date.now = () => atM(...t); await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); }
+Date.now = () => atM("19", "05");
+const mw = await post("/api", {s: f1.session, op: "me"});
+ok(rows900().length === 2 && mw.warning && mw.warning.text.includes("failed to pull today's data") && mw.warning.text.includes("yesterday's figures"), "not processed by 19:00: nothing stored, warning says why");
+const u1 = await post("/api", {s: f1.session, op: "pull"});
+ok(u1.ok && u1.result.company === "notyet", "Update HUB while Torn still shows yesterday: notyet");
+stale = false; env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run();
+const u2 = await post("/api", {s: f1.session, op: "pull"});
+ok(u2.ok && u2.result.company === "done" && rows900().length === 3 && rows900()[2].source === "pull" && (await post("/api", {s: f1.session, op: "me"})).warning === null, "Update HUB after Torn processed: stored (Update HUB), warning gone");
+Date.now = () => T0;
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);

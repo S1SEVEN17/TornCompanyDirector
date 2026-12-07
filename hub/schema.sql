@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS company_day (
   daily_customers  INTEGER,
   employees        INTEGER,
   data             TEXT,
+  source           TEXT,                   -- see SOURCES in worker.js
+  staff            TEXT,                   -- latest staff update: {at, trains_left, employees, trains} (see runStaff)
+  staff_at         INTEGER,                -- ms of that update
+  trains_left      INTEGER,                -- trains available at the capture / latest staff update
   PRIMARY KEY (company_id, day)
 );
 

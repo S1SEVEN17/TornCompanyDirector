@@ -6,3 +6,6 @@ ALTER TABLE users ADD COLUMN pull_err TEXT;
 ALTER TABLE users ADD COLUMN pull_err_at INTEGER;
 ALTER TABLE users ADD COLUMN last_import TEXT;
 ALTER TABLE users ADD COLUMN last_check INTEGER;
+ALTER TABLE company_day ADD COLUMN staff TEXT;
+ALTER TABLE company_day ADD COLUMN staff_at INTEGER;
+ALTER TABLE company_day ADD COLUMN trains_left INTEGER;

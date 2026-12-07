@@ -74,7 +74,18 @@ const MAX_PAGES = 40;             // safety cap: 4,000 companies of one type
 const TORN_GAP_MS = 350;          // pause between Torn calls made with the same key
 const MANUAL_GAP_MS = 10 * 60 * 1000;   // "pull now" from the script: once per 10 minutes per player
 const REPORT_HOUR = 18;           // Torn's daily company report (TCT = UTC)
-const RUN_HOUR = 19;              // the timed run (wrangler.toml); the last retry is 23:00
+// DAILY READ WINDOW (user, Dec 7 2026: "move the hub read to 18:05 with reads every 5 minutes until a new record is
+// captured. Once captured, no more polls. Sometimes Torn takes 15-30 minutes to fully process all company updates,
+// so the timing which is normally 18:00 TCT can be delayed a bit." and "An update should happen by 19:00. If not,
+// add a manual 'Update HUB' button with an alert that it failed to pull todays data.")
+const WINDOW_START_MIN = 5;       // first daily read: 18:05
+const WINDOW_LAST_HOUR = 19;      // last timed daily read: 19:00 - after it a missing day is reported (warning)
+const FIELD_FROM_MIN = 30;        // the field (every company of a type) is read from 18:30, once Torn has usually
+                                  // processed every company - read earlier, part of it would still be yesterday's
+// STAFF UPDATES (user, Dec 7 2026, trains: "Start at 18:05 and end when there are no trains remaining, every 15
+// minutes." / "Continue polling if all trains haven't been used. Only when 0 trains remain should the updates stop.")
+const STAFF_GAP_MS = 15 * 60 * 1000 - 60 * 1000;   // 15 minutes between staff reads (a minute of slack for cron jitter)
+const RUN_HOUR = WINDOW_LAST_HOUR;   // older name kept for the warning code
 const IMPORT_MAX_DAYS = 60;       // days per import request (the script sends bigger histories in batches)
 const IMPORT_MAX_DAY_BYTES = 200000;   // one imported day's JSON at most
 const BODY_MAX = 1000000;         // request size limit (an import batch is the biggest request)
@@ -85,7 +96,7 @@ const COMP_MAX = 8;               // rivals per compositions request (the Consol
 const CHECK_MAX = 10;             // players per Hiring check request
 const CHECK_GAP_MS = 10000;       // one check request per 10 s per director
 const SETTINGS_MAX = 100000;     // synced settings JSON at most
-const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Pull Data", import: "imported from Company Console"};
+const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Update HUB", import: "imported from Company Console"};
 
 const enc = new TextEncoder();
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -188,20 +199,20 @@ const publicUser = u => ({
 // and on the Hub, instead of a day just quietly going missing"). One line or null, for the signed-in player only.
 //   - Torn refused the stored key                          -> collection is paused until they sign in again
 //   - a director's key is below Limited Access             -> the company can't be read
-//   - today's company read failed (after 19:00 TCT)        -> what went wrong; the retries are listed
-//   - today's record still missing after the last retry    -> suggest Pull Data
-// Before 19:00 TCT on a report day nothing is expected yet, so nothing is reported.
+//   - (Dec 7 2026) today's record still missing after the 19:00 read -> "failed to pull today's data" + Update HUB
+//     (the reason is added when Torn answered with an error, or still showed yesterday's figures)
+// Before 19:00 TCT on a report day the 5-minute reads are still running, so nothing is reported.
 function warningFor(u, todayCaptured, now) {
   now = now || Date.now();
   if (u.key_state === "bad") return {kind: "key", text: "Torn refused your stored key" + (u.key_err ? " (" + u.key_err + ")" : "") + ". Collection is paused until you sign in again with a working key."};
   if (!u.director || !u.company_id || u.key_state !== "ok") return null;
   if (u.key_level && u.key_level < 3) return {kind: "level", text: "Your stored key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."};
   if (todayCaptured) return null;
-  const runAt = Date.parse(hubDay(now) + "T" + String(RUN_HOUR).padStart(2, "0") + ":00:00Z");
-  if (now < runAt) return null;
-  if (u.pull_err && u.pull_err_at >= runAt) return {kind: "failed", text: "Today's collection failed (" + u.pull_err + "). The Hub retries at 19:20, 19:40, 21:00 and 23:00 TCT, or use Pull Data."};
-  if (now > runAt + (4 * 60 + 10) * 60000) return {kind: "missing", text: "Today's record is still missing after every retry. Use Pull Data to try again."};
-  return null;
+  const startAt = Date.parse(hubDay(now) + "T" + String(REPORT_HOUR).padStart(2, "0") + ":00:00Z");
+  const lastAt = Date.parse(hubDay(now) + "T" + String(WINDOW_LAST_HOUR).padStart(2, "0") + ":00:00Z");
+  if (now < lastAt + 2 * 60000) return null;   // the 19:00 read gets two minutes to finish
+  const why = u.pull_err && u.pull_err_at >= startAt ? " (" + u.pull_err + ")" : "";
+  return {kind: "missing", text: "The Hub failed to pull today's data from Torn by 19:00 TCT" + why + ". Use Update HUB to try again."};
 }
 
 // =====================================================================================================
@@ -234,7 +245,7 @@ async function doLogin(env, ctx, req) {
           cid, cid ? String(job.company_name || "") : null, cid ? num(job.company_type) : null, director ? 1 : 0, now).run();
   const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
   // start collecting straight away instead of waiting for 19:00 (only what today is still missing)
-  ctx.waitUntil(collectFor(env, u, false, "signin").catch(() => {}));
+  ctx.waitUntil(collectFor(env, u, "signin").catch(() => {}));
   const session = await makeSession(env, pid);
   return json({ok: true, session, me: publicUser(u), day: hubDay()}, 200, {"Set-Cookie": setCookie(session, SESSION_DAYS * 86400)});
 }
@@ -254,15 +265,18 @@ async function pullFailed(env, u, why) {
   await env.DB.prepare("UPDATE users SET pull_err = ?, pull_err_at = ? WHERE pid = ?").bind(String(why).slice(0, 200), Date.now(), u.pid).run();
 }
 
-// One director's own company for today's report day. Returns "done" | "have" | "skip" | "fail: …".
+// One director's own company for today's report day. Returns "done" | "have" | "notyet" | "skip" | "fail: …".
 // source = where the day came from (see SOURCES): signin | timer | retry | pull.
-async function pullCompany(env, u, force, source) {
+// ROLLOVER CHECK (Dec 7 2026): the 18:05 read can come before Torn has processed this company's report (the user:
+// "Sometimes Torn takes 15-30 minutes"). If today's daily income, daily customers AND weekly income all equal the
+// previous stored day's, Torn is still showing yesterday's figures: nothing is stored ("notyet") and the next
+// 5-minute read tries again. A stored day is never re-read ("Records never change once they are processed.") - the
+// `force` argument is gone; Update HUB on a day that is already stored does a staff update instead (op pull).
+async function pullCompany(env, u, source) {
   if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
   const day = hubDay();
-  if (!force) {
-    const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
-    if (have) return "have";
-  }
+  const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
+  if (have) return "have";
   let key; try { key = await openKey(env, u.key_sealed); } catch (e) { await pullFailed(env, u, "stored key unreadable"); return "fail: stored key unreadable"; }
   let d;
   try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees,stock&key=${encodeURIComponent(key)}`); }
@@ -284,13 +298,17 @@ async function pullCompany(env, u, force, source) {
   catch (e) { d.news_v2 = null; }
   const c = d.company || {};
   const cid = num(c.ID) || u.company_id;
-  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(company_id, day) DO UPDATE SET captured = excluded.captured, by_pid = excluded.by_pid, rating = excluded.rating,
-        weekly_income = excluded.weekly_income, daily_income = excluded.daily_income, weekly_customers = excluded.weekly_customers,
-        daily_customers = excluded.daily_customers, employees = excluded.employees, data = excluded.data, source = excluded.source`)
+  const prev = await env.DB.prepare("SELECT daily_income, daily_customers, weekly_income FROM company_day WHERE company_id = ? AND day < ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, day).first();
+  if (prev && prev.daily_income === num(c.daily_income) && prev.daily_customers === num(c.daily_customers) && prev.weekly_income === num(c.weekly_income)) {
+    await pullFailed(env, u, "Torn was still showing yesterday's figures");
+    return "notyet";
+  }
+  const trains = num(d.company_detailed && d.company_detailed.trains_available);
+  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source, trains_left)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(company_id, day) DO NOTHING`)
     .bind(cid, day, Date.now(), u.pid, num(c.rating), num(c.weekly_income), num(c.daily_income), num(c.weekly_customers), num(c.daily_customers),
-          num(c.employees_hired), JSON.stringify(d), SOURCES[source] ? source : null).run();
+          num(c.employees_hired), JSON.stringify(d), SOURCES[source] ? source : null, trains).run();
   await env.DB.prepare("UPDATE users SET last_pull = ?, pull_err = NULL, pull_err_at = NULL, company_id = ?, company_name = ?, company_type = ? WHERE pid = ?")
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
   return "done";
@@ -347,38 +365,90 @@ async function pullField(env, type, users) {
   return "fail: " + lastErr;
 }
 
-// everything one player's sign-in / "pull now" can fill in for today
-async function collectFor(env, u, force, source) {
-  const out = {company: await pullCompany(env, u, force, source), field: "skip"};
-  if (u.company_type) out.field = await pullField(env, u.company_type, [u]);
+// everything one player's sign-in / Update HUB can fill in for today (the field only from 18:30, see FIELD_FROM_MIN)
+async function collectFor(env, u, source) {
+  const out = {company: await pullCompany(env, u, source), field: "skip"};
+  if (u.company_type && fieldReady()) out.field = await pullField(env, u.company_type, [u]);
   return out;
 }
+function fieldReady(now) {
+  const d = new Date(now || Date.now());
+  return !(d.getUTCHours() === REPORT_HOUR && d.getUTCMinutes() < FIELD_FROM_MIN);
+}
 
-// THE TIMED RUN (19:00 TCT + retries, see wrangler.toml). Does only what today's report day is still missing.
+// STAFF UPDATE - one company's employees and trains for today's stored day, ONE Torn call (v1 detailed+employees).
+// Stored next to the day's record (company_day.staff / staff_at / trains_left); the record itself - Torn's answer at
+// the daily read - is never changed. The script shows the newest staff over the record. Returns "done" | "skip" |
+// "fail: …". Used by the 15-minute runs (runStaff) and by Update HUB on a day that is already stored.
+async function pullStaff(env, u) {
+  if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
+  const day = hubDay();
+  const row = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
+  if (!row) return "skip";
+  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return "fail: stored key unreadable"; }
+  let d;
+  try { d = await torn(`https://api.torn.com/company/?selections=detailed,employees&key=${encodeURIComponent(key)}`); }
+  catch (e) {
+    if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
+    await keyFailed(env, u, e);
+    return "fail: " + (e.code ? "Torn " + e.code : e.message);
+  }
+  const trains = num(d.company_detailed && d.company_detailed.trains_available);
+  const at = Date.now();
+  const staff = {at, trains_left: trains, company_employees: d.company_employees || null, trains_available: trains};
+  await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?")
+    .bind(JSON.stringify(staff), at, trains, u.company_id, day).run();
+  return "done";
+}
+// THE 15-MINUTE STAFF RUNS: every company whose today's record is stored and still has trains left, at most once per
+// STAFF_GAP_MS. Stops for the day when Torn shows 0 trains; the next daily read (with the new day's trains) starts
+// it again. A company with no stored record yet (18:00 until its daily read) is not read.
+async function runStaff(env) {
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL AND director = 1 AND company_id IS NOT NULL").all()).results || [];
+  const day = hubDay(), now = Date.now(), seen = new Set();
+  let done = 0, bad = 0;
+  for (const u of users) {
+    if (seen.has(u.company_id)) continue;
+    seen.add(u.company_id);
+    const row = await env.DB.prepare("SELECT captured, staff_at, trains_left FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
+    if (!row || row.trains_left === 0 || row.trains_left === null) continue;
+    if (now - (row.staff_at || row.captured) < STAFF_GAP_MS) continue;
+    const r = await pullStaff(env, u);
+    if (r === "done") { done++; await sleep(TORN_GAP_MS); } else if (r.startsWith("fail")) bad++;
+  }
+  if (done || bad) await log(env, "staff", bad === 0, `day ${day} | staff updates: ${done} read, ${bad} failed`);
+}
+
+// THE DAILY READ (18:05-19:00 TCT every 5 minutes, see wrangler.toml). Does only what today's report day is still
+// missing, so the runs after a company's day is stored cost nothing for it.
 async function runDaily(env) {
   const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL").all()).results || [];
   let done = 0, have = 0, bad = 0;
   // own companies: one director per company is enough (two directors can't exist, but a key may be stored twice
   // over time) - the first key that works wins
   const seen = new Set();
-  // the 19:00 run is "timer"; anything later the same report day is a "retry"
+  // the 18:05 run is "timer"; the later 5-minute reads (Torn hadn't processed the company yet) are "retry"
   const nowD = new Date(Date.now());
-  const source = nowD.getUTCHours() === RUN_HOUR && nowD.getUTCMinutes() < 10 ? "timer" : "retry";
+  const source = nowD.getUTCHours() === REPORT_HOUR && nowD.getUTCMinutes() < WINDOW_START_MIN + 4 ? "timer" : "retry";
+  let notyet = 0;
   for (const u of users) {
     if (!u.director || !u.company_id || seen.has(u.company_id)) continue;
-    const r = await pullCompany(env, u, false, source);
+    const r = await pullCompany(env, u, source);
     if (r === "done") { done++; seen.add(u.company_id); await sleep(TORN_GAP_MS); }
     else if (r === "have") { have++; seen.add(u.company_id); }
+    else if (r === "notyet") { notyet++; await sleep(TORN_GAP_MS); }
     else if (r.startsWith("fail")) bad++;
   }
   // the field of every company type that has at least one signed-in player
   const byType = {};
   users.forEach(u => { if (u.company_type) (byType[u.company_type] = byType[u.company_type] || []).push(u); });
   const fields = [];
-  for (const t of Object.keys(byType)) fields.push(`${t}: ${await pullField(env, Number(t), byType[t])}`);
+  if (fieldReady()) for (const t of Object.keys(byType)) fields.push(`${t}: ${await pullField(env, Number(t), byType[t])}`);
   // housekeeping: the run log keeps 60 days
   await env.DB.prepare("DELETE FROM run_log WHERE at < ?").bind(Date.now() - 60 * 864e5).run();
-  const note = `day ${hubDay()} | companies: ${done} read, ${have} already had, ${bad} failed | fields: ${fields.join("; ") || "none"}`;
+  // nothing new this run (every company already stored, fields done): no log line, so the 5-minute runs don't flood it
+  if (!done && !bad && !notyet && !fields.some(f => !f.endsWith(": have"))) return "nothing to do";
+  const note = `day ${hubDay()} | companies: ${done} read, ${have} already had, ${notyet} not processed by Torn yet, ${bad} failed | fields: ${fields.join("; ") || "from 18:30"}`;
   await log(env, "daily", bad === 0 && !fields.some(f => f.includes("fail")), note);
   return note;
 }
@@ -386,8 +456,9 @@ async function runDaily(env) {
 // =====================================================================================================
 // OPS - POST /api {s, op, ...}
 //   me                      who am I, key state, what the Hub last did, `warning` (collection warning line or null)
-//   pull                    read my company + my type's field now if today is missing (10-minute limit); force:true
-//                           re-reads my own company even if today is already stored ("Pull Data"; source "pull")
+//   pull                    "Update HUB" (10-minute limit): today missing -> read my company (rollover check) + my
+//                           type's field now; today stored -> a staff update (employees + trains). Dec 7 2026: a
+//                           stored day is never re-read ("Records never change once they are processed.")
 //   history {days}          (director) my company's stored days, summary columns + source (default 120, max 800)
 //   day {day}               (director) my company's full stored record for one day: Torn's whole answer, or for an
 //                           imported day {console: <the Company Console's snapshot>}
@@ -396,7 +467,7 @@ async function runDaily(env) {
 //                           at most IMPORT_MAX_DAYS per request -> {added, skipped, invalid}
 //   days {days:[...]}       (director) full records for up to 31 listed days - the script's History cache
 //   latest                  (director) the newest day the Hub COLLECTED (not imported) with its full record - what
-//                           every tab of the script shows
+//                           every tab of the script shows - plus `staff` (the newest 15-minute staff update)
 //   reference               torn/companies (position stat requirements), cached a week on the Hub
 //   compositions {ids:[...]}   up to 8 rival companies' position counts, each cached a day on the Hub
 //   settings_get            OPT-IN SETTINGS SYNC (user, Dec 7 2026: "Yes, make this an opt-in setting."): the copy
@@ -439,19 +510,23 @@ async function doApi(env, ctx, req) {
 
   if (op === "me") {
     const last = await env.DB.prepare("SELECT at, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 1").first();
-    const today = u.director && u.company_id ? await env.DB.prepare("SELECT captured, source FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first() : null;
+    const today = u.director && u.company_id ? await env.DB.prepare("SELECT captured, source, staff_at, trains_left FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first() : null;
     return json({ok: true, me: publicUser(u), day: hubDay(), today_captured: today ? today.captured : null, today_source: today ? today.source : null,
       last_run: last ? {at: last.at, ok: !!last.ok} : null, warning: warningFor(u, today ? today.captured : null),
       pull_ready_in: u.last_manual ? Math.max(0, MANUAL_GAP_MS - (Date.now() - u.last_manual)) : 0,
       settings_updated: ((await env.DB.prepare("SELECT updated FROM user_settings WHERE pid = ?").bind(pid).first()) || {}).updated || null,
-      schedule: "19:00 TCT daily, retried 19:20, 19:40, 21:00 and 23:00"});
+      today_staff_at: today ? today.staff_at || null : null, today_trains_left: today ? today.trains_left : null,
+      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains"});
   }
 
   if (op === "pull") {
     if (u.key_state !== "ok") return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
-    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Pull Data can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
+    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Update HUB can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
     await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), pid).run();
-    const r = await collectFor(env, u, !!b.force, "pull");
+    // UPDATE HUB (Dec 7 2026): today missing -> the daily read now (with the rollover check); today stored -> a staff
+    // update (employees + trains) - a stored day's figures never change.
+    const stored = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first();
+    const r = stored ? {company: "have", staff: await pullStaff(env, u), field: "skip"} : await collectFor(env, u, "pull");
     return json({ok: true, result: r, day: hubDay()});
   }
 
@@ -540,10 +615,12 @@ async function doApi(env, ctx, req) {
 
   if (op === "latest") {
     const no = directorOnly(); if (no) return no;
-    const r = await env.DB.prepare("SELECT day, captured, source, data FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(u.company_id).first();
+    const r = await env.DB.prepare("SELECT day, captured, source, data, staff, staff_at, trains_left FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(u.company_id).first();
     if (!r) return json({ok: true, day: null, data: null});
     let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
-    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data});
+    let staff = null; try { staff = r.staff ? JSON.parse(r.staff) : null; } catch (e) { staff = null; }
+    // staff = the newest 15-minute staff update (employees + trains), shown by the script over the day's record
+    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left});
   }
 
   // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
@@ -815,7 +892,7 @@ const D=s=>{const d=new Date(s+"T12:00:00Z");return d.toLocaleDateString("en-GB"
 const T=ms=>ms?new Date(ms).toISOString().slice(11,16)+" TCT":"";
 const DT=ms=>ms?new Date(ms).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric",timeZone:"UTC"}):"—";
 const size=b=>b>=1048576?(b/1048576).toFixed(1)+" MB":b>=1024?Math.round(b/1024)+" KB":(b||0)+" bytes";
-const SRC={signin:"first sign-in",timer:"timer",retry:"retry",pull:"Pull Data",import:"imported from Company Console"};
+const SRC={signin:"first sign-in",timer:"timer",retry:"retry",pull:"Update HUB",import:"imported from Company Console"};
 const mins=ms=>Math.max(1,Math.ceil(ms/60000));
 const cell=(k,v,c)=>{const e=el("div","cell");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));return e};
 const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));if(s)e.append(el("div","k",s));return e};
@@ -846,11 +923,11 @@ tile("Last timed run",ME.last_run?(ME.last_run.ok?"OK":"Had a problem"):"None ye
 tile("Next run",on?nr.in:"Paused",on?"":"bad",on?nr.at:"no usable key"));app.append(hg);
 // PULL DATA (user, Dec 6 2026: "add an option to run another data pull as well") - reads the company from Torn
 // now and replaces today's stored record with the fresher read. Once every 10 minutes (the Hub enforces it).
-if(m.director&&c&&on){const pb=el("button","b2 full","Pull Data");pb.type="button";const pn=el("p","dim","");
-const wait=ME.pull_ready_in||0;pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":"Reads your company from Torn now and replaces today's record with the fresher read. Once every 10 minutes.";if(wait>0)pb.disabled=true;
-pb.onclick=async()=>{pb.disabled=true;pb.textContent="Pulling…";const r=await api("pull",{force:true});
-if(r.ok){const res=r.result||{};say(res.company==="done"?"Pulled. Today's record was updated.":res.company&&res.company.startsWith("fail")?"Torn didn't answer: "+res.company.slice(6):"Nothing new to pull.",res.company==="done");load()}
-else{say(r.retry_in?"Pull Data can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not pull."),false);pb.textContent="Pull Data"}};app.append(pb,pn)}
+if(m.director&&c&&on){const pb=el("button","b2 full","Update HUB");pb.type="button";const pn=el("p","dim","");
+const wait=ME.pull_ready_in||0;pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
+pb.onclick=async()=>{pb.disabled=true;pb.textContent="Updating…";const r=await api("pull",{});
+if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
+else{say(r.retry_in?"Update HUB can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not update."),false);pb.textContent="Update HUB"}};app.append(pb,pn)}
 // --- data ---
 app.append(el("h2","","Your company's data on the Hub"));
 if(!c){app.append(el("p","dim","No company is on record for you, so nothing is stored."))}
@@ -983,8 +1060,16 @@ export default {
       return fail("Something went wrong on the Hub.", 500);
     }
   },
+  // Dec 7 2026: 18:05-18:55 every 5 minutes + every 15 minutes the rest of the day (wrangler.toml).
+  //   18:05-19:00 -> the daily read (19:00 is its last try);  every run -> staff updates that are due.
   async scheduled(event, env, ctx) {
     if (!env.DB || !env.TCD_SECRET) return;
-    ctx.waitUntil(runDaily(env).catch(e => log(env, "daily", false, "crashed: " + (e && e.message))));
+    const t = new Date(event && event.scheduledTime ? event.scheduledTime : Date.now());
+    const h = t.getUTCHours(), m = t.getUTCMinutes();
+    const daily = (h === REPORT_HOUR && m >= WINDOW_START_MIN) || (h === WINDOW_LAST_HOUR && m < 5);
+    ctx.waitUntil((async () => {
+      if (daily) await runDaily(env).catch(e => log(env, "daily", false, "crashed: " + (e && e.message)));
+      await runStaff(env).catch(e => log(env, "staff", false, "crashed: " + (e && e.message)));
+    })());
   },
 };
