@@ -84,7 +84,8 @@ const FIELD_FROM_MIN = 30;        // the field (every company of a type) is read
                                   // processed every company - read earlier, part of it would still be yesterday's
 // STAFF UPDATES (user, Dec 7 2026, trains: "Start at 18:05 and end when there are no trains remaining, every 15
 // minutes." / "Continue polling if all trains haven't been used. Only when 0 trains remain should the updates stop.")
-const STAFF_GAP_MS = 15 * 60 * 1000 - 60 * 1000;   // 15 minutes between staff reads (a minute of slack for cron jitter)
+const STAFF_GAP_MS = 15 * 60 * 1000 - 60 * 1000;
+const OVERVIEW_BACKFILL = 15;     // stored days summarised per overview request (see op overview)   // 15 minutes between staff reads (a minute of slack for cron jitter)
 const RUN_HOUR = WINDOW_LAST_HOUR;   // older name kept for the warning code
 const IMPORT_MAX_DAYS = 60;       // days per import request (the script sends bigger histories in batches)
 const IMPORT_MAX_DAY_BYTES = 200000;   // one imported day's JSON at most
@@ -261,6 +262,38 @@ async function keyFailed(env, u, e) {
 }
 
 // A failed company read is remembered (users.pull_err / pull_err_at) for the collection warning; a good one clears it.
+// DAY SUMMARY (Dec 11 2026, the Hub's own data pages - user: "Data should be viewable on the HUB.", chose the
+// dashboard layout B). The headline figures of one stored day, worked out once and kept in company_day.summary so the
+// pages never re-read whole records. Collected days hold Torn's raw answer; imported days hold the Company Console's
+// snapshot ({console: …}). Net profit = daily income - the day's wages - the advertising budget (the script's sum).
+function summarize(d) {
+  if (!d || typeof d !== "object") return null;
+  if (d.console) {
+    const c = d.console, inc = num(c.dailyIncome), wages = num(c.wages), ads = num(c.adBudget);
+    return {income: inc, customers: num(c.dailyCustomers), weekly: num(c.weeklyIncome), rating: num(c.rating), wages, ads,
+      profit: num(c.netProfit) ?? (inc !== null ? inc - (wages || 0) - (ads || 0) : null),
+      pop: num(c.popularity), eff: num(c.efficiency), avgEff: num(c.avgEff), staff: num(c.employees)};
+  }
+  const co = d.company || {}, de = d.company_detailed || {}, em = d.company_employees || {};
+  const list = Object.values(em).filter(e => e && typeof e === "object");
+  const wages = list.reduce((t, e) => t + (num(e.wage) || 0), 0), ads = num(de.advertising_budget) || 0, inc = num(co.daily_income);
+  const effs = list.map(e => num(e.effectiveness && e.effectiveness.total)).filter(v => v !== null);
+  return {income: inc, customers: num(co.daily_customers), weekly: num(co.weekly_income), rating: num(co.rating), wages, ads,
+    profit: inc !== null ? inc - wages - ads : null, pop: num(de.popularity), eff: num(de.efficiency),
+    avgEff: effs.length ? Math.round(effs.reduce((a, b) => a + b, 0) / effs.length) : null,
+    staff: num(co.employees_hired), cap: num(co.employees_capacity), funds: num(de.company_funds), trains: num(de.trains_available)};
+}
+// COLLECTION LOG (Dec 11 2026: the Hub page's Collection log - "2. Yes"): what each read did for ONE company, newest
+// COLLECT_LOG_KEEP kept per company. Only the company's own director sees it.
+const COLLECT_LOG_KEEP = 120;
+async function clog(env, cid, kind, ok, note) {
+  if (!cid) return;
+  try {
+    await env.DB.prepare("INSERT INTO collect_log (company_id, at, kind, ok, note) VALUES (?, ?, ?, ?, ?)").bind(cid, Date.now(), kind, ok ? 1 : 0, String(note).slice(0, 300)).run();
+    await env.DB.prepare("DELETE FROM collect_log WHERE company_id = ? AND id NOT IN (SELECT id FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT ?)").bind(cid, cid, COLLECT_LOG_KEEP).run();
+  } catch (e) { /* the log never stops a read */ }
+}
+
 async function pullFailed(env, u, why) {
   await env.DB.prepare("UPDATE users SET pull_err = ?, pull_err_at = ? WHERE pid = ?").bind(String(why).slice(0, 200), Date.now(), u.pid).run();
 }
@@ -287,7 +320,17 @@ async function pullCompany(env, u, source) {
     await keyFailed(env, u, e);
     const why = e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : e.message;
     await pullFailed(env, u, why);
+    await clog(env, u.company_id, "daily", 0, "Daily read failed (" + why + ")");
     return "fail: " + (e.code ? "Torn " + e.code : e.message);
+  }
+  const c = d.company || {};
+  const cid = num(c.ID) || u.company_id;
+  // the rollover check comes before the two v2 calls, so a "not processed yet" read costs one Torn call, not three
+  const prev = await env.DB.prepare("SELECT daily_income, daily_customers, weekly_income FROM company_day WHERE company_id = ? AND day < ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, day).first();
+  if (prev && prev.daily_income === num(c.daily_income) && prev.daily_customers === num(c.daily_customers) && prev.weekly_income === num(c.weekly_income)) {
+    await pullFailed(env, u, "Torn was still showing yesterday's figures");
+    await clog(env, cid, "daily", 0, "Torn hadn't processed today's report yet");
+    return "notyet";
   }
   // v2 applications + news (non-fatal: the day is still stored without them). The script turns this raw answer into
   // the same shape the Company Console built from Torn, so every tab reads it unchanged.
@@ -296,19 +339,14 @@ async function pullCompany(env, u, source) {
   try { await sleep(TORN_GAP_MS); const n = await torn(`https://api.torn.com/v2/company/news?striptags=true&limit=100&sort=DESC&cat=all&key=${encodeURIComponent(key)}`);
     const list = n && (n.news || n.company_news); d.news_v2 = Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map(k => Object.assign({id: k}, list[k])) : null; }
   catch (e) { d.news_v2 = null; }
-  const c = d.company || {};
-  const cid = num(c.ID) || u.company_id;
-  const prev = await env.DB.prepare("SELECT daily_income, daily_customers, weekly_income FROM company_day WHERE company_id = ? AND day < ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, day).first();
-  if (prev && prev.daily_income === num(c.daily_income) && prev.daily_customers === num(c.daily_customers) && prev.weekly_income === num(c.weekly_income)) {
-    await pullFailed(env, u, "Torn was still showing yesterday's figures");
-    return "notyet";
-  }
   const trains = num(d.company_detailed && d.company_detailed.trains_available);
-  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source, trains_left)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  const sum = summarize(d);
+  await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source, trains_left, summary)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(company_id, day) DO NOTHING`)
     .bind(cid, day, Date.now(), u.pid, num(c.rating), num(c.weekly_income), num(c.daily_income), num(c.weekly_customers), num(c.daily_customers),
-          num(c.employees_hired), JSON.stringify(d), SOURCES[source] ? source : null, trains).run();
+          num(c.employees_hired), JSON.stringify(d), SOURCES[source] ? source : null, trains, JSON.stringify(sum)).run();
+  await clog(env, cid, "daily", 1, "Today's record stored (" + (SOURCES[source] || source) + ") · income $" + (num(c.daily_income) || 0).toLocaleString("en-US") + " · " + (trains ?? "?") + " trains");
   await env.DB.prepare("UPDATE users SET last_pull = ?, pull_err = NULL, pull_err_at = NULL, company_id = ?, company_name = ?, company_type = ? WHERE pid = ?")
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
   return "done";
@@ -391,6 +429,7 @@ async function pullStaff(env, u) {
   catch (e) {
     if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
     await keyFailed(env, u, e);
+    await clog(env, u.company_id, "staff", 0, "Staff update failed (" + (e.code ? "Torn " + e.code : e.message) + ")");
     return "fail: " + (e.code ? "Torn " + e.code : e.message);
   }
   const trains = num(d.company_detailed && d.company_detailed.trains_available);
@@ -398,6 +437,7 @@ async function pullStaff(env, u) {
   const staff = {at, trains_left: trains, company_employees: d.company_employees || null, trains_available: trains};
   await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?")
     .bind(JSON.stringify(staff), at, trains, u.company_id, day).run();
+  await clog(env, u.company_id, "staff", 1, "Employees and trains updated · " + (trains ?? "?") + " trains left" + (trains === 0 ? " - updates stop until the next daily read" : ""));
   return "done";
 }
 // THE 15-MINUTE STAFF RUNS: every company whose today's record is stored and still has trains left, at most once per
@@ -466,6 +506,8 @@ async function runDaily(env) {
 //   import {days:{YYYY-MM-DD: snapshot}}   (director) Company Console history; never overwrites a stored day;
 //                           at most IMPORT_MAX_DAYS per request -> {added, skipped, invalid}
 //   days {days:[...]}       (director) full records for up to 31 listed days - the script's History cache
+//   overview                (director, Dec 11 2026) the Hub page's data: every day's summary (imports included), the
+//                           newest employees (staff update over the record) and the company's collection log
 //   latest                  (director) the newest day the Hub COLLECTED (not imported) with its full record - what
 //                           every tab of the script shows - plus `staff` (the newest 15-minute staff update)
 //   reference               torn/companies (position stat requirements), cached a week on the Hub
@@ -751,6 +793,36 @@ async function doApi(env, ctx, req) {
 
   // What the Hub holds for my company (the account page and the script's "Logged in as" section).
   // Directors only: an employee gets an empty list and director_only:true (the page says why).
+  // OVERVIEW (Dec 11 2026, the Hub's dashboard pages): every stored day's summary (imported days included, marked by
+  // source), the newest collected record's employees with the newest staff update over them, and this company's
+  // collection log. Days stored before summaries existed are summarised here, OVERVIEW_BACKFILL per request
+  // (`more` = how many are still waiting; the page asks again).
+  if (op === "overview") {
+    const no = directorOnly(); if (no) return no;
+    const cid = u.company_id;
+    const missing = (await env.DB.prepare("SELECT day, data FROM company_day WHERE company_id = ? AND summary IS NULL ORDER BY day DESC LIMIT ?").bind(cid, OVERVIEW_BACKFILL).all()).results || [];
+    for (const r of missing) {
+      let s = null; try { s = summarize(JSON.parse(r.data)); } catch (e) { s = null; }
+      await env.DB.prepare("UPDATE company_day SET summary = ? WHERE company_id = ? AND day = ?").bind(JSON.stringify(s || {}), cid, r.day).run();
+    }
+    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM company_day WHERE company_id = ? AND summary IS NULL").bind(cid).first();
+    const rows = (await env.DB.prepare("SELECT day, captured, source, summary, staff_at, trains_left FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(cid).all()).results || [];
+    const days = rows.map(r => { let s = {}; try { s = JSON.parse(r.summary || "{}") || {}; } catch (e) { s = {}; } return Object.assign({day: r.day, captured: r.captured, source: r.source}, s); });
+    // employees: newest collected (not imported) record, with its newest staff update over it
+    const lr = await env.DB.prepare("SELECT day, captured, data, staff, staff_at, trains_left FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid).first();
+    let employees = [], latest = null;
+    if (lr) {
+      let d = null, st = null; try { d = JSON.parse(lr.data); } catch (e) { d = null; } try { st = lr.staff ? JSON.parse(lr.staff) : null; } catch (e) { st = null; }
+      const em = (st && st.company_employees) || (d && d.company_employees) || {};
+      employees = Object.keys(em).map(id => { const e = em[id] || {}, ef = e.effectiveness || {};
+        return {id, name: e.name || id, position: e.position || "", eff: num(ef.total), wage: num(e.wage), man: num(e.manual_labor), int: num(e.intelligence), end: num(e.endurance),
+          days: num(e.days_in_company), addiction: num(ef.addiction), inactivity: num(ef.inactivity), settled: num(ef.settled_in)}; });
+      latest = {day: lr.day, captured: lr.captured, staff_at: lr.staff_at || null, trains_left: lr.trains_left, staff_from: st ? "staff" : "record"};
+    }
+    const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
+    return json({ok: true, days, latest, employees, log, more: left ? left.n : 0});
+  }
+
   if (op === "data") {
     const days = u.director && u.company_id ? ((await env.DB.prepare("SELECT day, captured, source, length(data) AS bytes FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(u.company_id).all()).results || []) : [];
     let field = {companies: null, days: 0};
@@ -771,6 +843,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, b.day).run();
     } else {
       await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+      await env.DB.prepare("DELETE FROM collect_log WHERE company_id = ?").bind(u.company_id).run();
     }
     return json({ok: true});
   }
@@ -791,7 +864,10 @@ async function doApi(env, ctx, req) {
     const wipe = op === "logout_delete" ? true : !!b.data;
     if (op === "logout_delete" && b.confirm !== "DELETE") return fail("Type DELETE to confirm.", 400);
     await env.DB.prepare("UPDATE users SET key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(pid).run();
-    if (wipe && u.director && u.company_id) await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+    if (wipe && u.director && u.company_id) {
+      await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
+      await env.DB.prepare("DELETE FROM collect_log WHERE company_id = ?").bind(u.company_id).run();
+    }
     // the opt-in synced settings are this player's data too
     if (wipe) await env.DB.prepare("DELETE FROM user_settings WHERE pid = ?").bind(pid).run();
     return json({ok: true}, 200, signedOut);
@@ -867,10 +943,48 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 `;
 const PAGE_HEAD = title => `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>${title}</title><style>${PAGE_CSS}</style></head><body><main>`;
-
-const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `
-<h1>Torn Company Director Hub</h1>
-<p class="dim">Records your company once a day at 19:00 Torn time, whether or not you have Torn open.</p>
+// =====================================================================================================
+// ACCOUNT PAGE (GET /) - Dec 11 2026: the Hub's own data pages (user: "Data should be viewable on the HUB.", chose
+// layout B of the examples: "a dashboard with tabs"; collection log "Yes"; imported Company Console days shown with
+// the Hub's own days, marked "Imported" - "Yes"). Tabs: Overview · Days · Employees · Collection · Account (the tab is
+// kept in the address, #days etc.). Wide on desktop, one column on a phone. Everything comes from ops me + data +
+// overview; nothing here calls Torn except Update HUB (op pull). Plain DOM building - no template literals inside
+// this page, because the whole page is itself one template literal in this file.
+// =====================================================================================================
+const ACCOUNT_CSS = `
+main{max-width:1080px}
+.top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top .t{flex:1;min-width:0}
+.pill{font-size:11.5px;font-weight:700;padding:3px 10px;border-radius:999px;background:#0e0e12;border:1px solid #2a2a31;white-space:nowrap}
+.pill i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#4ade80;margin-right:5px;vertical-align:1px}
+.pill i.off{background:#f87171}
+.tabs{display:flex;gap:2px;border-bottom:1px solid #2a2a31;margin:14px 0 12px;overflow-x:auto;scrollbar-width:none}
+.tabs a{padding:9px 12px;font-weight:700;font-size:13px;color:#a6a6b0;text-decoration:none;border-bottom:2px solid transparent;white-space:nowrap}
+.tabs a.on{color:#f0a020;border-color:#f0a020}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.s{font-size:11px;color:#a6a6b0}
+.strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:8px 12px;margin:6px 0}
+.tag.am{background:#3a2a10;color:#f0c060;margin-left:0}
+.cols{display:grid;gap:14px}
+@media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
+.cols h2:first-child{margin-top:0}
+.rows{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;overflow:hidden}
+.row{display:flex;align-items:center;gap:10px;padding:8px 12px}.row+.row{border-top:1px solid #2a2a31}
+.row .m{flex:1;min-width:0}.row .r{text-align:right;flex:none}
+.bar{height:6px;border-radius:3px;background:#2a2a31;overflow:hidden;margin-top:4px}.bar i{display:block;height:100%}
+.tw{overflow-x:auto;background:#0e0e12;border:1px solid #2a2a31;border-radius:10px}
+.tw table{margin:0;font-size:12.5px}
+.tw th{font-size:11px;color:#a6a6b0;font-weight:600;text-align:right;padding:7px 8px;border-bottom:1px solid #2a2a31;white-space:nowrap}
+.tw td{border:0;border-bottom:1px solid #1f1f25;padding:7px 8px;text-align:right;white-space:nowrap;width:auto;color:#e8e8ea}
+.tw th:first-child,.tw td:first-child{text-align:left}.tw tr:last-child td{border-bottom:0}
+.tw td.ok{color:#4ade80}.tw td.bad{color:#f87171}.tw td.amber{color:#f0a020}.tw td.dim{color:#a6a6b0}
+.show-s{display:none}
+.tw td button{min-height:30px;width:34px;padding:0}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#a6a6b0;margin-top:6px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+.narrowcol{max-width:600px}
+@media(max-width:600px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.hide-s{display:none}.show-s{display:inline}.tw td,.tw th{padding:7px 6px}.tabs a{padding:9px 7px;font-size:12.5px}}
+`;
+const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `<style>${ACCOUNT_CSS}</style>
+<div class="top"><div class="t"><h1>Torn Company Director Hub</h1><div class="dim" id="sub">Your company's records, read from Torn every day from 18:05 TCT.</div></div><span class="pill" id="who" hidden></span></div>
 <div id="msg" role="status"></div>
 <div id="app"><p class="dim">Loading…</p></div>
 </main>
@@ -894,66 +1008,142 @@ const DT=ms=>ms?new Date(ms).toLocaleDateString("en-GB",{day:"numeric",month:"sh
 const size=b=>b>=1048576?(b/1048576).toFixed(1)+" MB":b>=1024?Math.round(b/1024)+" KB":(b||0)+" bytes";
 const SRC={signin:"first sign-in",timer:"timer",retry:"retry",pull:"Update HUB",import:"imported from Company Console"};
 const mins=ms=>Math.max(1,Math.ceil(ms/60000));
+// money in full ($33,000,000) and short ($33.0m); counts; dates as "Dec 7" / "Thu"
+const money=v=>v==null?"—":(v<0?"-$":"$")+Math.abs(Math.round(v)).toLocaleString("en-US");
+const ms=v=>{if(v==null)return "—";const a=Math.abs(v),s=v<0?"-$":"$";return a>=1e9?s+(a/1e9).toFixed(2)+"b":a>=1e6?s+(a/1e6).toFixed(1)+"m":a>=1e3?s+Math.round(a/1e3)+"k":s+Math.round(a)};
+const fmt=v=>v==null?"—":Math.round(v).toLocaleString("en-US");
+const addD=(k,n)=>new Date(Date.parse(k+"T12:00:00Z")+n*864e5).toISOString().slice(0,10);
+const md=k=>new Date(k+"T12:00:00Z").toLocaleDateString("en-US",{month:"short",day:"numeric",timeZone:"UTC"});
+const wd=k=>new Date(k+"T12:00:00Z").toLocaleDateString("en-US",{weekday:"short",timeZone:"UTC"});
+const effCol=v=>v==null?"#a6a6b0":v>=100?"#4ade80":v>=60?"#f0a020":"#f87171";
 const cell=(k,v,c)=>{const e=el("div","cell");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));return e};
-const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));if(s)e.append(el("div","k",s));return e};
-function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),19,0,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
-const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 19:00"}}
-let ME=null,DATA=null,showAll=false;
-async function load(){try{const a=await api("me"),b=await api("data");if(!a.ok||!b.ok){say((a.error||b.error)||"Could not load.",false);return}ME=a;DATA=b;draw()}
+const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div","v"+(c?" "+c:""),v));if(s)e.append(el("div","s",s));return e};
+// the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
+function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
+const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
+const TABS=[["overview","Overview"],["days","Days"],["employees","Employees"],["collection","Collection"],["account","Account"]];
+let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
+window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;draw()}});
+let ME=null,DATA=null,OV=null,showAll=false;
+async function load(){try{const [a,b]=await Promise.all([api("me"),api("data")]);if(!a.ok||!b.ok){say((a.error||b.error)||"Could not load.",false);return}ME=a;DATA=b;
+if(a.me.director&&a.me.company){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;draw()}
 catch(e){if(e.message!=="signin")say("Couldn't reach the Hub - try again.",false)}}
-function draw(){const m=ME.me,c=m.company,d=DATA;app.textContent="";
-// --- collection warning (user approved: a red line instead of a day quietly going missing) ---
-if(ME.warning){const w=el("div","warn");w.setAttribute("role","alert");const t=el("div");t.append(el("b","","Collection problem"),el("div","",ME.warning.text));w.append(t);app.append(w)}
+// --- the weeks (Monday to Sunday) and their sums --------------------------------------------------------------
+const byDay=()=>{const o={};(OV?OV.days:[]).forEach(d=>{o[d.day]=d});return o};
+const weekEnd=k=>{const d=new Date(k+"T12:00:00Z").getUTCDay();return addD(k,(7-d)%7)};
+function wsum(B,wk,only){const ds=[];for(let i=6;i>=0;i--){const k=addD(wk,-i);if(B[k]&&(!only||only.indexOf(i)>=0))ds.push(B[k])}
+const s=f=>ds.reduce((t,d)=>t+(d[f]||0),0),av=f=>{const x=ds.map(d=>d[f]).filter(v=>v!=null);return x.length?Math.round(x.reduce((a,b)=>a+b,0)/x.length):null};
+return {n:ds.length,income:s("income"),profit:s("profit"),customers:s("customers"),avgEff:av("avgEff"),present:ds.map(d=>{const g=new Date(d.day+"T12:00:00Z").getUTCDay();return (7-g)%7})}}
+// --- shared pieces -------------------------------------------------------------------------------------------
+function todayTiles(){const d=OV.days[0],L=OV.latest||{};const g=el("div","grid g4");
+g.append(tile("Daily income",money(d.income),"amber",fmt(d.customers)+" customers · "+md(d.day)),
+tile("Net profit",money(d.profit),d.profit>=0?"ok":"bad","after wages "+ms(d.wages)+" and ads "+ms(d.ads)),
+tile("Weekly income (Torn)",money(d.weekly),"","rolling 7 days"+(d.rating!=null?" · "+d.rating+"★":"")),
+tile("Trains left",L.trains_left==null?"—":String(L.trains_left),"",L.staff_at?"updated "+T(L.staff_at):"at the daily read"));return g}
+function staffStrip(){const L=OV.latest;const s=el("div","strip");if(!L){s.append(el("span","dim","No collected record yet."));return s}
+s.append(el("span","tag am","Record "+md(L.day)+" · "+T(L.captured)));
+s.append(el("span","dim",L.trains_left===0?"No trains left - staff updates resume after the next daily read.":(L.staff_at?"Staff updated "+T(L.staff_at)+" · ":"")+(L.trains_left==null?"":L.trains_left+" trains left · ")+"employees and trains update every 15 minutes until 0 trains."));return s}
+function empBars(){const box=el("div","rows");const list=OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0));
+if(!list.length)box.append(el("div","row dim","No employees on record."));
+list.forEach(e=>{const r=el("div","row"),m=el("div","m"),nm=el("b","",e.name+" ");nm.append(el("span","dim",e.position));const bar=el("div","bar"),i=el("i");
+i.style.width=Math.max(2,Math.min(100,(e.eff||0)/1.5))+"%";i.style.background=effCol(e.eff);bar.append(i);m.append(nm,bar);
+const rt=el("div","r"),v=el("b","",e.eff==null?"—":String(e.eff));v.style.color=effCol(e.eff);rt.append(v,el("div","s",e.wage!=null?ms(e.wage)+"/day":""));r.append(m,rt);box.append(r)});return box}
+function logRows(n){const box=el("div","rows");const L=(OV.log||[]).slice(0,n);if(!L.length)box.append(el("div","row dim","Nothing yet. The first entry appears at the next read."));
+L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||"");h.append(el("b",x.ok?"ok":wait?"amber":"bad",x.ok?"OK":wait?"Waiting":"Problem"),el("span","dim"," "+(x.kind==="staff"?"staff update":"daily read")+" · "+DT(x.at)+", "+T(x.at)));
+m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
+// the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
+function chart(){const last=OV.days.slice(0,30).reverse();const wrap=el("div","card");if(!last.length){wrap.append(el("p","dim","No days yet."));return wrap}
+const W=640,H=210,pl=56,pb=24,top=10;const mx=Math.max(1,...last.map(d=>Math.max(d.income||0,d.profit||0))),mn=Math.min(0,...last.map(d=>d.profit||0));
+const y=v=>(H-pb)-(v-mn)/(mx-mn)*(H-pb-top),bw=(W-pl-6)/last.length;let s="";
+const ticks=[mn<0?mn:null,0,mx/2,mx].filter(v=>v!==null);
+ticks.forEach(v=>{s+="<line x1='"+pl+"' x2='"+W+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+ms(v)+"</text>"});
+last.forEach((d,i)=>{const x=pl+i*bw+1,w=Math.max(1,bw-3);const inc=Math.max(0,d.income||0),pr=d.profit||0;
+s+="<rect x='"+x+"' y='"+y(inc)+"' width='"+w+"' height='"+Math.max(0,y(0)-y(inc))+"' rx='2' fill='#f0a020' opacity='.35'><title>"+md(d.day)+": income "+money(d.income)+"</title></rect>";
+s+="<rect x='"+(x+w*0.2)+"' y='"+(pr>=0?y(pr):y(0))+"' width='"+(w*0.6)+"' height='"+Math.abs(y(pr)-y(0))+"' rx='2' fill='"+(pr>=0?"#4ade80":"#f87171")+"'"+(d.source==="import"?" opacity='.6'":"")+"><title>"+md(d.day)+": profit "+money(d.profit)+(d.source==="import"?" (imported)":"")+"</title></rect>";
+if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10' text-anchor='middle'>"+md(d.day)+"</text>"});
+const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Daily income and net profit, last "+last.length+" recorded days");sv.innerHTML=s;
+const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020;opacity:.5'></i>Income</span><span><i style='background:#4ade80'></i>Net profit</span><span><i style='background:#4ade80;opacity:.6'></i>Imported day</span>";
+lg.append(el("span","","Last "+last.length+" recorded days"));wrap.append(sv,lg);return wrap}
+function weeksTable(n){const B=byDay(),weeks=[...new Set(OV.days.map(d=>weekEnd(d.day)))].sort().reverse().slice(0,n);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Avg eff</th><th title='Profit against the same weekdays of the week before'>vs prev</th></tr>";
+weeks.forEach(wk=>{const s=wsum(B,wk),p=wsum(B,addD(wk,-7),s.present),c=wsum(B,wk,p.present);const tr=el("tr");
+const a=el("td"),b=el("b","",md(addD(wk,-6))+" – "+md(wk));a.append(b);if(s.n<7)a.append(el("span","dim"," "+s.n+"/7"));
+tr.append(a,el("td","",ms(s.income)),el("td",s.profit>=0?"ok":"bad",ms(s.profit)),el("td","hide-s",fmt(s.customers)),el("td","hide-s",s.avgEff==null?"—":String(s.avgEff)));
+const vs=el("td");if(p.n){const pct=p.profit?Math.round((c.profit/p.profit-1)*100):0;vs.append(el("span",c.profit>=p.profit?"ok":"bad",(c.profit>=p.profit?"▲ ":"▼ ")+Math.abs(pct)+"%"))}else vs.append(el("span","dim","—"));
+tr.append(vs);t.append(tr)});w.append(t);return w}
+// --- the tabs ------------------------------------------------------------------------------------------------
+function draw(){const m=ME.me,c=m.company;app.textContent="";
+const w=$("who");w.hidden=false;w.textContent="";const dot=el("i",m.key.state==="ok"?"":"off");w.append(dot,document.createTextNode(m.name+(c?" · "+c.name:"")));
+const d0=OV&&OV.days[0];$("sub").textContent=c?c.name+(d0&&d0.rating!=null?" · "+d0.rating+"★":"")+(d0&&d0.staff!=null?" · "+d0.staff+(d0.cap?"/"+d0.cap:"")+" staff":""):"Your company's records, read from Torn every day from 18:05 TCT.";
+// collection warning (every tab): Update HUB is on the Collection tab and in the warning itself
+if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t=el("div");t.style.flex="1";t.append(el("b","","Collection problem"),el("div","",ME.warning.text));wn.append(t);
+if(m.director&&c&&m.key.state==="ok"){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
+const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":"",l);a.href="#"+k;a.onclick=e=>{e.preventDefault();TAB=k;history.replaceState(null,"","#"+k);draw()};nav.append(a)});app.append(nav);
+const noData=!m.director||!c||!OV;
+if(noData&&TAB!=="account"){app.append(el("p","dim",!c?"No company is on record for you.":!m.director?"Only your company's director can see its records.":"Couldn't load your company's records."));return}
+if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
+({overview:drawOverview,days:drawDays,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+function drawOverview(){app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
+const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart(),el("h2","","Weeks"),weeksTable(5));
+R.append(el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
+const more=el("a","dim","See the full log →");more.href="#collection";more.style.display="block";more.style.marginTop="6px";R.append(more);
+cols.append(L,R);app.append(cols)}
+function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=x.bytes});const days=OV.days,imp=days.filter(x=>x.source==="import").length;
+const tg=el("div","grid g4");tg.append(tile("Days recorded",String(days.length),"amber",imp?(days.length-imp)+" collected · "+imp+" imported":"collected by the Hub"),tile("Stored size",size(d.bytes)),
+tile("First day",days.length?md(days[days.length-1].day):"—","",days.length?days[days.length-1].day.slice(0,4):""),tile("Latest day",days.length?md(days[0].day):"—","",days.length?days[0].day.slice(0,4):""));app.append(tg);
+if(ME.me.last_import)app.append(el("p","dim","Last import: "+DT(ME.me.last_import.at)+", "+T(ME.me.last_import.at)+" · "+ME.me.last_import.added+" day"+(ME.me.last_import.added===1?"":"s")+" added, "+ME.me.last_import.skipped+" skipped (already on the Hub)."));
+app.append(el("h2","","Weeks"),weeksTable(1000));
+app.append(el("h2","","Every day"));
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Day</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Pop</th><th class='hide-s'>Avg eff</th><th class='hide-s'>Recorded</th><th></th></tr>";
+(showAll?days:days.slice(0,31)).forEach(x=>{const tr=el("tr"),a=el("td"),b=el("b","",wd(x.day)+" "+md(x.day));a.append(b);if(x.source==="import")a.append(el("span","tag","Imported"));
+const two=(cls,v)=>{const td=el("td",cls);td.append(el("span","hide-s",money(v)),el("span","show-s",ms(v)));return td};
+tr.append(a,two("amber",x.income),two(x.profit>=0?"ok":"bad",x.profit),el("td","hide-s",fmt(x.customers)),el("td","hide-s",x.pop==null?"—":String(x.pop)),el("td","hide-s",x.avgEff==null?"—":String(x.avgEff)),
+el("td","hide-s dim",x.source==="import"?"Company Console":T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:"")+(bytes[x.day]?" · "+size(bytes[x.day]):"")));
+const dc=el("td"),del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
+del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};
+dc.append(del);tr.append(dc);t.append(tr)});w.append(t);app.append(w);
+if(days.length>31){const mb=el("button","b5 full",showAll?"Show the newest 31 days":"Show all "+days.length+" days");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{showAll=!showAll;draw()};app.append(mb)}
+const what=el("p","dim","Each collected day holds Torn's report: rating, income and customers; funds, popularity, efficiency, environment and advertising; every employee's position, working stats, effectiveness and wage; stock and sales. Imported days hold what the Company Console recorded.");what.style.marginTop="10px";app.append(what)}
+function drawEmployees(){const L=OV.latest||{};const s=el("div","strip");
+s.append(el("span","tag am",L.staff_from==="staff"?"Staff update "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),el("span","dim",(L.trains_left==null?"":L.trains_left+" trains left · ")+"working stats and effectiveness as Torn showed them then."));app.append(s);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Eff</th><th class='hide-s'>Manual</th><th class='hide-s'>Intelligence</th><th class='hide-s'>Endurance</th><th>Wage</th><th class='hide-s'>Days</th><th class='hide-s'>Addiction</th><th class='hide-s'>Inactivity</th></tr>";
+OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
+const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s bad";return c};
+tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
+w.append(t);app.append(w);
+const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
+function drawCollection(){const m=ME.me,c=m.company,on=m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
+const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
+tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
+tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
+app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left."));
+if(m.director&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
+pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
+pb.onclick=()=>pull(pb);app.append(pb,pn)}
+app.append(el("h2","","Collection log"),logRows(60))}
+async function pull(pb){pb.disabled=true;const old=pb.textContent;pb.textContent="Updating…";const r=await api("pull",{});
+if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
+else{say(r.retry_in?"Update HUB can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not update."),false);pb.textContent=old;pb.disabled=false}}
+function drawAccount(){const m=ME.me,c=m.company,d=DATA;const col=el("div","narrowcol");app.append(col);
 // --- Logged in as ---
-app.append(el("h2","","Logged in as"));
+col.append(el("h2","","Logged in as"));
 const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));nm.append(b,el("div","dim",c?c.name:"No company on record"));
 who.append(nm);if(c)who.append(el("span","badge",m.director?"Director":"Employee"));card.append(who);
 const g=el("div","grid");g.append(cell("Signed in since",DT(m.since)),cell("Stored key",m.key.state==="ok"?"Working":m.key.state==="bad"?"Rejected by Torn":"Removed",m.key.state==="ok"?"ok":"bad"),
 cell("Key access",({1:"Public",2:"Minimal",3:"Limited",4:"Full"})[m.key.level]||"Unknown"));card.append(g);
 if(m.key.state==="bad")card.append(el("p","bad","Torn refused your stored key"+(m.key.error?" ("+m.key.error+")":"")+". Collection is paused - sign in again with a working key."));
 if(m.director&&m.key.level&&m.key.level<3)card.append(el("p","bad","This key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."));
-card.append(el("p","dim","Your key is stored encrypted on the Hub and used only by its daily timer."));
+card.append(el("p","dim","Your key is stored encrypted on the Hub and used only by its timed reads and Update HUB."));
 if(m.key.state!=="ok"){const si=el("button","b1 full","Sign in again");si.type="button";si.onclick=()=>location.href="/signin";card.append(si)}
-app.append(card);
-// --- Hub collection ---
-app.append(el("h2","","Hub collection"));
-const hg=el("div","grid"),nr=nextRun(),on=m.key.state==="ok";
-hg.append(tile("Today's record",!m.director?"Not a director":ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured):"report day "+ME.day),
-tile("Last timed run",ME.last_run?(ME.last_run.ok?"OK":"Had a problem"):"None yet",ME.last_run?(ME.last_run.ok?"ok":"bad"):"",ME.last_run?DT(ME.last_run.at)+", "+T(ME.last_run.at):"first run at 19:00 TCT"),
-tile("Next run",on?nr.in:"Paused",on?"":"bad",on?nr.at:"no usable key"));app.append(hg);
-// PULL DATA (user, Dec 6 2026: "add an option to run another data pull as well") - reads the company from Torn
-// now and replaces today's stored record with the fresher read. Once every 10 minutes (the Hub enforces it).
-if(m.director&&c&&on){const pb=el("button","b2 full","Update HUB");pb.type="button";const pn=el("p","dim","");
-const wait=ME.pull_ready_in||0;pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
-pb.onclick=async()=>{pb.disabled=true;pb.textContent="Updating…";const r=await api("pull",{});
-if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
-else{say(r.retry_in?"Update HUB can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not update."),false);pb.textContent="Update HUB"}};app.append(pb,pn)}
-// --- data ---
-app.append(el("h2","","Your company's data on the Hub"));
-if(!c){app.append(el("p","dim","No company is on record for you, so nothing is stored."))}
-else if(d.director_only){app.append(el("p","dim","Your company's stored days can be seen only by its director."))}
-else{const tg=el("div","grid two");tg.append(tile("Days recorded",String(d.days.length),"amber",d.imported?(d.days.length-d.imported)+" collected · "+d.imported+" imported":""),tile("Stored size",size(d.bytes)),
-tile("First day",d.days.length?D(d.days[d.days.length-1].day):"—"),tile("Latest day",d.days.length?D(d.days[0].day):"—"));app.append(tg);
-const what=el("div","card");what.append(el("b","","Each day's record holds"),el("p","dim","Rating, daily and weekly income and customers; company funds, popularity, efficiency, environment and advertising budget; every employee's position, working stats, effectiveness and wage; stock, prices and amounts sold."),
-el("p","dim",(d.imported?"Imported days hold what the Company Console recorded: no per-employee wages or raw working stats. ":"")+"Readable only by the director of "+c.name+"."));app.append(what);
-if(m.last_import)app.append(el("p","dim","Last import: "+DT(m.last_import.at)+", "+T(m.last_import.at)+" · "+m.last_import.added+" day"+(m.last_import.added===1?"":"s")+" added, "+m.last_import.skipped+" skipped (already on the Hub)"+(m.last_import.invalid?", "+m.last_import.invalid+" not usable":"")+"."));
-if(d.days.length){const list=el("div","days");(showAll?d.days:d.days.slice(0,5)).forEach(x=>{const row=el("div","day"),t=el("div"),nb=el("b","",D(x.day));if(x.source==="import")nb.append(el("span","tag","Imported"));
-t.append(nb,el("div","k",(x.source==="import"?"from Company Console · recorded "+T(x.captured):"collected "+DT(x.captured)+", "+T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:""))+" · "+size(x.bytes)));row.append(t);
-if(m.director){const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
-del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};row.append(del)}
-list.append(row)});
-if(d.days.length>5){const row=el("div","day"),mb=el("button","b5 full",showAll?"Show fewer":"Show all "+d.days.length+" days");mb.type="button";mb.style.width="100%";mb.onclick=()=>{showAll=!showAll;draw()};row.append(mb);list.append(row)}
-app.append(list)}
-}
+col.append(card);
 // --- shared ---
-app.append(el("h2","","Shared data"));
+col.append(el("h2","","Shared data"));
 const sh=el("div","card"),sg=el("div","grid two");sg.append(cell("Companies of your type",d.field.companies===null?"—":String(d.field.companies)),cell("Days captured",String(d.field.days)));
-sh.append(sg,el("p","dim","The daily list of companies of your type is public Torn data. It is shared with other signed-in players of the same company type and isn't tied to you, so it is not removed when you delete your data."));app.append(sh);
+sh.append(sg,el("p","dim","The daily list of companies of your type is public Torn data. It is shared with other signed-in players of the same company type and isn't tied to you, so it is not removed when you delete your data."));col.append(sh);
 // --- data and log out: the four actions grouped and stacked at the bottom (user, Dec 6 2026: "Log Out should have 3
 // separate options. Stack these options ontop of eachother at the bottom of the page so that they're grouped together,
-// with the 'Delete my companies data' button." - Logout - Continue Collection / Stop Collection / Stop Collection &
-// Delete Data) ---
-app.append(el("h2","","Data and log out"));
+// with the 'Delete my companies data' button.") ---
+col.append(el("h2","","Data and log out"));
 const grp=el("div","card stack");
 const act=(cls,label,note,fn,off)=>{const bt=el("button",cls+" full",label);bt.type="button";if(off)bt.disabled=true;bt.onclick=()=>fn(bt);grp.append(bt,el("p","dim",note))};
 // DOWNLOAD MY DATA (user approved, Dec 6 2026) - one JSON file of every stored day, saved on this device
@@ -962,7 +1152,7 @@ try{const r=await api("export");if(!r.ok){say(r.error||"Could not download.",fal
 const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(r,null,1)],{type:"application/json"}));
 a.download="torn-company-director-"+c.id+"-"+new Date().toISOString().slice(0,10)+".json";document.body.append(a);a.click();a.remove();
 setTimeout(()=>URL.revokeObjectURL(a.href),5000);say("Downloaded "+r.days.length+" stored day"+(r.days.length===1?"":"s")+".",true)}finally{bt.disabled=false}},!d.days.length);
-if(m.director&&c)act("b3","Delete my company's data","Deletes every stored day for "+c.name+", including imported days. You stay signed in and collection continues from the next run.",async bt=>{
+if(m.director&&c)act("b3","Delete my company's data","Deletes every stored day for "+c.name+", including imported days, and its collection log. You stay signed in and collection continues from the next run.",async bt=>{
 if(!confirm("Delete all "+d.days.length+" stored days for "+c.name+"? This cannot be undone. You stay signed in and collection continues from the next run."))return;bt.disabled=true;
 const r=await api("delete_data");if(r.ok){say("All stored days deleted.",true);load()}else{say(r.error||"Could not delete.",false);bt.disabled=false}},!d.days.length);
 act("b2","Logout - Continue Collection","Signs this browser out. Your key stays on the Hub and daily collection continues.",async bt=>{
@@ -970,12 +1160,12 @@ bt.disabled=true;const r=await api("signout");if(r.ok)location.href="/signin?bye
 act("b2","Logout - Stop Collection","Removes your stored key and signs you out everywhere, so daily collection stops. Your stored days are kept for when you sign in again.",async bt=>{
 if(!confirm("Log out and stop collection? Your stored key is removed and the Hub stops recording your company. Your stored days are kept."))return;
 bt.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);bt.disabled=false}});
-act("b4","Logout - Stop Collection & Delete Data",m.director&&c?"Removes your stored key, every stored day for "+c.name+" and any synced settings, and signs you out everywhere. This cannot be undone.":"Removes your stored key and signs you out everywhere. This cannot be undone.",()=>{
+act("b4","Logout - Stop Collection & Delete Data",m.director&&c?"Removes your stored key, every stored day for "+c.name+", its collection log and any synced settings, and signs you out everywhere. This cannot be undone.":"Removes your stored key and signs you out everywhere. This cannot be undone.",()=>{
 const ul=$("vl");ul.textContent="";ul.append(el("li","","Your stored Torn API key"));
-if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stored day"+(d.days.length===1?"":"s"):"Any stored days")+" for "+c.name));
+if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stored day"+(d.days.length===1?"":"s"):"Any stored days")+" for "+c.name+" and its collection log"));
 if(ME.settings_updated)ul.append(el("li","","Your synced settings (position requirements, roster plan, wage rules)"));
 ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()});
-app.append(grp)}
+col.append(grp)}
 $("vc").addEventListener("input",()=>{$("vy").disabled=$("vc").value.trim()!=="DELETE"});
 $("vn").onclick=()=>{$("veil").style.display="none"};
 $("vy").onclick=async()=>{$("vy").disabled=true;try{const r=await api("logout_delete",{confirm:"DELETE"});if(r.ok)location.href="/signin?gone=1";else{$("veil").style.display="none";say(r.error||"Could not delete.",false)}}catch(e){$("veil").style.display="none"}};
@@ -1005,7 +1195,7 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 #out.ok{border-color:#4ade80}#out.bad{border-color:#f87171}
 </style></head><body><main>
 <h1>Torn Company Director Hub</h1>
-<p class="dim">Records your company once a day at 19:00 Torn time, whether or not you have Torn open.</p>
+<p class="dim">Records your company every day from 18:05 Torn time, whether or not you have Torn open.</p>
 <table>
 <tr><td>Data storage</td><td>Your API key, encrypted. Your company's daily record. The public list of companies of your type.</td></tr>
 <tr><td>Data sharing</td><td>Your company's record: only your company's director. The public company list: signed-in players with the same company type.</td></tr>
@@ -1030,7 +1220,7 @@ const d=await r.json();
 if(!d.ok)show(d.error||"Sign-in failed.",false);
 else{const m=d.me,c=m.company;document.getElementById("k").value="";
 show("Signed in as "+m.name+" ["+m.id+"]. "+(c?(m.director?"Director of ":"Employee of ")+c.name+". ":"No company on record. ")+
-(m.director?"Today's record is being collected now, and then every day at 19:00 Torn time.":"The Hub records a company through its director's key.")+
+(m.director?"Today's record is being collected now, and then every day from 18:05 Torn time.":"The Hub records a company through its director's key.")+
 (m.director&&m.key.level&&m.key.level<3?" This key is below Limited Access, so the company read will fail - sign in again with a Limited Access key.":"")+" Opening your account…",true);
 setTimeout(()=>{location.href="/"},1200)}}
 catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});

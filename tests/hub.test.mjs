@@ -334,6 +334,14 @@ ok(u1.ok && u1.result.company === "notyet", "Update HUB while Torn still shows y
 stale = false; env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run();
 const u2 = await post("/api", {s: f1.session, op: "pull"});
 ok(u2.ok && u2.result.company === "done" && rows900().length === 3 && rows900()[2].source === "pull" && (await post("/api", {s: f1.session, op: "me"})).warning === null, "Update HUB after Torn processed: stored (Update HUB), warning gone");
+// 7h. Dec 11 2026: the Hub page's overview - summaries, employees, collection log
+const ov = await post("/api", {s: f1.session, op: "overview"});
+ok(ov.ok && ov.days.length === 3 && ov.days[0].income != null && ov.days[0].profit === ov.days[0].income && ov.more === 0, "overview: a summary per stored day (no wages/ads in the fake -> profit = income)");
+ok(ov.employees.length === 1 && ov.employees[0].name === "Harlan" && ov.latest && ov.latest.day === rows900()[2].day && ov.latest.staff_from === "record", "overview: employees from the newest collected record (no staff update on it yet)");
+ok(ov.log.some(x => x.kind === "daily" && x.ok === 1) && ov.log.some(x => x.kind === "daily" && x.ok === 0 && /processed/.test(x.note)) && ov.log.some(x => x.kind === "staff" && /0 trains left/.test(x.note)), "overview: collection log has stored / not processed / staff entries");
+env.DB._db.prepare("UPDATE company_day SET summary = NULL WHERE company_id = 900").run();
+const ov2 = await post("/api", {s: f1.session, op: "overview"});
+ok(ov2.ok && ov2.more === 0 && ov2.days.every(d => d.income != null), "overview: days without a summary are summarised on request");
 Date.now = () => T0;
 
 // 8. misc

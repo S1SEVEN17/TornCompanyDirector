@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS company_day (
   staff            TEXT,                   -- latest staff update: {at, trains_left, employees, trains} (see runStaff)
   staff_at         INTEGER,                -- ms of that update
   trains_left      INTEGER,                -- trains available at the capture / latest staff update
+  summary          TEXT,                   -- the day's headline figures (worker.js summarize)
   PRIMARY KEY (company_id, day)
 );
 
@@ -102,3 +103,14 @@ CREATE TABLE IF NOT EXISTS user_settings (
   updated INTEGER NOT NULL,     -- ms, set by the device that saved it (newest wins)
   data    TEXT NOT NULL
 );
+
+-- What each Hub read did for one company (the Hub page's Collection log); newest 120 kept per company.
+CREATE TABLE IF NOT EXISTS collect_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  company_id  INTEGER NOT NULL,
+  at          INTEGER NOT NULL,
+  kind        TEXT NOT NULL,                 -- daily | staff
+  ok          INTEGER NOT NULL,
+  note        TEXT
+);
+CREATE INDEX IF NOT EXISTS collect_log_company ON collect_log (company_id, id);
