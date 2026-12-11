@@ -1053,7 +1053,7 @@ L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.
 m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
 // the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
 function chart(){const last=OV.days.slice(0,30).reverse();const wrap=el("div","card");if(!last.length){wrap.append(el("p","dim","No days yet."));return wrap}
-const W=640,H=210,pl=56,pb=24,top=10;const mx=Math.max(1,...last.map(d=>Math.max(d.income||0,d.profit||0))),mn=Math.min(0,...last.map(d=>d.profit||0));
+const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?190:210,pl=52,pb=24,top=10;/* drawn at the card's width so the axis text stays readable on a phone */const mx=Math.max(1,...last.map(d=>Math.max(d.income||0,d.profit||0))),mn=Math.min(0,...last.map(d=>d.profit||0));
 const y=v=>(H-pb)-(v-mn)/(mx-mn)*(H-pb-top),bw=(W-pl-6)/last.length;let s="";
 const ticks=[mn<0?mn:null,0,mx/2,mx].filter(v=>v!==null);
 ticks.forEach(v=>{s+="<line x1='"+pl+"' x2='"+W+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+ms(v)+"</text>"});
