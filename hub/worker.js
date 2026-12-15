@@ -255,14 +255,12 @@ async function doLogin(env, ctx, req) {
   const cid = num(job.company_id) || null;
   const director = !!cid && /director/i.test(String(job.job || job.position || ""));
   const now = Date.now();
-  // DIRECTORS ONLY (user, Dec 6 2026): a player who isn't a company director gets an error and nothing is stored -
-  // UNLESS a director shared their company with this player (Dec 14 2026, sharing: "1. Yeah thats fine."). Then the
-  // key only proves who they are ("5. Only used for verifying who they are."): it is NOT stored, nothing is collected
-  // with it, and the player gets a read-only session for the companies shared with them (key_state 'viewer').
+  // A PLAYER WHO ISN'T A DIRECTOR (user, Dec 15 2026: "Non-Directors should be able to login, but no data should be
+  // shown unless its shared with them."; before that, Dec 14, only players something was shared with could sign in).
+  // The key only proves who they are ("5. Only used for verifying who they are."): it is NOT stored, nothing is
+  // collected with it, and the session (key_state 'viewer') can read only the companies shared with them - none
+  // until a director shares one.
   if (!director) {
-    const sh = await env.DB.prepare("SELECT COUNT(*) AS n FROM shares WHERE viewer_pid = ?").bind(pid).first();
-    if (!sh || !sh.n) return fail("Torn Company Director is for company directors only. Torn doesn't list " + String(prof.name || "this player") +
-      " as the director of a company, so nothing was stored.", 403, {not_director: true});
     await env.DB.prepare(`INSERT INTO users (pid, name, key_sealed, key_state, key_err, key_level, company_id, company_name, company_type, director, created, last_login)
         VALUES (?1, ?2, NULL, 'viewer', NULL, NULL, NULL, NULL, NULL, 0, ?3, ?3)
         ON CONFLICT(pid) DO UPDATE SET name = ?2, key_sealed = NULL, key_state = 'viewer', key_err = NULL, key_level = NULL,
@@ -1187,7 +1185,7 @@ if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t
 if(!V&&m.director&&c&&m.key.state==="ok"){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
 const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":"",l);a.href="#"+k;a.onclick=e=>{e.preventDefault();TAB=k;history.replaceState(null,"","#"+k);draw()};nav.append(a)});app.append(nav);
 const noData=!c||!OV;
-if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"Nothing is shared with you any more.":"No company is on record for you."):"Couldn't load the company's records."));return}
+if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
 ({overview:drawOverview,days:drawDays,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 function drawOverview(){app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
@@ -1236,7 +1234,7 @@ function drawAccount(){const m=ME.me,c=m.company,d=DATA;const col=el("div","narr
 if(m.key.state==="viewer"||!m.director){col.append(el("h2","","Logged in as"));const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));
 nm.append(b,el("div","dim","Viewing companies shared with you"));who.append(nm,el("span","badge","Viewer"));card.append(who,el("p","dim","Your key was used once to confirm who you are. It isn't stored on the Hub and nothing is read from Torn with it."));col.append(card);
 drawSharedWithMe(col);col.append(el("h2","","Log out"));const g=el("div","card stack");const lo=el("button","b2 full","Log out");lo.type="button";
-lo.onclick=async()=>{lo.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);lo.disabled=false}};g.append(lo,el("p","dim","Signs you out everywhere. You can sign in again while a company is still shared with you."));col.append(g);return}
+lo.onclick=async()=>{lo.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);lo.disabled=false}};g.append(lo,el("p","dim","Signs you out everywhere. You can sign in again at any time."));col.append(g);return}
 // --- Logged in as ---
 col.append(el("h2","","Logged in as"));
 const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));nm.append(b,el("div","dim",c?c.name:"No company on record"));
@@ -1329,11 +1327,11 @@ td{border:1px solid #2a2a31;padding:6px 8px;vertical-align:top}td:first-child{co
 <p class="dim">Records your company every day from 18:05 Torn time, whether or not you have Torn open.</p>
 <table>
 <tr><td>Data storage</td><td>Your API key, encrypted. Your company's daily record. The public list of companies of your type.</td></tr>
-<tr><td>Data sharing</td><td>Your company's record: only your company's director. The public company list: signed-in players with the same company type.</td></tr>
+<tr><td>Data sharing</td><td>Your company's record: only your company's director, and players they share it with. The public company list: signed-in players with the same company type.</td></tr>
 <tr><td>Purpose of use</td><td>Daily company history and star-rating tracking.</td></tr>
 <tr><td>Key storage</td><td>Stored encrypted on this Hub, used only by its daily timer. Never shown again or sent anywhere but Torn. You can remove it at any time.</td></tr>
 <tr><td>Key access level</td><td>Limited Access (a director's company data needs it).</td></tr>
-<tr><td>Who can sign in</td><td>Company directors only.</td></tr>
+<tr><td>Who can sign in</td><td>Any player. Directors' companies are recorded; other players see only companies a director has shared with them, and their key is only checked, not stored.</td></tr>
 </table>
 <form id="f"><label for="k">Torn API key</label>
 <input id="k" name="key" type="password" autocomplete="off" maxlength="16" required>

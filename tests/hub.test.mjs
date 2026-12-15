@@ -115,9 +115,14 @@ ok(q("SELECT ok FROM run_log WHERE kind='daily'").length === 0, "a run with noth
 const b = await post("/login", {key: "BBBBBBBBBBBBBBBB"}); await settle();
 const c = await post("/login", {key: "CCCCCCCCCCCCCCCC"}); await settle();
 const d = await post("/login", {key: "DDDDDDDDDDDDDDDD"}); await settle();
-// DIRECTORS ONLY: an employee and a jobless player get an error and nothing is stored for them
-ok(c.status === 403 && c.not_director && !c.session && d.status === 403 && !d.session, "non-directors can't sign in");
-ok(q("SELECT COUNT(*) c FROM users WHERE pid IN (333, 444)")[0].c === 0, "nothing stored for a non-director");
+// Dec 15 2026: an employee and a jobless player can sign in, but see nothing until a company is shared with them
+ok(c.ok && c.session && !c.me.director && c.shared.length === 0 && d.ok && d.session && d.shared.length === 0, "non-directors can sign in (nothing shared)");
+ok(q("SELECT COUNT(*) c FROM users WHERE pid IN (333, 444) AND (key_sealed IS NOT NULL OR key_state != 'viewer')")[0].c === 0, "no key stored for a non-director");
+const cme = await post("/api", {s: c.session, op: "me"});
+ok(cme.ok && (cme.shared || []).length === 0 && !cme.viewing, "non-director me: nothing shared");
+ok((await post("/api", {s: c.session, op: "overview"})).status === 403 && (await post("/api", {s: c.session, op: "history"})).status === 403 &&
+   (await post("/api", {s: c.session, op: "overview", company: 105904})).not_shared, "non-director: no company data (not even their employer's)");
+ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 105904")[0].c === 1 && calls.filter(x => /company/.test(x)).length >= 0, "nothing collected for a non-director");
 ok(q("SELECT COUNT(*) c FROM company_day")[0].c === 2, "second director's company collected");
 // privacy: each director sees only their own company; the employee sees their company's
 const ha = await post("/api", {s: a.session, op: "history"}), hb = await post("/api", {s: b.session, op: "history"});
@@ -245,7 +250,9 @@ const lost = q("SELECT director, key_sealed, key_state FROM users WHERE pid = 97
 ok(lost.director === 0 && lost.key_sealed === null && lost.key_state === "none", "lost director role: stored key removed, collection stops");
 ok((await post("/api", {s: a3.session, op: "me"})).status === 401, "lost director role: signed out everywhere");
 ok(keptDays >= 1 && q("SELECT COUNT(*) c FROM company_day WHERE company_id = 105904")[0].c === keptDays, "lost director role: company days kept");
-ok((await post("/login", {key: "AAAAAAAAAAAAAAAA"})).status === 403, "lost director role: can't sign in again");
+const lostIn = await post("/login", {key: "AAAAAAAAAAAAAAAA"});   // Dec 15 2026: signs in as a non-director - sees nothing unless shared
+ok(lostIn.ok && !lostIn.me.director && lostIn.shared.length === 0 && (await post("/api", {s: lostIn.session, op: "history"})).status === 403 &&
+   q("SELECT key_sealed FROM users WHERE pid = 974757")[0].key_sealed === null, "lost director role: signs in as a non-director, key not stored, no company data");
 
 // 7e. what the script reads besides its own days
 const e1 = await post("/login", {key: "EEEEEEEEEEEEEEEE"}); await settle();
@@ -345,7 +352,7 @@ ok(ov2.ok && ov2.more === 0 && ov2.days.every(d => d.income != null), "overview:
 // 7i. Dec 14 2026: sharing a company with a named player (read-only, key not stored, until revoked)
 env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run();
 const j0 = await post("/login", {key: "DDDDDDDDDDDDDDDD"});
-ok(j0.status === 403 && j0.not_director, "not shared yet: a non-director is still refused");
+ok(j0.ok && j0.shared.length === 0 && (await post("/api", {s: j0.session, op: "overview", company: 900})).not_shared, "not shared yet: a non-director signs in but sees nothing");
 calls = [];
 const sa = await post("/api", {s: f1.session, op: "share_add", pid: 444});
 ok(sa.ok && sa.shares.length === 1 && sa.shares[0].name === "P444" && calls.some(c => c.startsWith("/user/444")), "share_add: Torn names the player (one call), listed");
@@ -382,7 +389,8 @@ const sl = await post("/api", {s: f1.session, op: "share_list"});
 ok(sl.ok && sl.shares[0].last_view > 0, "share_list: when the viewer last looked");
 const sr = await post("/api", {s: f1.session, op: "share_remove", pid: 444});
 ok(sr.ok && sr.shares.length === 0 && (await post("/api", {s: j1.session, op: "overview", company: 900})).not_shared, "revoked: the viewer's next request is refused");
-ok((await post("/login", {key: "DDDDDDDDDDDDDDDD"})).not_director, "revoked: a non-director can't sign in again");
+const jr = await post("/login", {key: "DDDDDDDDDDDDDDDD"});
+ok(jr.ok && jr.shared.length === 0, "revoked: a non-director can still sign in, with nothing shared");
 // an employee of the shared company can be a viewer too; the director's own log out & delete removes the shares
 await post("/api", {s: f1.session, op: "share_add", pid: 333});
 const wv1 = await post("/login", {key: "CCCCCCCCCCCCCCCC"});
