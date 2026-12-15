@@ -342,6 +342,52 @@ ok(ov.log.some(x => x.kind === "daily" && x.ok === 1) && ov.log.some(x => x.kind
 env.DB._db.prepare("UPDATE company_day SET summary = NULL WHERE company_id = 900").run();
 const ov2 = await post("/api", {s: f1.session, op: "overview"});
 ok(ov2.ok && ov2.more === 0 && ov2.days.every(d => d.income != null), "overview: days without a summary are summarised on request");
+// 7i. Dec 14 2026: sharing a company with a named player (read-only, key not stored, until revoked)
+env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run();
+const j0 = await post("/login", {key: "DDDDDDDDDDDDDDDD"});
+ok(j0.status === 403 && j0.not_director, "not shared yet: a non-director is still refused");
+calls = [];
+const sa = await post("/api", {s: f1.session, op: "share_add", pid: 444});
+ok(sa.ok && sa.shares.length === 1 && sa.shares[0].name === "P444" && calls.some(c => c.startsWith("/user/444")), "share_add: Torn names the player (one call), listed");
+ok((await post("/api", {s: f1.session, op: "share_add", pid: 444})).status === 409 && (await post("/api", {s: f1.session, op: "share_add", pid: 404})).status === 404 && (await post("/api", {s: f1.session, op: "share_add", pid: 666})).status === 400, "share_add: duplicate / unknown ID / yourself refused");
+const j1 = await post("/login", {key: "DDDDDDDDDDDDDDDD"}); await settle();
+const vrow = q("SELECT key_sealed, key_state, director FROM users WHERE pid = 444")[0];
+ok(j1.ok && j1.shared.length === 1 && j1.shared[0].company_id === 900 && j1.shared[0].owner_name === "Director6" && vrow.key_sealed === null && vrow.key_state === "viewer", "shared viewer signs in: key NOT stored, sees what is shared with them");
+const vm = await post("/api", {s: j1.session, op: "me"});
+ok(vm.ok && vm.shared.length === 1 && vm.viewing === null && vm.warning === null, "viewer me: the shared list");
+ok((await post("/api", {s: j1.session, op: "overview"})).status === 403, "viewer without a company: no data");
+const vo = await post("/api", {s: j1.session, op: "overview", company: 900});
+ok(vo.ok && vo.days.length === 3 && vo.employees.length === 1, "viewer reads the shared company's overview");
+const vl = await post("/api", {s: j1.session, op: "latest", company: 900});
+ok(vl.ok && vl.data && (await post("/api", {s: j1.session, op: "history", company: 900})).ok && (await post("/api", {s: j1.session, op: "data", company: 900})).ok, "viewer reads latest / history / data");
+const vme = await post("/api", {s: j1.session, op: "me", company: 900});
+ok(vme.ok && vme.viewing && vme.viewing.company_name === "Window Co" && vme.viewing.owner_name === "Director6", "viewer me with company: what is being viewed");
+env.DB._db.prepare("INSERT OR REPLACE INTO user_settings (pid, updated, data) VALUES (666, 123, ?)").run(JSON.stringify({positions: {Guard: {man: 1}}}));
+const vs = await post("/api", {s: j1.session, op: "settings_get", company: 900});
+ok(vs.ok && vs.updated === 123 && vs.data.positions.Guard.man === 1, "viewer reads the director's synced settings");
+const vf = await post("/api", {s: j1.session, op: "field", company: 900});
+ok(vf.ok && vf.mine === 900 && (await post("/api", {s: j1.session, op: "stars", company: 900})).ok, "viewer reads the type's company list (Rankings)");
+env.DB._db.prepare("UPDATE users SET key_state = 'bad' WHERE pid = 666").run();
+const vw = await post("/api", {s: j1.session, op: "me", company: 900});
+env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run();
+ok(vw.warning && vw.warning.kind === "key" && /director's stored key/.test(vw.warning.text), "viewer: the director's collection problem is shown, naming the director");
+calls = [];
+await post("/api", {s: j1.session, op: "compositions", company: 900, ids: [123456]});
+ok(!calls.length, "viewer: no Torn reads made on a viewer's behalf");
+let ro = true;
+for (const opx of ["pull", "export", "delete_day", "delete_data", "import", "settings_put", "share_add", "check"]) { const r = await post("/api", {s: j1.session, op: opx, company: 900, day: "2026-01-01", confirm: "DELETE", data: {}, days: [], ids: [1], pid: 5}); if (r.ok || r.status !== 403) ro = false; }
+ok(ro && rows900().length === 3, "viewer: pull / export / delete / import / settings / share / check all refused (read-only, no download)");
+ok((await post("/api", {s: j1.session, op: "overview", company: 105904})).status === 403, "viewer: a company not shared with them is refused");
+const sl = await post("/api", {s: f1.session, op: "share_list"});
+ok(sl.ok && sl.shares[0].last_view > 0, "share_list: when the viewer last looked");
+const sr = await post("/api", {s: f1.session, op: "share_remove", pid: 444});
+ok(sr.ok && sr.shares.length === 0 && (await post("/api", {s: j1.session, op: "overview", company: 900})).not_shared, "revoked: the viewer's next request is refused");
+ok((await post("/login", {key: "DDDDDDDDDDDDDDDD"})).not_director, "revoked: a non-director can't sign in again");
+// an employee of the shared company can be a viewer too; the director's own log out & delete removes the shares
+await post("/api", {s: f1.session, op: "share_add", pid: 333});
+const wv1 = await post("/login", {key: "CCCCCCCCCCCCCCCC"});
+ok(wv1.ok && wv1.shared.length === 1 && (await post("/api", {s: wv1.session, op: "overview", company: 900})).ok, "an employee can be a shared viewer");
+ok((await post("/api", {s: wv1.session, op: "signout", company: 900})).ok, "a viewer can log out");
 Date.now = () => T0;
 
 // 8. misc

@@ -114,3 +114,15 @@ CREATE TABLE IF NOT EXISTS collect_log (
   note        TEXT
 );
 CREATE INDEX IF NOT EXISTS collect_log_company ON collect_log (company_id, id);
+
+-- Dec 14 2026: a company shared with a player by its director (read-only, until revoked).
+CREATE TABLE IF NOT EXISTS shares (
+  company_id   INTEGER NOT NULL,
+  viewer_pid   INTEGER NOT NULL,
+  viewer_name  TEXT,
+  owner_pid    INTEGER NOT NULL,
+  created      INTEGER NOT NULL,
+  last_view    INTEGER,
+  PRIMARY KEY (company_id, viewer_pid)
+);
+CREATE INDEX IF NOT EXISTS shares_viewer ON shares (viewer_pid);

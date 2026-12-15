@@ -196,6 +196,21 @@ const publicUser = u => ({
   last_import: (() => { try { return u.last_import ? JSON.parse(u.last_import) : null; } catch (e) { return null; } })(),
 });
 
+// SHARING (Dec 14 2026, user: "I want to be able to share my business data with a specific player... I want them to
+// be able to see all of the HUB data. Maybe even be able to load the data into the script?" - then: everything on the
+// Hub, no download; the director's synced settings too; a share lasts until revoked; the viewer's key only proves who
+// they are). A director adds a player by Torn ID (Hub › Account › Sharing); that player signs in with their own key
+// and reads the company on the Hub and in the script, read-only. Table shares (company_id, viewer_pid).
+const SHARES_MAX = 20;            // players one company can be shared with
+// what a viewer may ask for, with `company` = the shared company (everything else is refused as read-only)
+const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data", "settings_get", "reference", "compositions",
+  "field", "field_days", "stars"]);   // read-only; the type's company list is Hub data too (Rankings)
+async function sharedWith(env, pid) {
+  const rows = (await env.DB.prepare(`SELECT s.company_id, s.created, s.owner_pid, o.name AS owner_name, o.company_name, o.company_type
+      FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.viewer_pid = ? ORDER BY s.created`).bind(pid).all()).results || [];
+  return rows.map(r => ({company_id: r.company_id, company_name: r.company_name || "Company " + r.company_id, company_type: r.company_type, owner_pid: r.owner_pid, owner_name: r.owner_name || "", since: r.created}));
+}
+
 // COLLECTION WARNING (user, Dec 6 2026: approved "If a timed run fails ... show a red line at the top of the script
 // and on the Hub, instead of a day just quietly going missing"). One line or null, for the signed-in player only.
 //   - Torn refused the stored key                          -> collection is paused until they sign in again
@@ -205,9 +220,14 @@ const publicUser = u => ({
 // Before 19:00 TCT on a report day the 5-minute reads are still running, so nothing is reported.
 function warningFor(u, todayCaptured, now) {
   now = now || Date.now();
-  if (u.key_state === "bad") return {kind: "key", text: "Torn refused your stored key" + (u.key_err ? " (" + u.key_err + ")" : "") + ". Collection is paused until you sign in again with a working key."};
+  // Dec 15 2026: for a shared viewer `u` carries the DIRECTOR's key state, and the text names the director
+  if (u.key_state === "bad") return {kind: "key", text: u.viewer
+    ? "Torn refused the director's stored key. Collection is paused until they sign in again."
+    : "Torn refused your stored key" + (u.key_err ? " (" + u.key_err + ")" : "") + ". Collection is paused until you sign in again with a working key."};
   if (!u.director || !u.company_id || u.key_state !== "ok") return null;
-  if (u.key_level && u.key_level < 3) return {kind: "level", text: "Your stored key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."};
+  if (u.key_level && u.key_level < 3) return {kind: "level", text: u.viewer
+    ? "The director's stored key is below Limited Access, so the company can't be read."
+    : "Your stored key is below Limited Access, so your company can't be read. Sign in again with a Limited Access key."};
   if (todayCaptured) return null;
   const startAt = Date.parse(hubDay(now) + "T" + String(REPORT_HOUR).padStart(2, "0") + ":00:00Z");
   const lastAt = Date.parse(hubDay(now) + "T" + String(WINDOW_LAST_HOUR).padStart(2, "0") + ":00:00Z");
@@ -234,10 +254,25 @@ async function doLogin(env, ctx, req) {
   const job = prof.job || {};
   const cid = num(job.company_id) || null;
   const director = !!cid && /director/i.test(String(job.job || job.position || ""));
-  // DIRECTORS ONLY (user, Dec 6 2026): a player who isn't a company director gets an error and nothing is stored.
-  if (!director) return fail("Torn Company Director is for company directors only. Torn doesn't list " + String(prof.name || "this player") +
-    " as the director of a company, so nothing was stored.", 403, {not_director: true});
   const now = Date.now();
+  // DIRECTORS ONLY (user, Dec 6 2026): a player who isn't a company director gets an error and nothing is stored -
+  // UNLESS a director shared their company with this player (Dec 14 2026, sharing: "1. Yeah thats fine."). Then the
+  // key only proves who they are ("5. Only used for verifying who they are."): it is NOT stored, nothing is collected
+  // with it, and the player gets a read-only session for the companies shared with them (key_state 'viewer').
+  if (!director) {
+    const sh = await env.DB.prepare("SELECT COUNT(*) AS n FROM shares WHERE viewer_pid = ?").bind(pid).first();
+    if (!sh || !sh.n) return fail("Torn Company Director is for company directors only. Torn doesn't list " + String(prof.name || "this player") +
+      " as the director of a company, so nothing was stored.", 403, {not_director: true});
+    await env.DB.prepare(`INSERT INTO users (pid, name, key_sealed, key_state, key_err, key_level, company_id, company_name, company_type, director, created, last_login)
+        VALUES (?1, ?2, NULL, 'viewer', NULL, NULL, NULL, NULL, NULL, 0, ?3, ?3)
+        ON CONFLICT(pid) DO UPDATE SET name = ?2, key_sealed = NULL, key_state = 'viewer', key_err = NULL, key_level = NULL,
+          company_id = NULL, company_name = NULL, company_type = NULL, director = 0, last_login = ?3`)
+      .bind(pid, String(prof.name || ""), now).run();
+    await env.DB.prepare("UPDATE shares SET viewer_name = ? WHERE viewer_pid = ?").bind(String(prof.name || ""), pid).run();
+    const v = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
+    const session = await makeSession(env, pid);
+    return json({ok: true, session, me: publicUser(v), shared: await sharedWith(env, pid), day: hubDay()}, 200, {"Set-Cookie": setCookie(session, SESSION_DAYS * 86400)});
+  }
   await env.DB.prepare(`INSERT INTO users (pid, name, key_sealed, key_state, key_err, key_level, company_id, company_name, company_type, director, created, last_login)
       VALUES (?1, ?2, ?3, 'ok', NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
       ON CONFLICT(pid) DO UPDATE SET name = ?2, key_sealed = ?3, key_state = 'ok', key_err = NULL, key_level = ?4,
@@ -536,14 +571,36 @@ async function doApi(env, ctx, req) {
   let b; try { b = await body(req); } catch (e) { return fail(e.message); }
   const pid = await readSession(env, b.s || cookieSession(req));
   if (!pid) return fail("Sign in again.", 401, {signin: true});
-  const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
+  const self = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
   // LOGGED OUT = no stored key (user, Dec 6 2026: "Logging out would stop collection"). Logging out removes the
   // key, and a player with no key is signed out on EVERY device - an old session stops working without any
-  // session list to keep. (A key Torn rejected, state 'bad', still lets them in to see why and sign in again.)
-  if (!u || u.key_state === "none") return fail("Sign in again.", 401, {signin: true});
+  // session list to keep. (A key Torn rejected, state 'bad', still lets them in to see why and sign in again.
+  // A shared viewer, state 'viewer', never had a key stored.)
+  if (!self || self.key_state === "none") return fail("Sign in again.", 401, {signin: true});
   const op = String(b.op || "");
-  // DIRECTORS ONLY: a stored player who isn't (or is no longer) a director can only log out.
-  if (!u.director && !["signout", "logout", "logout_delete", "forget"].includes(op))
+  const LEAVE_OPS = ["signout", "logout", "logout_delete", "forget"];
+  // SHARED COMPANY (Dec 14 2026): `company` names a company shared with this player -> read-only, as that company.
+  let u = self, viewing = null;
+  const co = num(b.company);
+  if (co && !(self.director && co === self.company_id) && !LEAVE_OPS.includes(op)) {
+    const sh = await env.DB.prepare(`SELECT s.owner_pid, s.last_view, o.name AS owner_name, o.company_name, o.company_type, o.pull_err, o.pull_err_at,
+        o.key_state AS owner_key_state, o.key_level AS owner_key_level
+        FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.company_id = ? AND s.viewer_pid = ?`).bind(co, pid).first();
+    if (!sh) return fail("This company isn't shared with you any more.", 403, {not_shared: true});
+    if (!VIEW_OPS.has(op)) return fail("A shared company is read-only.", 403, {read_only: true});
+    viewing = {company_id: co, company_name: sh.company_name || "Company " + co, owner_pid: sh.owner_pid, owner_name: sh.owner_name || ""};
+    u = Object.assign({}, self, {director: 1, company_id: co, company_name: sh.company_name, company_type: sh.company_type,
+      pull_err: sh.pull_err, pull_err_at: sh.pull_err_at, last_manual: null, viewer: true, owner_pid: sh.owner_pid,
+      // the collection warning is about the director's key, not the viewer's (a viewer has none stored)
+      key_state: sh.owner_key_state || "none", key_level: sh.owner_key_level, key_err: null,
+      // no Torn reads on a viewer's behalf: reference data and rival rosters come from what the Hub already holds
+      key_sealed: null});
+    if (!sh.last_view || Date.now() - sh.last_view > 5 * 60000)
+      await env.DB.prepare("UPDATE shares SET last_view = ? WHERE company_id = ? AND viewer_pid = ?").bind(Date.now(), co, pid).run();
+  }
+  // DIRECTORS ONLY: a stored player who isn't (or is no longer) a director can only log out - and a shared viewer
+  // can also ask `me` (which lists what is shared with them) and read a shared company (above).
+  if (!u.director && !LEAVE_OPS.includes(op) && !(self.key_state === "viewer" && op === "me"))
     return fail("Torn Company Director is for company directors only.", 403, {not_director: true, signin: true});
   const signedOut = {"Set-Cookie": setCookie("", 0)};
 
@@ -553,10 +610,12 @@ async function doApi(env, ctx, req) {
   if (op === "me") {
     const last = await env.DB.prepare("SELECT at, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 1").first();
     const today = u.director && u.company_id ? await env.DB.prepare("SELECT captured, source, staff_at, trains_left FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first() : null;
-    return json({ok: true, me: publicUser(u), day: hubDay(), today_captured: today ? today.captured : null, today_source: today ? today.source : null,
-      last_run: last ? {at: last.at, ok: !!last.ok} : null, warning: warningFor(u, today ? today.captured : null),
+    return json({ok: true, me: publicUser(self), day: hubDay(), today_captured: today ? today.captured : null, today_source: today ? today.source : null,
+      last_run: last ? {at: last.at, ok: !!last.ok} : null, warning: u.director && u.company_id ? warningFor(u, today ? today.captured : null) : null,
       pull_ready_in: u.last_manual ? Math.max(0, MANUAL_GAP_MS - (Date.now() - u.last_manual)) : 0,
-      settings_updated: ((await env.DB.prepare("SELECT updated FROM user_settings WHERE pid = ?").bind(pid).first()) || {}).updated || null,
+      settings_updated: ((await env.DB.prepare("SELECT updated FROM user_settings WHERE pid = ?").bind(viewing ? viewing.owner_pid : pid).first()) || {}).updated || null,
+      // Dec 14 2026: the companies shared with this player, and (with `company`) the shared company being read
+      shared: await sharedWith(env, pid), viewing,
       today_staff_at: today ? today.staff_at || null : null, today_trains_left: today ? today.trains_left : null,
       schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains"});
   }
@@ -635,7 +694,8 @@ async function doApi(env, ctx, req) {
   }
 
   if (op === "settings_get") {
-    const r = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(pid).first();
+    // a shared company's viewer reads its director's synced settings (Dec 14 2026: "3. Shared.")
+    const r = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(u.viewer ? u.owner_pid : pid).first();
     let data = null; if (r) { try { data = JSON.parse(r.data); } catch (e) { data = null; } }
     return json({ok: true, updated: r ? r.updated : null, data});
   }
@@ -848,6 +908,35 @@ async function doApi(env, ctx, req) {
     return json({ok: true});
   }
 
+  // SHARING (Dec 14 2026) - the director's own company only (a viewer never gets here: not in VIEW_OPS).
+  //   share_list                      who the company is shared with
+  //   share_add {pid}                 Torn names the player (one call with the director's key) - then they can sign in
+  //   share_remove {pid}              revoke: their next request is refused
+  if (op === "share_list" || op === "share_add" || op === "share_remove") {
+    const no = directorOnly(); if (no) return no;
+    const cid = u.company_id;
+    if (op === "share_add") {
+      const vp = num(b.pid);
+      if (!vp || vp < 1 || vp > 99999999) return fail("Enter the player's Torn ID (numbers only).", 400);
+      if (vp === pid) return fail("That's you.", 400);
+      const have = await env.DB.prepare("SELECT 1 FROM shares WHERE company_id = ? AND viewer_pid = ?").bind(cid, vp).first();
+      if (have) return fail("Already shared with that player.", 409);
+      const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM shares WHERE company_id = ?").bind(cid).first();
+      if (n && n.n >= SHARES_MAX) return fail("A company can be shared with up to " + SHARES_MAX + " players.", 409);
+      if (u.key_state !== "ok" || !u.key_sealed) return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+      let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return fail("Your stored key couldn't be read - sign in again.", 409); }
+      let p;
+      // [Torn API call - TornCompanyDirector] who the new viewer is (name), with the director's key
+      try { p = await torn(`https://api.torn.com/user/${vp}?selections=basic&key=${encodeURIComponent(key)}`); }
+      catch (e) { return fail(e.code === 6 ? "Torn has no player with that ID." : e.code ? "Torn said: " + e.message : "Couldn't reach Torn just now - try again.", e.code ? 404 : 502); }
+      await env.DB.prepare("INSERT INTO shares (company_id, viewer_pid, viewer_name, owner_pid, created) VALUES (?, ?, ?, ?, ?)")
+        .bind(cid, vp, String(p.name || ""), pid, Date.now()).run();
+    }
+    if (op === "share_remove") await env.DB.prepare("DELETE FROM shares WHERE company_id = ? AND viewer_pid = ?").bind(cid, num(b.pid)).run();
+    const rows = (await env.DB.prepare("SELECT viewer_pid, viewer_name, created, last_view FROM shares WHERE company_id = ? ORDER BY created").bind(cid).all()).results || [];
+    return json({ok: true, shares: rows.map(r => ({pid: r.viewer_pid, name: r.viewer_name, since: r.created, last_view: r.last_view || null})), max: SHARES_MAX});
+  }
+
   // LOGOUT - CONTINUE COLLECTION (user, Dec 6 2026: three log-out options): only this browser's pass is cleared.
   // The stored key stays, so the timer keeps recording, and other devices stay signed in.
   if (op === "signout") return json({ok: true}, 200, signedOut);
@@ -867,6 +956,7 @@ async function doApi(env, ctx, req) {
     if (wipe && u.director && u.company_id) {
       await env.DB.prepare("DELETE FROM company_day WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM collect_log WHERE company_id = ?").bind(u.company_id).run();
+      await env.DB.prepare("DELETE FROM shares WHERE company_id = ?").bind(u.company_id).run();   // Dec 14 2026: its shares too
     }
     // the opt-in synced settings are this player's data too
     if (wipe) await env.DB.prepare("DELETE FROM user_settings WHERE pid = ?").bind(pid).run();
@@ -963,6 +1053,7 @@ main{max-width:1080px}
 .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .s{font-size:11px;color:#a6a6b0}
 .strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:8px 12px;margin:6px 0}
+.strip select{background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;min-height:38px}
 .tag.am{background:#3a2a10;color:#f0c060;margin-left:0}
 .cols{display:grid;gap:14px}
 @media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
@@ -1000,7 +1091,9 @@ const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `<style>${ACCOUNT_
 const $=id=>document.getElementById(id),app=$("app"),msg=$("msg");
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!==undefined)e.textContent=x;return e};
 const say=(t,ok)=>{msg.textContent=t;msg.className=ok?"ok":"bad";msg.style.display="block";msg.scrollIntoView({block:"nearest"})};
-async function api(op,extra){const r=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(Object.assign({op},extra||{}))});
+// CO = the shared company being viewed (Dec 14 2026 sharing), null = your own company; sent with every request
+let CO=null;
+async function api(op,extra){const r=await fetch("/api",{method:"POST",headers:{"Content-Type":"application/json"},credentials:"same-origin",body:JSON.stringify(Object.assign({op},CO?{company:CO}:{},extra||{}))});
 const d=await r.json();if(d.signin){location.href="/signin";throw new Error("signin")}return d}
 const D=s=>{const d=new Date(s+"T12:00:00Z");return d.toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"short",year:"numeric",timeZone:"UTC"})};
 const T=ms=>ms?new Date(ms).toISOString().slice(11,16)+" TCT":"";
@@ -1023,11 +1116,20 @@ function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.g
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
 const TABS=[["overview","Overview"],["days","Days"],["employees","Employees"],["collection","Collection"],["account","Account"]];
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
-window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;draw()}});
-let ME=null,DATA=null,OV=null,showAll=false;
-async function load(){try{const [a,b]=await Promise.all([api("me"),api("data")]);if(!a.ok||!b.ok){say((a.error||b.error)||"Could not load.",false);return}ME=a;DATA=b;
-if(a.me.director&&a.me.company){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;draw()}
+window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
+let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false;
+// which company to show: your own (a director), or one shared with you (remembered on this browser)
+const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
+function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
+if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
+async function load(){try{CO=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
+if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
+if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
+SHARES=null;if(!CO&&ownCo()){const sl=await api("share_list");SHARES=sl.ok?sl:null}
+draw()}
 catch(e){if(e.message!=="signin")say("Couldn't reach the Hub - try again.",false)}}
+function setCo(v){try{if(v)localStorage.setItem("tcd_view",String(v));else localStorage.removeItem("tcd_view")}catch(e){}TAB="overview";history.replaceState(null,"","#overview");app.innerHTML="<p class='dim'>Loading…</p>";load()}
 // --- the weeks (Monday to Sunday) and their sums --------------------------------------------------------------
 const byDay=()=>{const o={};(OV?OV.days:[]).forEach(d=>{o[d.day]=d});return o};
 const weekEnd=k=>{const d=new Date(k+"T12:00:00Z").getUTCDay();return addD(k,(7-d)%7)};
@@ -1072,15 +1174,20 @@ tr.append(a,el("td","",ms(s.income)),el("td",s.profit>=0?"ok":"bad",ms(s.profit)
 const vs=el("td");if(p.n){const pct=p.profit?Math.round((c.profit/p.profit-1)*100):0;vs.append(el("span",c.profit>=p.profit?"ok":"bad",(c.profit>=p.profit?"▲ ":"▼ ")+Math.abs(pct)+"%"))}else vs.append(el("span","dim","—"));
 tr.append(vs);t.append(tr)});w.append(t);return w}
 // --- the tabs ------------------------------------------------------------------------------------------------
-function draw(){const m=ME.me,c=m.company;app.textContent="";
-const w=$("who");w.hidden=false;w.textContent="";const dot=el("i",m.key.state==="ok"?"":"off");w.append(dot,document.createTextNode(m.name+(c?" · "+c.name:"")));
+function draw(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id,name:V.company_name}:m.company;app.textContent="";
+const w=$("who");w.hidden=false;w.textContent="";const dot=el("i",m.key.state==="ok"||m.key.state==="viewer"?"":"off");w.append(dot,document.createTextNode(m.name+(m.director&&m.company?" · "+m.company.name:m.key.state==="viewer"?" · viewer":"")));
 const d0=OV&&OV.days[0];$("sub").textContent=c?c.name+(d0&&d0.rating!=null?" · "+d0.rating+"★":"")+(d0&&d0.staff!=null?" · "+d0.staff+(d0.cap?"/"+d0.cap:"")+" staff":""):"Your company's records, read from Torn every day from 18:05 TCT.";
-// collection warning (every tab): Update HUB is on the Collection tab and in the warning itself
-if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t=el("div");t.style.flex="1";t.append(el("b","","Collection problem"),el("div","",ME.warning.text));wn.append(t);
-if(m.director&&c&&m.key.state==="ok"){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
+// SHARED COMPANIES (Dec 14 2026): a switcher when there is more than one company to look at, and a read-only line
+const sh=SELF.shared||[];if(sh.length+(ownCo()?1:0)>1){const box=el("div","strip"),lab=el("label","","Company");lab.htmlFor="cosel";lab.style.margin="0";const se=el("select");se.id="cosel";se.style.flex="1";se.style.minWidth="0";
+if(ownCo()){const o=el("option","",SELF.me.company.name+" (yours)");o.value="";se.append(o)}
+sh.forEach(x=>{const o=el("option","",x.company_name+" (shared by "+x.owner_name+")");o.value=String(x.company_id);se.append(o)});se.value=CO?String(CO):"";se.onchange=()=>setCo(Number(se.value)||null);box.append(lab,se);app.append(box)}
+if(V){const b=el("div","strip");b.append(el("span","tag","Shared with you"),el("span","dim","by "+V.owner_name+" · read-only · it lasts until "+V.owner_name+" stops sharing it"));app.append(b)}
+// collection warning (every tab): Update HUB is on the Collection tab and in the warning itself (not for a viewer)
+if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t=el("div");t.style.flex="1";t.append(el("b","","Collection problem"),el("div","",ME.warning.text.replace(/ Use Update HUB to try again\./,V?"":" Use Update HUB to try again.")));wn.append(t);
+if(!V&&m.director&&c&&m.key.state==="ok"){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
 const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":"",l);a.href="#"+k;a.onclick=e=>{e.preventDefault();TAB=k;history.replaceState(null,"","#"+k);draw()};nav.append(a)});app.append(nav);
-const noData=!m.director||!c||!OV;
-if(noData&&TAB!=="account"){app.append(el("p","dim",!c?"No company is on record for you.":!m.director?"Only your company's director can see its records.":"Couldn't load your company's records."));return}
+const noData=!c||!OV;
+if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"Nothing is shared with you any more.":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
 ({overview:drawOverview,days:drawDays,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 function drawOverview(){app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
@@ -1091,7 +1198,7 @@ cols.append(L,R);app.append(cols)}
 function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=x.bytes});const days=OV.days,imp=days.filter(x=>x.source==="import").length;
 const tg=el("div","grid g4");tg.append(tile("Days recorded",String(days.length),"amber",imp?(days.length-imp)+" collected · "+imp+" imported":"collected by the Hub"),tile("Stored size",size(d.bytes)),
 tile("First day",days.length?md(days[days.length-1].day):"—","",days.length?days[days.length-1].day.slice(0,4):""),tile("Latest day",days.length?md(days[0].day):"—","",days.length?days[0].day.slice(0,4):""));app.append(tg);
-if(ME.me.last_import)app.append(el("p","dim","Last import: "+DT(ME.me.last_import.at)+", "+T(ME.me.last_import.at)+" · "+ME.me.last_import.added+" day"+(ME.me.last_import.added===1?"":"s")+" added, "+ME.me.last_import.skipped+" skipped (already on the Hub)."));
+if(ME.me.last_import&&!ME.viewing)app.append(el("p","dim","Last import: "+DT(ME.me.last_import.at)+", "+T(ME.me.last_import.at)+" · "+ME.me.last_import.added+" day"+(ME.me.last_import.added===1?"":"s")+" added, "+ME.me.last_import.skipped+" skipped (already on the Hub)."));
 app.append(el("h2","","Weeks"),weeksTable(1000));
 app.append(el("h2","","Every day"));
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Day</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Pop</th><th class='hide-s'>Avg eff</th><th class='hide-s'>Recorded</th><th></th></tr>";
@@ -1099,7 +1206,7 @@ const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Day</th><th>Income</th
 const two=(cls,v)=>{const td=el("td",cls);td.append(el("span","hide-s",money(v)),el("span","show-s",ms(v)));return td};
 tr.append(a,two("amber",x.income),two(x.profit>=0?"ok":"bad",x.profit),el("td","hide-s",fmt(x.customers)),el("td","hide-s",x.pop==null?"—":String(x.pop)),el("td","hide-s",x.avgEff==null?"—":String(x.avgEff)),
 el("td","hide-s dim",x.source==="import"?"Company Console":T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:"")+(bytes[x.day]?" · "+size(bytes[x.day]):"")));
-const dc=el("td"),del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
+const dc=el("td");if(ME.viewing){tr.append(dc);t.append(tr);return}const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
 del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};
 dc.append(del);tr.append(dc);t.append(tr)});w.append(t);app.append(w);
 if(days.length>31){const mb=el("button","b5 full",showAll?"Show the newest 31 days":"Show all "+days.length+" days");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{showAll=!showAll;draw()};app.append(mb)}
@@ -1112,12 +1219,12 @@ const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s
 tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
 w.append(t);app.append(w);
 const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
-function drawCollection(){const m=ME.me,c=m.company,on=m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
+function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?true:m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
 app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left."));
-if(m.director&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
+if(!V&&m.director&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
 pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
 app.append(el("h2","","Collection log"),logRows(60))}
@@ -1125,6 +1232,11 @@ async function pull(pb){pb.disabled=true;const old=pb.textContent;pb.textContent
 if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
 else{say(r.retry_in?"Update HUB can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not update."),false);pb.textContent=old;pb.disabled=false}}
 function drawAccount(){const m=ME.me,c=m.company,d=DATA;const col=el("div","narrowcol");app.append(col);
+// a shared viewer (no company of their own): who they are, what is shared with them, log out
+if(m.key.state==="viewer"||!m.director){col.append(el("h2","","Logged in as"));const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));
+nm.append(b,el("div","dim","Viewing companies shared with you"));who.append(nm,el("span","badge","Viewer"));card.append(who,el("p","dim","Your key was used once to confirm who you are. It isn't stored on the Hub and nothing is read from Torn with it."));col.append(card);
+drawSharedWithMe(col);col.append(el("h2","","Log out"));const g=el("div","card stack");const lo=el("button","b2 full","Log out");lo.type="button";
+lo.onclick=async()=>{lo.disabled=true;const r=await api("logout");if(r.ok)location.href="/signin?out=1";else{say(r.error||"Could not log out.",false);lo.disabled=false}};g.append(lo,el("p","dim","Signs you out everywhere. You can sign in again while a company is still shared with you."));col.append(g);return}
 // --- Logged in as ---
 col.append(el("h2","","Logged in as"));
 const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));nm.append(b,el("div","dim",c?c.name:"No company on record"));
@@ -1136,6 +1248,9 @@ if(m.director&&m.key.level&&m.key.level<3)card.append(el("p","bad","This key is 
 card.append(el("p","dim","Your key is stored encrypted on the Hub and used only by its timed reads and Update HUB."));
 if(m.key.state!=="ok"){const si=el("button","b1 full","Sign in again");si.type="button";si.onclick=()=>location.href="/signin";card.append(si)}
 col.append(card);
+// --- SHARING (Dec 14 2026): your company with named players, read-only, until you stop sharing it ---
+if(SHARES)drawSharing(col);
+if((SELF.shared||[]).length)drawSharedWithMe(col);
 // --- shared ---
 col.append(el("h2","","Shared data"));
 const sh=el("div","card"),sg=el("div","grid two");sg.append(cell("Companies of your type",d.field.companies===null?"—":String(d.field.companies)),cell("Days captured",String(d.field.days)));
@@ -1166,6 +1281,22 @@ if(m.director&&c)ul.append(el("li","",(d.days.length?"All "+d.days.length+" stor
 if(ME.settings_updated)ul.append(el("li","","Your synced settings (position requirements, roster plan, wage rules)"));
 ul.append(el("li","","Daily collection with your key stops"));$("vc").value="";$("vy").disabled=true;$("veil").style.display="flex";$("vc").focus()});
 col.append(grp)}
+function drawSharing(col){col.append(el("h2","","Sharing"));const card=el("div","card");
+card.append(el("p","dim","Share "+ME.me.company.name+" with a player: they sign in here or in the script with their own key and see everything on the Hub for it, read-only (no download). Their key isn't stored. It lasts until you stop sharing."));
+const row=el("div","two-btn");row.style.alignItems="stretch";const inp=el("input");inp.id="shpid";inp.inputMode="numeric";inp.placeholder="Player ID, e.g. 1234567";inp.setAttribute("aria-label","Player ID to share with");inp.style.margin="0";inp.style.flex="1";
+const add=el("button","b2","Share");add.type="button";add.style.flex="none";add.style.width="auto";add.style.padding="0 18px";
+add.onclick=async()=>{const v=inp.value.replace(/\D/g,"");if(!v){say("Enter the player's Torn ID.",false);return}add.disabled=true;const r=await api("share_add",{pid:Number(v)});add.disabled=false;
+if(r.ok){SHARES=r;say("Shared with "+r.shares[r.shares.length-1].name+".",true);draw()}else say(r.error||"Could not share.",false)};
+row.append(inp,add);card.append(row);
+const list=el("div","rows");list.style.marginTop="10px";if(!SHARES.shares.length)list.append(el("div","row dim","Not shared with anyone."));
+SHARES.shares.forEach(x=>{const r=el("div","row"),mm=el("div","m"),nb=el("b","",x.name+" ");nb.append(el("span","id","["+x.pid+"]"));
+mm.append(nb,el("div","s","Since "+DT(x.since)+" · "+(x.last_view?"last looked "+DT(x.last_view)+", "+T(x.last_view):"hasn't looked yet")));
+const rv=el("button","b5","Stop sharing");rv.type="button";rv.style.width="auto";rv.style.padding="0 12px";
+rv.onclick=async()=>{if(!confirm("Stop sharing "+ME.me.company.name+" with "+x.name+"? They lose access straight away."))return;rv.disabled=true;const q=await api("share_remove",{pid:x.pid});if(q.ok){SHARES=q;say("Stopped sharing with "+x.name+".",true);draw()}else{say(q.error||"Could not stop sharing.",false);rv.disabled=false}};
+r.append(mm,rv);list.append(r)});card.append(list);
+card.append(el("p","s",SHARES.shares.length+" of "+SHARES.max+" players."));col.append(card)}
+function drawSharedWithMe(col){const sh=SELF.shared||[];col.append(el("h2","","Shared with you"));const list=el("div","rows");if(!sh.length)list.append(el("div","row dim","Nothing is shared with you."));
+sh.forEach(x=>{const r=el("div","row"),mm=el("div","m");mm.append(el("b","",x.company_name),el("div","s","by "+x.owner_name+" · since "+DT(x.since)));const vb=el("button","b5",CO===x.company_id?"Viewing":"View");vb.type="button";vb.style.width="auto";vb.style.padding="0 12px";if(CO===x.company_id)vb.disabled=true;vb.onclick=()=>setCo(x.company_id);r.append(mm,vb);list.append(r)});col.append(list)}
 $("vc").addEventListener("input",()=>{$("vy").disabled=$("vc").value.trim()!=="DELETE"});
 $("vn").onclick=()=>{$("veil").style.display="none"};
 $("vy").onclick=async()=>{$("vy").disabled=true;try{const r=await api("logout_delete",{confirm:"DELETE"});if(r.ok)location.href="/signin?gone=1";else{$("veil").style.display="none";say(r.error||"Could not delete.",false)}}catch(e){$("veil").style.display="none"}};
@@ -1241,7 +1372,7 @@ export default {
         // the account page for a signed-in player; anyone else goes to the sign-in page
         const pid = await readSession(env, cookieSession(req));
         const u = pid ? await env.DB.prepare("SELECT key_state, director FROM users WHERE pid = ?").bind(pid).first() : null;
-        if (!u || u.key_state === "none" || !u.director) return new Response(null, {status: 302, headers: {Location: "/signin", "Cache-Control": "no-store"}});
+        if (!u || u.key_state === "none" || (!u.director && u.key_state !== "viewer")) return new Response(null, {status: 302, headers: {Location: "/signin", "Cache-Control": "no-store"}});
         return new Response(ACCOUNT_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
           "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}});
       }
