@@ -431,6 +431,7 @@ Date.now = () => T0;
   ok(P.groups.length === 3 && P.groups.find(x => x.price === 6500).outDays === 1 && P.groups.find(x => x.price === 6500).used === 1 && P.groups.find(x => x.price === 6500).soldAvg === 500, "price groups: a sold-out day is left out of the averages");
   ok(P.best === 7000 && P.groups.find(x => x.price === 7000).worthAvg === 2916667, "price groups: best price needs two prices with 2+ usable days (7000: " + JSON.stringify(P.groups.map(x => [x.price, x.used, x.worthAvg])) + ")");
   ok(st.now && st.now.used === 4900 && st.now.free === 100 && st.now.space === 5000 && st.now.size === "Large room", "stock now: used / free / storage size");
+  ok(st.now.customers === 70 && st.now.custAvg === 65 && st.weeks[1].customers === 448 && st.weeks[1].custDays === 7 && P.groups.find(x => x.price === 7500).custAvg === 52, "customers: latest, 7-day average, per week and per price");
   ok(st.weeks.length === 2 && st.weeks[0].week === "2026-12-13" && st.weeks[1].week === "2026-12-06" && st.weeks[1].outDays === 1 && st.weeks[1].sold === 3150 && st.weeks[1].days === 7, "weeks: Monday-Sunday, sold and sold-out days (" + JSON.stringify(st.weeks) + ")");
   ok(st.level === 95 && st.alerts.length === 1 && st.alerts[0].kind === "storage", "alerts: the director's synced level (95%) - 98% is over it");
 ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alerts.length === 0, "alerts: under the chosen level, no storage alert");
