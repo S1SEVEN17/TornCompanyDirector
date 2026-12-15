@@ -204,7 +204,14 @@ const publicUser = u => ({
 const SHARES_MAX = 20;            // players one company can be shared with
 // what a viewer may ask for, with `company` = the shared company (everything else is refused as read-only)
 const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data", "settings_get", "reference", "compositions",
-  "field", "field_days", "stars"]);   // read-only; the type's company list is Hub data too (Rankings)
+  "field", "field_days", "stars",   // read-only; the type's company list is Hub data too (Rankings)
+  // Dec 15 2026 (user: "Allow actions that are restricted to directors to shared members. None of these actions actually
+  // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
+  // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
+  "pull", "check"]);
+// Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
+// read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
+// logout_delete.
 async function sharedWith(env, pid) {
   const rows = (await env.DB.prepare(`SELECT s.company_id, s.created, s.owner_pid, o.name AS owner_name, o.company_name, o.company_type
       FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.viewer_pid = ? ORDER BY s.created`).bind(pid).all()).results || [];
@@ -581,18 +588,16 @@ async function doApi(env, ctx, req) {
   let u = self, viewing = null;
   const co = num(b.company);
   if (co && !(self.director && co === self.company_id) && !LEAVE_OPS.includes(op)) {
-    const sh = await env.DB.prepare(`SELECT s.owner_pid, s.last_view, o.name AS owner_name, o.company_name, o.company_type, o.pull_err, o.pull_err_at,
-        o.key_state AS owner_key_state, o.key_level AS owner_key_level
-        FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.company_id = ? AND s.viewer_pid = ?`).bind(co, pid).first();
+    const sh = await env.DB.prepare("SELECT owner_pid, last_view FROM shares WHERE company_id = ? AND viewer_pid = ?").bind(co, pid).first();
     if (!sh) return fail("This company isn't shared with you any more.", 403, {not_shared: true});
     if (!VIEW_OPS.has(op)) return fail("A shared company is read-only.", 403, {read_only: true});
-    viewing = {company_id: co, company_name: sh.company_name || "Company " + co, owner_pid: sh.owner_pid, owner_name: sh.owner_name || ""};
-    u = Object.assign({}, self, {director: 1, company_id: co, company_name: sh.company_name, company_type: sh.company_type,
-      pull_err: sh.pull_err, pull_err_at: sh.pull_err_at, last_manual: null, viewer: true, owner_pid: sh.owner_pid,
-      // the collection warning is about the director's key, not the viewer's (a viewer has none stored)
-      key_state: sh.owner_key_state || "none", key_level: sh.owner_key_level, key_err: null,
-      // no Torn reads on a viewer's behalf: reference data and rival rosters come from what the Hub already holds
-      key_sealed: null});
+    const owner = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(sh.owner_pid).first();
+    if (!owner) return fail("This company isn't shared with you any more.", 403, {not_shared: true});
+    viewing = {company_id: co, company_name: owner.company_name || "Company " + co, owner_pid: owner.pid, owner_name: owner.name || ""};
+    // Dec 15 2026: the request runs AS THE DIRECTOR's account for that company (their key state, cooldowns and stored
+    // key for Update HUB / Hiring checks / rival rosters / reference data - read on the Hub, never sent to the viewer).
+    // `self` stays the signed-in player (me, sharedWith).
+    u = Object.assign({}, owner, {director: 1, company_id: co, viewer: true, owner_pid: owner.pid, viewer_pid: pid});
     if (!sh.last_view || Date.now() - sh.last_view > 5 * 60000)
       await env.DB.prepare("UPDATE shares SET last_view = ? WHERE company_id = ? AND viewer_pid = ?").bind(Date.now(), co, pid).run();
   }
@@ -621,7 +626,7 @@ async function doApi(env, ctx, req) {
   if (op === "pull") {
     if (u.key_state !== "ok") return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
     if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Update HUB can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
-    await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), pid).run();
+    await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // a viewer's Update HUB counts as the director's
     // UPDATE HUB (Dec 7 2026): today missing -> the daily read now (with the rollover check); today stored -> a staff
     // update (employees + trains) - a stored day's figures never change.
     const stored = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first();
@@ -693,7 +698,7 @@ async function doApi(env, ctx, req) {
 
   if (op === "settings_get") {
     // a shared company's viewer reads its director's synced settings (Dec 14 2026: "3. Shared.")
-    const r = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(u.viewer ? u.owner_pid : pid).first();
+    const r = await env.DB.prepare("SELECT updated, data FROM user_settings WHERE pid = ?").bind(u.pid).first();   // a viewer: the director's
     let data = null; if (r) { try { data = JSON.parse(r.data); } catch (e) { data = null; } }
     return json({ok: true, updated: r ? r.updated : null, data});
   }
@@ -791,7 +796,7 @@ async function doApi(env, ctx, req) {
     if (!ids.length) return fail("Which players?", 400);
     if (u.last_check && Date.now() - u.last_check < CHECK_GAP_MS) return fail("Checking too quickly.", 429, {retry_in: CHECK_GAP_MS - (Date.now() - u.last_check)});
     const key = await withKey(); if (!key) return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
-    await env.DB.prepare("UPDATE users SET last_check = ? WHERE pid = ?").bind(Date.now(), pid).run();
+    await env.DB.prepare("UPDATE users SET last_check = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // shared with viewers of the company
     const out = {};
     for (let i = 0; i < ids.length; i++) {
       if (i) await sleep(TORN_GAP_MS);
@@ -1180,9 +1185,10 @@ const sh=SELF.shared||[];if(sh.length+(ownCo()?1:0)>1){const box=el("div","strip
 if(ownCo()){const o=el("option","",SELF.me.company.name+" (yours)");o.value="";se.append(o)}
 sh.forEach(x=>{const o=el("option","",x.company_name+" (shared by "+x.owner_name+")");o.value=String(x.company_id);se.append(o)});se.value=CO?String(CO):"";se.onchange=()=>setCo(Number(se.value)||null);box.append(lab,se);app.append(box)}
 if(V){const b=el("div","strip");b.append(el("span","tag","Shared with you"),el("span","dim","by "+V.owner_name+" · read-only · it lasts until "+V.owner_name+" stops sharing it"));app.append(b)}
-// collection warning (every tab): Update HUB is on the Collection tab and in the warning itself (not for a viewer)
-if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t=el("div");t.style.flex="1";t.append(el("b","","Collection problem"),el("div","",ME.warning.text.replace(/ Use Update HUB to try again\./,V?"":" Use Update HUB to try again.")));wn.append(t);
-if(!V&&m.director&&c&&m.key.state==="ok"){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
+// collection warning (every tab): Update HUB is on the Collection tab and in the warning itself. Dec 15 2026: a viewer
+// gets it too (it runs with the director's stored key) unless the problem is that key.
+if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t=el("div");t.style.flex="1";t.append(el("b","","Collection problem"),el("div","",ME.warning.text));wn.append(t);
+if(V?ME.warning.kind==="missing":(m.director&&c&&m.key.state==="ok")){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
 const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":"",l);a.href="#"+k;a.onclick=e=>{e.preventDefault();TAB=k;history.replaceState(null,"","#"+k);draw()};nav.append(a)});app.append(nav);
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
@@ -1217,12 +1223,12 @@ const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s
 tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
 w.append(t);app.append(w);
 const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
-function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?true:m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
+function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?!(ME.warning&&(ME.warning.kind==="key"||ME.warning.kind==="level")):m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
 app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left."));
-if(!V&&m.director&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
+if((V||m.director)&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
 pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
 app.append(el("h2","","Collection log"),logRows(60))}

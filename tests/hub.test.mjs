@@ -41,12 +41,12 @@ const KEYS = {
   DDDDDDDDDDDDDDDD: {pid: 444, name: "Jobless", job: {job: "None", company_id: 0}, level: 1},
   EEEEEEEEEEEEEEEE: {pid: 555, name: "Director5", job: {job: "Director", company_id: 800, company_name: "Late Co", company_type: 37}, level: 3},
 };
-let dead = new Set(), calls = [], fieldSize = 230, failSearchOnce = false;
+let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce = false;
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
 let stale = false, trainsLeft = 9;
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
-  calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || ""));
+  calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
   if (u.searchParams.get("comment") !== "TornCompanyDirector") throw new Error("missing comment on " + u.pathname);
   const J = o => new Response(JSON.stringify(o));
   if (!who || dead.has(key)) return J({error: {code: 2, error: "Incorrect key"}});
@@ -378,12 +378,21 @@ env.DB._db.prepare("UPDATE users SET key_state = 'bad' WHERE pid = 666").run();
 const vw = await post("/api", {s: j1.session, op: "me", company: 900});
 env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run();
 ok(vw.warning && vw.warning.kind === "key" && /director's stored key/.test(vw.warning.text), "viewer: the director's collection problem is shown, naming the director");
-calls = [];
-await post("/api", {s: j1.session, op: "compositions", company: 900, ids: [123456]});
-ok(!calls.length, "viewer: no Torn reads made on a viewer's behalf");
+// Dec 15 2026: the read-only actions run with the DIRECTOR's stored key (rival rosters, Hiring checks, Update HUB)
+calls = []; callKeys = [];
+const vc = await post("/api", {s: j1.session, op: "compositions", company: 900, ids: [123456]});
+ok(vc.ok && vc.rosters[123456] && vc.rosters[123456].count === 3 && callKeys.length && callKeys.every(k => k === "FFFFFFFFFFFFFFFF"), "viewer: rival rosters read with the director's stored key");
+env.DB._db.prepare("UPDATE users SET last_check = NULL WHERE pid = 666").run();
+const vk = await post("/api", {s: j1.session, op: "check", company: 900, ids: [555]});
+ok(vk.ok && vk.players[555] && vk.players[555].name === "P555" && callKeys.slice(-1)[0] === "FFFFFFFFFFFFFFFF", "viewer: Hiring checks run with the director's key");
+ok(q("SELECT last_check FROM users WHERE pid = 666")[0].last_check > 0 && (await post("/api", {s: j1.session, op: "check", company: 900, ids: [556]})).status === 429, "viewer: Hiring checks share the director's cooldown");
+env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run();
+const vpl = await post("/api", {s: j1.session, op: "pull", company: 900});
+ok(vpl.ok && q("SELECT last_manual FROM users WHERE pid = 666")[0].last_manual > 0 && (await post("/api", {s: j1.session, op: "pull", company: 900})).status === 429, "viewer: Update HUB runs for the company and shares the director's 10-minute wait");
+ok(!JSON.stringify([vc, vk, vpl]).includes("FFFFFFFFFFFFFFFF"), "viewer: the director's key is never in an answer");
 let ro = true;
-for (const opx of ["pull", "export", "delete_day", "delete_data", "import", "settings_put", "share_add", "check"]) { const r = await post("/api", {s: j1.session, op: opx, company: 900, day: "2026-01-01", confirm: "DELETE", data: {}, days: [], ids: [1], pid: 5}); if (r.ok || r.status !== 403) ro = false; }
-ok(ro && rows900().length === 3, "viewer: pull / export / delete / import / settings / share / check all refused (read-only, no download)");
+for (const opx of ["export", "delete_day", "delete_data", "import", "settings_put", "share_add"]) { const r = await post("/api", {s: j1.session, op: opx, company: 900, day: "2026-01-01", confirm: "DELETE", data: {}, days: [], ids: [1], pid: 5}); if (r.ok || r.status !== 403) ro = false; }
+ok(ro && rows900().length === 3, "viewer: export / delete / import / settings / share still refused (they change or hand out the director's records)");
 ok((await post("/api", {s: j1.session, op: "overview", company: 105904})).status === 403, "viewer: a company not shared with them is refused");
 const sl = await post("/api", {s: f1.session, op: "share_list"});
 ok(sl.ok && sl.shares[0].last_view > 0, "share_list: when the viewer last looked");
