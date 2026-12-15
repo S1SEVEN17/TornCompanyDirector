@@ -407,6 +407,46 @@ ok(wv1.ok && wv1.shared.length === 1 && (await post("/api", {s: wv1.session, op:
 ok((await post("/api", {s: wv1.session, op: "signout", company: 900})).ok, "a viewer can log out");
 Date.now = () => T0;
 
+// 7j. Dec 15 2026: STOCK - a producer (salt, no buy cost) over consecutive days; the analysis behind the Stock tab
+{
+  env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900").run();
+  const salt = [   // day, price, in_stock, sold, worth, storage space, customers
+    ["2026-11-30", 7000, 1000, 400, 2800000, 5000, 60], ["2026-12-01", 7000, 1300, 400, 2800000, 5000, 61],
+    ["2026-12-02", 7500, 1650, 300, 2250000, 5000, 50], ["2026-12-03", 7500, 2000, 300, 2250000, 5000, 52],
+    ["2026-12-04", 7500, 2300, 350, 2625000, 5000, 55], ["2026-12-05", 6500, 0, 900, 5850000, 5000, 90],
+    ["2026-12-06", 6500, 400, 500, 3250000, 5000, 80], ["2026-12-08", 7000, 4900, 450, 3150000, 5000, 70]];
+  const ins = env.DB._db.prepare("INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source) VALUES (900, ?, ?, 666, 5, 1, ?, 1, ?, 5, ?, 'timer')");
+  salt.forEach(([day, price, inS, sold, worth, space, cust]) => ins.run(day, Date.parse(day + "T18:10:00Z"), worth, cust, JSON.stringify({
+    company: {ID: 900, daily_income: worth, daily_customers: cust}, company_detailed: {upgrades: {storage_size: "Large room", storage_space: space}},
+    company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price, in_stock: inS, on_order: 0, sold_amount: sold, sold_worth: worth}}})));
+  env.DB._db.prepare("INSERT OR REPLACE INTO user_settings (pid, updated, data) VALUES (666, 200, ?)").run(JSON.stringify({stockAlert: {level: 95}}));
+  let st = await post("/api", {s: f1.session, op: "stock", days: 30});
+  ok(st.ok && st.has && st.days.length === 8 && st.products.length === 1 && st.products[0].name === "Salt (ton)" && st.products[0].producer === true, "stock: 8 days, one product (a producer: no buy cost)");
+  const D = k => st.days.find(d => d.day === k);
+  ok(D("2026-11-30").items["Salt (ton)"].made === null && D("2026-12-01").items["Salt (ton)"].made === 700 && D("2026-12-02").items["Salt (ton)"].made === 650, "stock: made = stock change + sold (first day blank)");
+  ok(D("2026-12-08").items["Salt (ton)"].made === null, "stock: a missing day before leaves made blank");
+  ok(D("2026-12-05").out[0] === "Salt (ton)" && D("2026-12-05").items["Salt (ton)"].out && !D("2026-12-08").full, "stock: sold-out day flagged; 98% isn't 'full'");
+  ok(D("2026-12-08").fill === 98 && !D("2026-12-08").full && D("2026-12-02").items["Salt (ton)"].rrpPct === 100 && D("2026-12-05").items["Salt (ton)"].avg === 6500, "stock: storage %, price as % of RRP, average price per ton");
+  const P = st.products[0];
+  ok(P.groups.length === 3 && P.groups.find(x => x.price === 6500).outDays === 1 && P.groups.find(x => x.price === 6500).used === 1 && P.groups.find(x => x.price === 6500).soldAvg === 500, "price groups: a sold-out day is left out of the averages");
+  ok(P.best === 7000 && P.groups.find(x => x.price === 7000).worthAvg === 2916667, "price groups: best price needs two prices with 2+ usable days (7000: " + JSON.stringify(P.groups.map(x => [x.price, x.used, x.worthAvg])) + ")");
+  ok(st.now && st.now.used === 4900 && st.now.free === 100 && st.now.space === 5000 && st.now.size === "Large room", "stock now: used / free / storage size");
+  ok(st.weeks.length === 2 && st.weeks[0].week === "2026-12-13" && st.weeks[1].week === "2026-12-06" && st.weeks[1].outDays === 1 && st.weeks[1].sold === 3150 && st.weeks[1].days === 7, "weeks: Monday-Sunday, sold and sold-out days (" + JSON.stringify(st.weeks) + ")");
+  ok(st.level === 95 && st.alerts.length === 1 && st.alerts[0].kind === "storage", "alerts: the director's synced level (95%) - 98% is over it");
+ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alerts.length === 0, "alerts: under the chosen level, no storage alert");
+  st = await post("/api", {s: f1.session, op: "stock", days: 30, level: 90});
+  ok(st.alerts.some(a => a.kind === "storage" && /98% full/.test(a.text)), "alerts: storage over the chosen level");
+  env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-08'").run(JSON.stringify({company: {ID: 900}, company_detailed: {upgrades: {storage_space: 5000}},
+    company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price: 7000, in_stock: 0, on_order: 0, sold_amount: 450, sold_worth: 3150000}}}));
+  st = await post("/api", {s: f1.session, op: "stock", days: 30});
+  ok(st.alerts.some(a => a.kind === "soldout" && /Salt \(ton\) sold out/.test(a.text)), "alerts: a sell-out at the latest read");
+  ok((await post("/api", {s: f1.session, op: "overview"})).days.every(d => d.stock === undefined), "overview: days come without the stock detail");
+  // shared viewers read it too
+  await post("/api", {s: f1.session, op: "share_add", pid: 333});
+  const wv2 = await post("/login", {key: "CCCCCCCCCCCCCCCC"});
+  ok((await post("/api", {s: wv2.session, op: "stock", company: 900})).ok, "stock: a shared viewer can read it");
+}
+
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");

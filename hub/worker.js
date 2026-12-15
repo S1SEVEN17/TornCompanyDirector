@@ -208,7 +208,7 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data",
   // Dec 15 2026 (user: "Allow actions that are restricted to directors to shared members. None of these actions actually
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
   // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
-  "pull", "check"]);
+  "pull", "check", "stock"]);
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
 // read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
 // logout_delete.
@@ -306,22 +306,151 @@ async function keyFailed(env, u, e) {
 // dashboard layout B). The headline figures of one stored day, worked out once and kept in company_day.summary so the
 // pages never re-read whole records. Collected days hold Torn's raw answer; imported days hold the Company Console's
 // snapshot ({console: …}). Net profit = daily income - the day's wages - the advertising budget (the script's sum).
+// Dec 15 2026 (Stock tab): the summary also carries the day's stock snapshot (stockOf) and is marked sv:2. Older
+// summaries (no sv:2) are summarised again by backfillSummaries, a few per request.
+const SUMMARY_V = 2;
 function summarize(d) {
   if (!d || typeof d !== "object") return null;
   if (d.console) {
     const c = d.console, inc = num(c.dailyIncome), wages = num(c.wages), ads = num(c.adBudget);
-    return {income: inc, customers: num(c.dailyCustomers), weekly: num(c.weeklyIncome), rating: num(c.rating), wages, ads,
+    return {sv: SUMMARY_V, income: inc, customers: num(c.dailyCustomers), weekly: num(c.weeklyIncome), rating: num(c.rating), wages, ads,
       profit: num(c.netProfit) ?? (inc !== null ? inc - (wages || 0) - (ads || 0) : null),
-      pop: num(c.popularity), eff: num(c.efficiency), avgEff: num(c.avgEff), staff: num(c.employees)};
+      pop: num(c.popularity), eff: num(c.efficiency), avgEff: num(c.avgEff), staff: num(c.employees), stock: stockOf(d)};
   }
   const co = d.company || {}, de = d.company_detailed || {}, em = d.company_employees || {};
   const list = Object.values(em).filter(e => e && typeof e === "object");
   const wages = list.reduce((t, e) => t + (num(e.wage) || 0), 0), ads = num(de.advertising_budget) || 0, inc = num(co.daily_income);
   const effs = list.map(e => num(e.effectiveness && e.effectiveness.total)).filter(v => v !== null);
-  return {income: inc, customers: num(co.daily_customers), weekly: num(co.weekly_income), rating: num(co.rating), wages, ads,
+  return {sv: SUMMARY_V, income: inc, customers: num(co.daily_customers), weekly: num(co.weekly_income), rating: num(co.rating), wages, ads,
     profit: inc !== null ? inc - wages - ads : null, pop: num(de.popularity), eff: num(de.efficiency),
     avgEff: effs.length ? Math.round(effs.reduce((a, b) => a + b, 0) / effs.length) : null,
-    staff: num(co.employees_hired), cap: num(co.employees_capacity), funds: num(de.company_funds), trains: num(de.trains_available)};
+    staff: num(co.employees_hired), cap: num(co.employees_capacity), funds: num(de.company_funds), trains: num(de.trains_available),
+    stock: stockOf(d)};
+}
+
+// =====================================================================================================
+// STOCK (Dec 15 2026; user moved from a Private Security Firm to a Mining Corporation, which makes and sells its
+// product. Asked for: "A. Stock tab, build it into the HUB and Script. B. Yes [stock trends in History]. C. Yes [price
+// testing]. D. Yes [alerts: storage over a chosen level, a sell-out]."). Everything comes from the daily record the
+// Hub already reads (company selection `stock` + `detailed.upgrades`) - no extra Torn calls.
+//   stockOf(record)   -> {items: [{name, price, rrp, cost, in, ord, sold, worth, made}], space, size} | null
+//   stockAnalysis(rows, opts) -> per-day figures, the latest position, price groups, weeks and alerts
+// "Made" for a day = stock now - stock at the previous day's read + sold today (Torn doesn't report production; when
+// a record carries created_amount that is used instead). It needs the previous calendar day stored, else it is blank.
+// For a company that buys stock the same sum is what arrived from orders.
+// =====================================================================================================
+function stockOf(d) {
+  const items = []; let up = {};
+  if (d.console) {
+    (Array.isArray(d.console.stock) ? d.console.stock : []).forEach(x => x && items.push({name: String(x.name || "?"), price: num(x.price), rrp: num(x.rrp),
+      cost: num(x.cost), in: num(x.inStock), ord: num(x.onOrder), sold: num(x.sold), worth: num(x.soldWorth), made: null}));
+    up = d.console.upgrades || {};
+  } else {
+    const st = d.company_stock || {};
+    Object.keys(st).forEach(k => { const x = st[k] || {};
+      items.push({name: String(x.name || k), price: num(x.price), rrp: num(x.rrp), cost: num(x.cost), in: num(x.in_stock), ord: num(x.on_order),
+        sold: num(x.sold_amount), worth: num(x.sold_worth), made: num(x.created_amount)}); });
+    up = (d.company_detailed && d.company_detailed.upgrades) || {};
+  }
+  const space = num(up.storage_space), size = up.storage_size ? String(up.storage_size) : null;
+  return items.length || space ? {items, space, size} : null;
+}
+const dayGap = (a, b) => Math.round((Date.parse(b + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
+const weekEndOf = k => { const g = new Date(k + "T12:00:00Z").getUTCDay(); return new Date(Date.parse(k + "T12:00:00Z") + ((7 - g) % 7) * 864e5).toISOString().slice(0, 10); };
+const avgOf = a => { const x = a.filter(v => v != null); return x.length ? x.reduce((s, v) => s + v, 0) / x.length : null; };
+const STOCK_FULL = 0.99;   // a read at 99%+ of storage counts as "full" (production past the cap is held back)
+// rows: oldest first, [{day, source, customers, income, stock}]. opts: {level (alert %, default 90), storageAlert, soldOutAlert}
+function stockAnalysis(rows, opts) {
+  const o = Object.assign({level: 90, storageAlert: true, soldOutAlert: true}, opts || {});
+  const names = [];
+  rows.forEach(r => ((r.stock && r.stock.items) || []).forEach(i => { if (!names.includes(i.name)) names.push(i.name); }));
+  const days = []; let prev = null;
+  for (const r of rows) {
+    const st = r.stock;
+    if (!st || !st.items) { prev = null; continue; }
+    const back = prev && dayGap(prev.day, r.day) === 1 ? prev.stock : null;
+    const items = {}; let used = 0;
+    st.items.forEach(i => {
+      used += (i.in || 0) + (i.ord || 0);
+      const p = back ? back.items.find(x => x.name === i.name) : null;
+      let made = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
+      if (made != null && made < 0) made = null;   // a stock change the sum can't explain (e.g. a manual adjustment)
+      items[i.name] = {price: i.price, rrp: i.rrp, cost: i.cost, in: i.in, ord: i.ord, sold: i.sold, worth: i.worth, made,
+        avg: i.sold > 0 && i.worth != null ? Math.round(i.worth / i.sold) : null,
+        rrpPct: i.rrp > 0 && i.price != null ? Math.round((i.price / i.rrp) * 1000) / 10 : null,
+        out: i.in === 0 && (i.sold || 0) > 0};
+    });
+    const fill = st.space > 0 ? used / st.space : null;
+    days.push({day: r.day, source: r.source || null, customers: r.customers ?? null, income: r.income ?? null, space: st.space, size: st.size,
+      used, fill: fill == null ? null : Math.round(fill * 1000) / 10, full: fill != null && fill >= STOCK_FULL,
+      out: names.filter(n => items[n] && items[n].out), items});
+    prev = {day: r.day, stock: st};
+  }
+  const last = days[days.length - 1] || null, recent = days.slice(-7);
+  // per product: 7-day averages, and price groups (C: "price testing")
+  const products = names.map(n => {
+    const ds = days.filter(d => d.items[n]), rec = recent.filter(d => d.items[n]);
+    const madeAvg = avgOf(rec.map(d => d.items[n].made)), soldAvg = avgOf(rec.map(d => d.items[n].sold)), worthAvg = avgOf(rec.map(d => d.items[n].worth));
+    const g = {};
+    ds.forEach(d => { const it = d.items[n]; if (it.price == null || it.sold == null) return;
+      const x = g[it.price] || (g[it.price] = {price: it.price, rrpPct: it.rrpPct, days: 0, clean: 0, sold: 0, worth: 0, cust: 0, custN: 0, outDays: 0, fullDays: 0, first: d.day, last: d.day});
+      x.days++; x.last = d.day; if (it.out) x.outDays++; if (d.full) x.fullDays++;
+      // a sold-out day hides how many more would have sold, so the averages use the other days (all days if none)
+      x._all = x._all || []; x._all.push({sold: it.sold, worth: it.worth || 0, cust: d.customers, out: it.out}); });
+    const groups = Object.values(g).map(x => {
+      const use = x._all.filter(v => !v.out).length ? x._all.filter(v => !v.out) : x._all;
+      const r = {price: x.price, rrpPct: x.rrpPct, days: x.days, used: use.length, outDays: x.outDays, fullDays: x.fullDays, first: x.first, last: x.last,
+        soldAvg: Math.round(avgOf(use.map(v => v.sold))), worthAvg: Math.round(avgOf(use.map(v => v.worth))),
+        custAvg: avgOf(use.map(v => v.cust)) == null ? null : Math.round(avgOf(use.map(v => v.cust)))};
+      return r; }).sort((a, b) => a.price - b.price);
+    const cand = groups.filter(x => x.used >= 2);
+    const best = cand.length > 1 ? cand.reduce((a, b) => b.worthAvg > a.worthAvg ? b : a) : null;   // needs two prices with 2+ usable days
+    const li = last && last.items[n];
+    return {name: n, price: li ? li.price : null, rrp: li ? li.rrp : null, rrpPct: li ? li.rrpPct : null, cost: li ? li.cost : null, in: li ? li.in : null,
+      ord: li ? li.ord : null, producer: li ? !(li.cost > 0) : null,
+      madeAvg: madeAvg == null ? null : Math.round(madeAvg), soldAvg: soldAvg == null ? null : Math.round(soldAvg), worthAvg: worthAvg == null ? null : Math.round(worthAvg),
+      avgPrice: (() => { const s = rec.reduce((t, d) => t + (d.items[n].sold || 0), 0), w = rec.reduce((t, d) => t + (d.items[n].worth || 0), 0); return s > 0 ? Math.round(w / s) : null; })(),
+      outDays: ds.filter(d => d.items[n].out).length, groups, best: best ? best.price : null};
+  });
+  // the stock position at the latest read: storage, and when it fills or runs out at the last 7 days' pace
+  let now = null;
+  if (last) {
+    const madeT = avgOf(recent.map(d => { const v = names.map(n => d.items[n] && d.items[n].made); return v.some(x => x == null) ? null : v.reduce((a, b) => a + b, 0); }));
+    const soldT = avgOf(recent.map(d => names.reduce((t, n) => t + ((d.items[n] && d.items[n].sold) || 0), 0)));
+    const net = madeT != null && soldT != null ? madeT - soldT : null;
+    const free = last.space > 0 ? Math.max(0, last.space - last.used) : null;
+    now = {day: last.day, used: last.used, space: last.space, size: last.size, fill: last.fill, full: last.full, free,
+      madeAvg: madeT == null ? null : Math.round(madeT), soldAvg: soldT == null ? null : Math.round(soldT), net: net == null ? null : Math.round(net),
+      daysToFull: last.full ? 0 : free != null && net > 0 ? Math.round(free / net * 10) / 10 : null,
+      daysLeft: net != null && net < 0 && last.used > 0 ? Math.round(last.used / -net * 10) / 10 : null,
+      basis: recent.length, fullDays: recent.filter(d => d.full).length, outDays: recent.filter(d => d.out.length).length};
+  }
+  // weeks (Monday to Sunday, the History weeks): made, sold, money from sales, stock at the end, sold-out and full days
+  const wk = {};
+  days.forEach(d => { const k = weekEndOf(d.day), w = wk[k] || (wk[k] = {week: k, days: 0, made: 0, madeDays: 0, sold: 0, worth: 0, end: null, outDays: 0, fullDays: 0});
+    w.days++; if (d.out.length) w.outDays++; if (d.full) w.fullDays++;
+    let mAll = true, m = 0; names.forEach(n => { const it = d.items[n]; if (!it) return; w.sold += it.sold || 0; w.worth += it.worth || 0; if (it.made == null) mAll = false; else m += it.made; });
+    if (mAll) { w.made += m; w.madeDays++; } w.end = d.used; });
+  const weeks = Object.values(wk).sort((a, b) => b.week < a.week ? -1 : 1);
+  // D: alerts from the latest read
+  const alerts = [];
+  if (last && o.storageAlert && last.fill != null && last.fill >= o.level)
+    alerts.push({kind: "storage", day: last.day, text: "Storage is " + last.fill + "% full" + (last.full ? " - anything made past the cap is held back until sales free up space." : now && now.daysToFull != null ? " - full in about " + now.daysToFull + " day" + (now.daysToFull === 1 ? "" : "s") + " at this week's pace." : ".")});
+  if (last && o.soldOutAlert && last.out.length)
+    alerts.push({kind: "soldout", day: last.day, text: last.out.join(", ") + " sold out at the " + last.day + " read - more could have sold at this price."});
+  return {products, now, days: days.slice().reverse(), weeks, alerts, level: o.level};
+}
+// Summarise days that have no summary, or one from before SUMMARY_V, OVERVIEW_BACKFILL per call. Returns how many are
+// still left (the page and the script ask again while there are).
+async function backfillSummaries(env, cid) {
+  const stale = "company_id = ? AND (summary IS NULL OR summary NOT LIKE '%\"sv\":" + SUMMARY_V + "%')";
+  const missing = (await env.DB.prepare("SELECT day, data FROM company_day WHERE " + stale + " ORDER BY day DESC LIMIT ?").bind(cid, OVERVIEW_BACKFILL).all()).results || [];
+  for (const r of missing) {
+    let s = null; try { s = summarize(JSON.parse(r.data)); } catch (e) { s = null; }
+    await env.DB.prepare("UPDATE company_day SET summary = ? WHERE company_id = ? AND day = ?").bind(JSON.stringify(s || {sv: SUMMARY_V}), cid, r.day).run();
+  }
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM company_day WHERE " + stale).bind(cid).first();
+  return left ? left.n : 0;
 }
 // COLLECTION LOG (Dec 11 2026: the Hub page's Collection log - "2. Yes"): what each read did for ONE company, newest
 // COLLECT_LOG_KEEP kept per company. Only the company's own director sees it.
@@ -863,12 +992,7 @@ async function doApi(env, ctx, req) {
   if (op === "overview") {
     const no = directorOnly(); if (no) return no;
     const cid = u.company_id;
-    const missing = (await env.DB.prepare("SELECT day, data FROM company_day WHERE company_id = ? AND summary IS NULL ORDER BY day DESC LIMIT ?").bind(cid, OVERVIEW_BACKFILL).all()).results || [];
-    for (const r of missing) {
-      let s = null; try { s = summarize(JSON.parse(r.data)); } catch (e) { s = null; }
-      await env.DB.prepare("UPDATE company_day SET summary = ? WHERE company_id = ? AND day = ?").bind(JSON.stringify(s || {}), cid, r.day).run();
-    }
-    const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM company_day WHERE company_id = ? AND summary IS NULL").bind(cid).first();
+    const left = {n: await backfillSummaries(env, cid)};
     const rows = (await env.DB.prepare("SELECT day, captured, source, summary, staff_at, trains_left FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT 800").bind(cid).all()).results || [];
     const days = rows.map(r => { let s = {}; try { s = JSON.parse(r.summary || "{}") || {}; } catch (e) { s = {}; } return Object.assign({day: r.day, captured: r.captured, source: r.source}, s); });
     // employees: newest collected (not imported) record, with its newest staff update over it
@@ -883,7 +1007,25 @@ async function doApi(env, ctx, req) {
       latest = {day: lr.day, captured: lr.captured, staff_at: lr.staff_at || null, trains_left: lr.trains_left, staff_from: st ? "staff" : "record"};
     }
     const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
-    return json({ok: true, days, latest, employees, log, more: left ? left.n : 0});
+    return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0});
+  }
+
+  // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
+  // the script. Alert settings come from the request, else from the director's synced script settings (stockAlert).
+  if (op === "stock") {
+    const no = directorOnly(); if (no) return no;
+    const cid = u.company_id;
+    const left = await backfillSummaries(env, cid);
+    const n = Math.max(1, Math.min(400, Number(b.days) || 120));
+    const rows = ((await env.DB.prepare("SELECT day, source, summary FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT ?").bind(cid, n).all()).results || [])
+      .reverse().map(r => { let s = {}; try { s = JSON.parse(r.summary || "{}") || {}; } catch (e) { s = {}; } return {day: r.day, source: r.source, customers: s.customers, income: s.income, stock: s.stock || null}; });
+    let cfg = null;
+    try { const st = await env.DB.prepare("SELECT data FROM user_settings WHERE pid = ?").bind(u.pid).first(); cfg = st ? (JSON.parse(st.data) || {}).stockAlert || null : null; } catch (e) { cfg = null; }
+    const opt = Object.assign({}, cfg || {});
+    if (b.level != null && Number(b.level) >= 1 && Number(b.level) <= 100) opt.level = Number(b.level);
+    if (b.storageAlert != null) opt.storageAlert = !!b.storageAlert;
+    if (b.soldOutAlert != null) opt.soldOutAlert = !!b.soldOutAlert;
+    return json(Object.assign({ok: true, more: left, has: rows.some(r => r.stock && r.stock.items && r.stock.items.length)}, stockAnalysis(rows, opt)));
   }
 
   if (op === "data") {
@@ -1073,9 +1215,13 @@ main{max-width:1080px}
 .tw td.ok{color:#4ade80}.tw td.bad{color:#f87171}.tw td.amber{color:#f0a020}.tw td.dim{color:#a6a6b0}
 .show-s{display:none}
 .tw td button{min-height:30px;width:34px;padding:0}
+.stkcfg label{display:flex;gap:8px;align-items:center;margin:0;font-size:13px;color:#e8e8ea;flex-wrap:wrap}
+.stkcfg input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;flex:0 0 auto;accent-color:#f0a020}
+.stkcfg input[type=number]{width:74px;min-height:34px;padding:4px 8px;margin:0;flex:0 0 auto}
+.warn.am{background:#2a2414;border-color:#f0a020}.warn.am b{color:#f0c060}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#a6a6b0;margin-top:6px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 .narrowcol{max-width:600px}
-@media(max-width:600px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.hide-s{display:none}.show-s{display:inline}.tw td,.tw th{padding:7px 6px}.tabs a{padding:9px 7px;font-size:12.5px}}
+@media(max-width:600px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.hide-s{display:none}.show-s{display:inline}.tw td,.tw th{padding:7px 6px}.tabs a{padding:9px 5px;font-size:12px}}
 `;
 const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `<style>${ACCOUNT_CSS}</style>
 <div class="top"><div class="t"><h1>Torn Company Director Hub</h1><div class="dim" id="sub">Your company's records, read from Torn every day from 18:05 TCT.</div></div><span class="pill" id="who" hidden></span></div>
@@ -1117,15 +1263,15 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["days","Days"],["employees","Employees"],["collection","Collection"],["account","Account"]];
+const TABS=[["overview","Overview"],["days","Days"],["stock","Stock"],["employees","Employees"],["collection","Collection"],["account","Account"]];
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
-let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false;
+let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false;
 // which company to show: your own (a director), or one shared with you (remembered on this browser)
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -1169,6 +1315,69 @@ if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10'
 const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Daily income and net profit, last "+last.length+" recorded days");sv.innerHTML=s;
 const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020;opacity:.5'></i>Income</span><span><i style='background:#4ade80'></i>Net profit</span><span><i style='background:#4ade80;opacity:.6'></i>Imported day</span>";
 lg.append(el("span","","Last "+last.length+" recorded days"));wrap.append(sv,lg);return wrap}
+/* --- STOCK tab (Dec 15 2026: "A. Stock tab, build it into the HUB and Script. B. Yes. C. Yes. D. Yes.") ----------
+   One Hub request (op stock) gives the days, the latest position, weeks, price groups and alerts. The alert level and
+   switches are remembered on this browser (tcd_stock_alert) and sent with the request. */
+function stkCfg(){let c={};try{c=JSON.parse(localStorage.getItem("tcd_stock_alert")||"{}")||{}}catch(e){c={}}return {level:Number(c.level)>0?Number(c.level):90,storageAlert:c.storageAlert!==false,soldOutAlert:c.soldOutAlert!==false}}
+async function loadStock(){STKLOAD=true;const c=stkCfg();let r=await api("stock",{days:120,level:c.level,storageAlert:c.storageAlert,soldOutAlert:c.soldOutAlert}),n=0;
+while(r.ok&&r.more>0&&n<30){r=await api("stock",{days:120,level:c.level,storageAlert:c.storageAlert,soldOutAlert:c.soldOutAlert});n++}STK=r;STKLOAD=false;if(TAB==="stock")draw()}
+const tons=v=>v==null?"—":fmt(v)+" t";
+const pctTxt=v=>v==null?"—":(Math.round(v*10)/10)+"%";
+function drawStock(){if(!STK){app.append(el("p","dim","Loading stock…"));if(!STKLOAD)loadStock();return}
+if(!STK.ok){app.append(el("p","bad",STK.error||"Couldn't load the stock records."));return}
+if(!STK.has){app.append(el("p","dim","No stock in the stored days. A company that sells products shows its stock here from the next daily read."));return}
+(STK.alerts||[]).forEach(a=>{const w=el("div",a.kind==="storage"?"warn am":"warn");w.setAttribute("role","alert");
+const t=el("div");t.append(el("b","",a.kind==="storage"?"Storage alert":"Sold out"),el("div","",a.text));w.append(t);app.append(w)});
+const N=STK.now,P=STK.products;const g=el("div","grid g4");g.style.marginTop="12px";
+g.append(tile("In stock",N?tons(N.used):"—","amber",N&&N.space?"of "+fmt(N.space)+" t · "+(N.size||"storage"):"storage unknown"),
+tile("Storage",N?pctTxt(N.fill):"—",N&&N.fill>=(STK.level||90)?"bad":"",N&&N.free!=null?fmt(N.free)+" t free":""),
+tile("Made / day",N&&N.madeAvg!=null?tons(N.madeAvg):"—","","sold "+(N&&N.soldAvg!=null?tons(N.soldAvg):"—")+" · last "+(N?N.basis:0)+" days"),
+tile(N&&N.daysLeft!=null?"Runs out in":"Full in",N?(N.full?"Full now":N.daysToFull!=null?N.daysToFull+" days":N.daysLeft!=null?N.daysLeft+" days":"—"):"—",N&&(N.full||N.daysLeft!=null)?"bad":"",N&&N.net!=null?(N.net>=0?"+":"")+fmt(N.net)+" t a day":"needs two days in a row"));app.append(g);
+P.forEach(p=>{const s=el("div","strip");s.append(el("span","tag am",p.name),el("span","dim","Price "+money(p.price)+(p.rrpPct!=null?" · "+p.rrpPct+"% of RRP "+money(p.rrp):"")+(p.avgPrice!=null?" · sold at "+money(p.avgPrice)+"/t on average":"")+(p.producer?" · made by your staff":" · bought stock, cost "+money(p.cost))));app.append(s)});
+const cols=el("div","cols c2");cols.style.marginTop="14px";const L=el("div"),R=el("div");
+L.append(el("h2","","Made, sold and storage"),stockChart(),el("h2","","Every day"),stockDays());
+R.append(el("h2","","Price testing"),priceTable(),el("h2","","Weeks"),stockWeeks(),el("h2","","Alerts"),alertCfg());cols.append(L,R);app.append(cols)}
+/* the 30-day chart: made (amber) and sold (green) bars in tons; storage % as a blue line on its own 0-100% scale */
+function stockChart(){const ds=STK.days.slice(0,30).reverse(),names=STK.products.map(p=>p.name);const wrap=el("div","card");
+const sum=(d,f)=>{let t=0,any=false;names.forEach(n=>{const it=d.items[n];if(it&&it[f]!=null){t+=it[f];any=true}});return any?t:null};
+const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?190:210,pl=52,pr=34,pb=24,top=10;const mx=Math.max(1,...ds.map(d=>Math.max(sum(d,"made")||0,sum(d,"sold")||0)));
+const y=v=>(H-pb)-v/mx*(H-pb-top),yp=v=>(H-pb)-Math.min(100,v)/100*(H-pb-top),bw=(W-pl-pr)/Math.max(1,ds.length);let s="";
+[0,mx/2,mx].forEach(v=>{s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+fmt(v)+" t</text>"});
+[0,50,100].forEach(v=>{s+="<text x='"+(W-pr+4)+"' y='"+(yp(v)+4)+"' fill='#8ab4f8' font-size='10'>"+v+"%</text>"});
+let line="";ds.forEach((d,i)=>{const x=pl+i*bw+1,w=Math.max(2,bw-3),m=sum(d,"made"),so=sum(d,"sold");
+if(m!=null)s+="<rect x='"+x+"' y='"+y(m)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(m))+"' rx='1.5' fill='#f0a020'><title>"+md(d.day)+": made "+fmt(m)+" t</title></rect>";
+if(so!=null)s+="<rect x='"+(x+w/2)+"' y='"+y(so)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(so))+"' rx='1.5' fill='"+(d.out.length?"#f87171":"#4ade80")+"'><title>"+md(d.day)+": sold "+fmt(so)+" t"+(d.out.length?" (sold out)":"")+"</title></rect>";
+if(d.fill!=null)line+=(line?" L":"M")+(x+w/2)+" "+yp(d.fill);
+if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10' text-anchor='middle'>"+md(d.day)+"</text>"});
+if(line)s+="<path d='"+line+"' fill='none' stroke='#8ab4f8' stroke-width='2'/>";
+const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Tons made and sold per day, and storage used, last "+ds.length+" recorded days");sv.innerHTML=s;
+const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020'></i>Made</span><span><i style='background:#4ade80'></i>Sold</span><span><i style='background:#f87171'></i>Sold out</span><span><i style='background:#8ab4f8'></i>Storage used</span>";
+wrap.append(sv,lg);if(!ds.some(d=>sum(d,"made")!=null))wrap.append(el("p","dim","Made needs two days in a row on record: stock now, minus stock the day before, plus what sold."));return wrap}
+function stockDays(){const names=STK.products.map(p=>p.name),one=names.length===1;const w=el("div","tw"),t=el("table");
+t.innerHTML="<tr><th>Day</th><th>Price</th><th>Made</th><th>Sold</th><th>In stock</th><th class='hide-s'>Storage</th><th class='hide-s'>Sales</th></tr>";
+STK.days.slice(0,showAll?400:14).forEach(d=>{names.forEach(n=>{const it=d.items[n];if(!it)return;const tr=el("tr"),a=el("td");a.append(el("b","",wd(d.day)+" "+md(d.day)));if(!one)a.append(el("span","dim"," "+n));
+if(it.out)a.append(el("span","tag","Sold out"));if(d.full)a.append(el("span","tag am","Full"));if(d.source==="import")a.append(el("span","tag","Imported"));
+const pc=el("td","",money(it.price));if(it.rrpPct!=null)pc.title=it.rrpPct+"% of RRP";
+tr.append(a,pc,el("td","amber",it.made==null?"—":fmt(it.made)),el("td",it.out?"bad":"ok",fmt(it.sold)),el("td","",fmt(it.in)),el("td","hide-s",pctTxt(d.fill)),el("td","hide-s",ms(it.worth)));t.append(tr)})});
+w.append(t);const box=el("div");box.append(w);if(STK.days.length>14){const b=el("button","b2",showAll?"Show the last 14 days":"Show all "+STK.days.length+" days");b.type="button";b.style.marginTop="8px";b.onclick=()=>{showAll=!showAll;draw()};box.append(b)}return box}
+function priceTable(){const box=el("div");STK.products.forEach(p=>{const w=el("div","tw"),t=el("table");if(STK.products.length>1)box.append(el("p","dim",p.name));
+t.innerHTML="<tr><th>Price</th><th>Days</th><th>Sold / day</th><th>Sales / day</th><th class='hide-s'>Sold out</th></tr>";
+if(!p.groups.length){const tr=el("tr"),td=el("td","dim","No sales on record yet.");td.colSpan=5;tr.append(td);t.append(tr)}
+p.groups.slice().reverse().forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",money(x.price)));if(x.rrpPct!=null)a.append(el("span","dim"," "+x.rrpPct+"%"));if(p.best===x.price)a.append(el("span","tag am","Best"));if(p.price===x.price)a.append(el("span","tag","Now"));
+tr.append(a,el("td","",x.used===x.days?String(x.days):x.used+" of "+x.days),el("td","",fmt(x.soldAvg)+" t"),el("td","amber",ms(x.worthAvg)),el("td","hide-s",x.outDays?String(x.outDays):"—"));t.append(tr)});
+w.append(t);box.append(w)});box.append(el("p","dim","Average tons sold and money from sales per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. \u201cBest\u201d needs two prices with at least two usable days each."));return box}
+function stockWeeks(){const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>Made</th><th>Sold</th><th>Sales</th><th class='hide-s'>Stock at end</th></tr>";
+STK.weeks.slice(0,8).forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",md(addD(x.week,-6))+" – "+md(x.week)));if(x.days<7)a.append(el("span","dim"," "+x.days+"d"));
+if(x.outDays)a.append(el("span","tag",x.outDays+" sold out"));if(x.fullDays)a.append(el("span","tag am",x.fullDays+" full"));
+tr.append(a,el("td","amber",x.madeDays?fmt(x.made)+(x.madeDays<x.days?"*":""):"—"),el("td","ok",fmt(x.sold)),el("td","",ms(x.worth)),el("td","hide-s",fmt(x.end)));t.append(tr)});
+w.append(t);const box=el("div");box.append(w);if(STK.weeks.some(x=>x.madeDays&&x.madeDays<x.days))box.append(el("p","dim","* made on the days with the day before on record."));return box}
+function alertCfg(){const c=stkCfg(),card=el("div","card stack stkcfg");
+const row=(lab,inp)=>{const l=el("label","");l.append(inp,el("span","",lab));return l};
+const cb1=el("input");cb1.type="checkbox";cb1.checked=c.storageAlert;const lv=el("input");lv.type="number";lv.min="1";lv.max="100";lv.value=String(c.level);lv.style.width="70px";lv.setAttribute("aria-label","Storage alert level, percent");
+const cb2=el("input");cb2.type="checkbox";cb2.checked=c.soldOutAlert;
+const l1=row("Alert when storage reaches",cb1);l1.append(lv,el("span","","%"));card.append(l1,row("Alert when a product sells out",cb2));
+const save=()=>{const v=Math.max(1,Math.min(100,Number(lv.value)||90));try{localStorage.setItem("tcd_stock_alert",JSON.stringify({level:v,storageAlert:cb1.checked,soldOutAlert:cb2.checked}))}catch(e){}STK=null;draw()};
+cb1.onchange=save;cb2.onchange=save;lv.onchange=save;card.append(el("p","dim","Checked at each daily read. Saved on this browser; the script has its own setting."));return card}
 function weeksTable(n){const B=byDay(),weeks=[...new Set(OV.days.map(d=>weekEnd(d.day)))].sort().reverse().slice(0,n);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Avg eff</th><th title='Profit against the same weekdays of the week before'>vs prev</th></tr>";
 weeks.forEach(wk=>{const s=wsum(B,wk),p=wsum(B,addD(wk,-7),s.present),c=wsum(B,wk,p.present);const tr=el("tr");
@@ -1193,7 +1402,7 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,days:drawDays,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,days:drawDays,stock:drawStock,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 function drawOverview(){app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
 const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart(),el("h2","","Weeks"),weeksTable(5));
 R.append(el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
