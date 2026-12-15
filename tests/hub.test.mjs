@@ -422,6 +422,7 @@ Date.now = () => T0;
   env.DB._db.prepare("INSERT OR REPLACE INTO user_settings (pid, updated, data) VALUES (666, 200, ?)").run(JSON.stringify({stockAlert: {level: 95}}));
   let st = await post("/api", {s: f1.session, op: "stock", days: 30});
   ok(st.ok && st.has && st.days.length === 8 && st.products.length === 1 && st.products[0].name === "Salt (ton)" && st.products[0].producer === true, "stock: 8 days, one product (a producer: no buy cost)");
+  ok(st.unit === "t" && st.products[0].unit === "t" && st.madeLabel === "Made", "stock: unit from the product name (ton -> t), 'Made' for a producer");
   const D = k => st.days.find(d => d.day === k);
   ok(D("2026-11-30").items["Salt (ton)"].made === null && D("2026-12-01").items["Salt (ton)"].made === 700 && D("2026-12-02").items["Salt (ton)"].made === 650, "stock: made = stock change + sold (first day blank)");
   ok(D("2026-12-08").items["Salt (ton)"].made === null, "stock: a missing day before leaves made blank");
@@ -442,6 +443,12 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   st = await post("/api", {s: f1.session, op: "stock", days: 30});
   ok(st.alerts.some(a => a.kind === "soldout" && /Salt \(ton\) sold out/.test(a.text)), "alerts: a sell-out at the latest read");
   ok((await post("/api", {s: f1.session, op: "overview"})).days.every(d => d.stock === undefined), "overview: days come without the stock detail");
+  // Dec 15 2026: dynamic for every company type - bought stock with no unit in its name
+  env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-08'").run(JSON.stringify({company: {ID: 900}, company_detailed: {upgrades: {storage_space: 5000}},
+    company_stock: {"Teddy Bear": {cost: 300, rrp: 600, price: 550, in_stock: 5000, on_order: 0, sold_amount: 20, sold_worth: 11000}}}));
+  st = await post("/api", {s: f1.session, op: "stock", days: 30});
+  const tb = st.products.find(p => p.name === "Teddy Bear");
+  ok(tb && tb.unit === "" && tb.producer === false && st.unit === "" && st.madeLabel === "Made / received" && st.alerts.some(a => a.kind === "storage" && /new stock won't fit/.test(a.text)), "stock: bought stock -> no unit, 'Received', storage-full wording (" + st.madeLabel + ")");
   // shared viewers read it too
   await post("/api", {s: f1.session, op: "share_add", pid: 333});
   const wv2 = await post("/login", {key: "CCCCCCCCCCCCCCCC"});

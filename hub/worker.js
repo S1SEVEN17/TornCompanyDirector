@@ -355,6 +355,14 @@ function stockOf(d) {
   const space = num(up.storage_space), size = up.storage_size ? String(up.storage_size) : null;
   return items.length || space ? {items, space, size} : null;
 }
+// Dec 15 2026 ("Entries need to be made dynamic for all company types."): the unit comes from the product's name
+// ("Salt (ton)" -> "t", "(lb)" -> "lb"); a name without one is counted in plain numbers. A product with no buy cost is
+// "Made" (made by the staff, or a service); one bought from suppliers is "Received" (what arrived from orders).
+function unitOf(name) {
+  const m = /\(([^)]+)\)\s*$/.exec(String(name || "")); if (!m) return "";
+  const w = m[1].trim().toLowerCase();
+  return /^(ton|tons|tonne|tonnes)$/.test(w) ? "t" : w.length <= 6 ? w : "";
+}
 const dayGap = (a, b) => Math.round((Date.parse(b + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
 const weekEndOf = k => { const g = new Date(k + "T12:00:00Z").getUTCDay(); return new Date(Date.parse(k + "T12:00:00Z") + ((7 - g) % 7) * 864e5).toISOString().slice(0, 10); };
 const avgOf = a => { const x = a.filter(v => v != null); return x.length ? x.reduce((s, v) => s + v, 0) / x.length : null; };
@@ -407,7 +415,7 @@ function stockAnalysis(rows, opts) {
     const best = cand.length > 1 ? cand.reduce((a, b) => b.worthAvg > a.worthAvg ? b : a) : null;   // needs two prices with 2+ usable days
     const li = last && last.items[n];
     return {name: n, price: li ? li.price : null, rrp: li ? li.rrp : null, rrpPct: li ? li.rrpPct : null, cost: li ? li.cost : null, in: li ? li.in : null,
-      ord: li ? li.ord : null, producer: li ? !(li.cost > 0) : null,
+      ord: li ? li.ord : null, producer: li ? !(li.cost > 0) : null, unit: unitOf(n),
       madeAvg: madeAvg == null ? null : Math.round(madeAvg), soldAvg: soldAvg == null ? null : Math.round(soldAvg), worthAvg: worthAvg == null ? null : Math.round(worthAvg),
       avgPrice: (() => { const s = rec.reduce((t, d) => t + (d.items[n].sold || 0), 0), w = rec.reduce((t, d) => t + (d.items[n].worth || 0), 0); return s > 0 ? Math.round(w / s) : null; })(),
       outDays: ds.filter(d => d.items[n].out).length, groups, best: best ? best.price : null};
@@ -434,13 +442,17 @@ function stockAnalysis(rows, opts) {
     let mAll = true, m = 0; names.forEach(n => { const it = d.items[n]; if (!it) return; w.sold += it.sold || 0; w.worth += it.worth || 0; if (it.made == null) mAll = false; else m += it.made; });
     if (mAll) { w.made += m; w.madeDays++; } w.end = d.used; });
   const weeks = Object.values(wk).sort((a, b) => b.week < a.week ? -1 : 1);
+  // the common unit (blank when products differ) and what stock coming in is called
+  const units = [...new Set(products.map(p => p.unit))], unit = units.length === 1 ? units[0] : "";
+  const allMade = products.every(p => p.producer !== false), allBought = products.length > 0 && products.every(p => p.producer === false);
+  const madeLabel = allMade ? "Made" : allBought ? "Received" : "Made / received";
   // D: alerts from the latest read
   const alerts = [];
   if (last && o.storageAlert && last.fill != null && last.fill >= o.level)
-    alerts.push({kind: "storage", day: last.day, text: "Storage is " + last.fill + "% full" + (last.full ? " - anything made past the cap is held back until sales free up space." : now && now.daysToFull != null ? " - full in about " + now.daysToFull + " day" + (now.daysToFull === 1 ? "" : "s") + " at this week's pace." : ".")});
+    alerts.push({kind: "storage", day: last.day, text: "Storage is " + last.fill + "% full" + (last.full ? (allMade ? " - anything made past the cap is held back until sales free up space." : " - new stock won't fit until sales free up space.") : now && now.daysToFull != null ? " - full in about " + now.daysToFull + " day" + (now.daysToFull === 1 ? "" : "s") + " at this week's pace." : ".")});
   if (last && o.soldOutAlert && last.out.length)
     alerts.push({kind: "soldout", day: last.day, text: last.out.join(", ") + " sold out at the " + last.day + " read - more could have sold at this price."});
-  return {products, now, days: days.slice().reverse(), weeks, alerts, level: o.level};
+  return {products, now, days: days.slice().reverse(), weeks, alerts, level: o.level, unit, madeLabel};
 }
 // Summarise days that have no summary, or one from before SUMMARY_V, OVERVIEW_BACKFILL per call. Returns how many are
 // still left (the page and the script ask again while there are).
@@ -1323,7 +1335,9 @@ lg.append(el("span","","Last "+last.length+" recorded days"));wrap.append(sv,lg)
 function stkCfg(){let c={};try{c=JSON.parse(localStorage.getItem("tcd_stock_alert")||"{}")||{}}catch(e){c={}}return {level:Number(c.level)>0?Number(c.level):90,storageAlert:c.storageAlert!==false,soldOutAlert:c.soldOutAlert!==false}}
 async function loadStock(){STKLOAD=true;const c=stkCfg();let r=await api("stock",{days:120,level:c.level,storageAlert:c.storageAlert,soldOutAlert:c.soldOutAlert}),n=0;
 while(r.ok&&r.more>0&&n<30){r=await api("stock",{days:120,level:c.level,storageAlert:c.storageAlert,soldOutAlert:c.soldOutAlert});n++}STK=r;STKLOAD=false;if(TAB==="stock")draw()}
-const tons=v=>v==null?"—":fmt(v)+" t";
+/* amounts in the products' own unit ("t" for tons; plain numbers when the name has none or products differ) */
+const qty=(v,u)=>{if(v==null)return "—";const un=u===undefined?(STK&&STK.unit)||"":u;return fmt(v)+(un?" "+un:"")};
+const ML=()=>(STK&&STK.madeLabel)||"Made";
 const pctTxt=v=>v==null?"—":(Math.round(v*10)/10)+"%";
 function drawStock(){if(!STK){app.append(el("p","dim","Loading stock…"));if(!STKLOAD)loadStock();return}
 if(!STK.ok){app.append(el("p","bad",STK.error||"Couldn't load the stock records."));return}
@@ -1331,32 +1345,32 @@ if(!STK.has){app.append(el("p","dim","No stock in the stored days. A company tha
 (STK.alerts||[]).forEach(a=>{const w=el("div",a.kind==="storage"?"warn am":"warn");w.setAttribute("role","alert");
 const t=el("div");t.append(el("b","",a.kind==="storage"?"Storage alert":"Sold out"),el("div","",a.text));w.append(t);app.append(w)});
 const N=STK.now,P=STK.products;const g=el("div","grid g4");g.style.marginTop="12px";
-g.append(tile("In stock",N?tons(N.used):"—","amber",N&&N.space?"of "+fmt(N.space)+" t · "+(N.size||"storage"):"storage unknown"),
-tile("Storage",N?pctTxt(N.fill):"—",N&&N.fill>=(STK.level||90)?"bad":"",N&&N.free!=null?fmt(N.free)+" t free":""),
-tile("Made / day",N&&N.madeAvg!=null?tons(N.madeAvg):"—","","sold "+(N&&N.soldAvg!=null?tons(N.soldAvg):"—")+(N&&N.custAvg!=null?" · "+fmt(N.custAvg)+" customers":"")+" · last "+(N?N.basis:0)+" days"),
-tile(N&&N.daysLeft!=null?"Runs out in":"Full in",N?(N.full?"Full now":N.daysToFull!=null?N.daysToFull+" days":N.daysLeft!=null?N.daysLeft+" days":"—"):"—",N&&(N.full||N.daysLeft!=null)?"bad":"",N&&N.net!=null?(N.net>=0?"+":"")+fmt(N.net)+" t a day":"needs two days in a row"));app.append(g);
-P.forEach(p=>{const s=el("div","strip");s.append(el("span","tag am",p.name),el("span","dim","Price "+money(p.price)+(p.rrpPct!=null?" · "+p.rrpPct+"% of RRP "+money(p.rrp):"")+(p.avgPrice!=null?" · sold at "+money(p.avgPrice)+"/t on average":"")+(p.producer?" · made by your staff":" · bought stock, cost "+money(p.cost))));app.append(s)});
+g.append(tile("In stock",N?qty(N.used):"—","amber",N&&N.space?"of "+qty(N.space)+" · "+(N.size||"storage"):"storage unknown"),
+tile("Storage",N?pctTxt(N.fill):"—",N&&N.fill>=(STK.level||90)?"bad":"",N&&N.free!=null?qty(N.free)+" free":""),
+tile(ML()+" / day",N&&N.madeAvg!=null?qty(N.madeAvg):"—","","sold "+(N&&N.soldAvg!=null?qty(N.soldAvg):"—")+(N&&N.custAvg!=null?" · "+fmt(N.custAvg)+" customers":"")+" · last "+(N?N.basis:0)+" days"),
+tile(N&&N.daysLeft!=null?"Runs out in":"Full in",N?(N.full?"Full now":N.daysToFull!=null?N.daysToFull+" days":N.daysLeft!=null?N.daysLeft+" days":"—"):"—",N&&(N.full||N.daysLeft!=null)?"bad":"",N&&N.net!=null?(N.net>=0?"+":"")+qty(N.net)+" a day":"needs two days in a row"));app.append(g);
+P.forEach(p=>{const s=el("div","strip");s.append(el("span","tag am",p.name),el("span","dim","Price "+money(p.price)+(p.rrpPct!=null?" · "+p.rrpPct+"% of RRP "+money(p.rrp):"")+(p.avgPrice!=null?" · sold at "+money(p.avgPrice)+(p.unit?"/"+p.unit:" each")+" on average":"")+(p.producer?" · no buy cost (made by your staff)":" · bought stock, cost "+money(p.cost))));app.append(s)});
 const cols=el("div","cols c2");cols.style.marginTop="14px";const L=el("div"),R=el("div");
 L.append(el("h2","","Made, sold and storage"),stockChart(),el("h2","","Every day"),stockDays());
 R.append(el("h2","","Price testing"),priceTable(),el("h2","","Weeks"),stockWeeks(),el("h2","","Alerts"),alertCfg());cols.append(L,R);app.append(cols)}
-/* the 30-day chart: made (amber) and sold (green) bars in tons; storage % as a blue line on its own 0-100% scale */
+/* the 30-day chart: made / received (amber) and sold (green) bars in the products' unit; storage % as a blue line on its own 0-100% scale */
 function stockChart(){const ds=STK.days.slice(0,30).reverse(),names=STK.products.map(p=>p.name);const wrap=el("div","card");
 const sum=(d,f)=>{let t=0,any=false;names.forEach(n=>{const it=d.items[n];if(it&&it[f]!=null){t+=it[f];any=true}});return any?t:null};
 const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?190:210,pl=52,pr=34,pb=24,top=10;const mx=Math.max(1,...ds.map(d=>Math.max(sum(d,"made")||0,sum(d,"sold")||0)));
 const y=v=>(H-pb)-v/mx*(H-pb-top),yp=v=>(H-pb)-Math.min(100,v)/100*(H-pb-top),bw=(W-pl-pr)/Math.max(1,ds.length);let s="";
-[0,mx/2,mx].forEach(v=>{s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+fmt(v)+" t</text>"});
+[0,mx/2,mx].forEach(v=>{s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+qty(Math.round(v))+"</text>"});
 [0,50,100].forEach(v=>{s+="<text x='"+(W-pr+4)+"' y='"+(yp(v)+4)+"' fill='#8ab4f8' font-size='10'>"+v+"%</text>"});
 let line="";ds.forEach((d,i)=>{const x=pl+i*bw+1,w=Math.max(2,bw-3),m=sum(d,"made"),so=sum(d,"sold");
-if(m!=null)s+="<rect x='"+x+"' y='"+y(m)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(m))+"' rx='1.5' fill='#f0a020'><title>"+md(d.day)+": made "+fmt(m)+" t</title></rect>";
-if(so!=null)s+="<rect x='"+(x+w/2)+"' y='"+y(so)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(so))+"' rx='1.5' fill='"+(d.out.length?"#f87171":"#4ade80")+"'><title>"+md(d.day)+": sold "+fmt(so)+" t"+(d.out.length?" (sold out)":"")+"</title></rect>";
+if(m!=null)s+="<rect x='"+x+"' y='"+y(m)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(m))+"' rx='1.5' fill='#f0a020'><title>"+md(d.day)+": "+ML().toLowerCase()+" "+qty(m)+"</title></rect>";
+if(so!=null)s+="<rect x='"+(x+w/2)+"' y='"+y(so)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(so))+"' rx='1.5' fill='"+(d.out.length?"#f87171":"#4ade80")+"'><title>"+md(d.day)+": sold "+qty(so)+(d.out.length?" (sold out)":"")+"</title></rect>";
 if(d.fill!=null)line+=(line?" L":"M")+(x+w/2)+" "+yp(d.fill);
 if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10' text-anchor='middle'>"+md(d.day)+"</text>"});
 if(line)s+="<path d='"+line+"' fill='none' stroke='#8ab4f8' stroke-width='2'/>";
-const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Tons made and sold per day, and storage used, last "+ds.length+" recorded days");sv.innerHTML=s;
-const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020'></i>Made</span><span><i style='background:#4ade80'></i>Sold</span><span><i style='background:#f87171'></i>Sold out</span><span><i style='background:#8ab4f8'></i>Storage used</span>";
-wrap.append(sv,lg);if(!ds.some(d=>sum(d,"made")!=null))wrap.append(el("p","dim","Made needs two days in a row on record: stock now, minus stock the day before, plus what sold."));return wrap}
+const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Amount "+ML().toLowerCase()+" and sold per day, and storage used, last "+ds.length+" recorded days");sv.innerHTML=s;
+const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020'></i>"+ML()+"</span><span><i style='background:#4ade80'></i>Sold</span><span><i style='background:#f87171'></i>Sold out</span><span><i style='background:#8ab4f8'></i>Storage used</span>";
+wrap.append(sv,lg);if(!ds.some(d=>sum(d,"made")!=null))wrap.append(el("p","dim",ML()+" needs two days in a row on record: stock now, minus stock the day before, plus what sold."));return wrap}
 function stockDays(){const names=STK.products.map(p=>p.name),one=names.length===1;const w=el("div","tw"),t=el("table");
-t.innerHTML="<tr><th>Day</th><th>Price</th><th>Made</th><th>Sold</th><th>In stock</th><th class='hide-s'>Customers</th><th class='hide-s'>Storage</th><th class='hide-s'>Sales</th></tr>";
+t.innerHTML="<tr><th>Day</th><th>Price</th><th>"+ML()+"</th><th>Sold</th><th>In stock</th><th class='hide-s'>Customers</th><th class='hide-s'>Storage</th><th class='hide-s'>Sales</th></tr>";
 STK.days.slice(0,showAll?400:14).forEach(d=>{names.forEach(n=>{const it=d.items[n];if(!it)return;const tr=el("tr"),a=el("td");a.append(el("b","",wd(d.day)+" "+md(d.day)));if(!one)a.append(el("span","dim"," "+n));
 if(it.out)a.append(el("span","tag","Sold out"));if(d.full)a.append(el("span","tag am","Full"));if(d.source==="import")a.append(el("span","tag","Imported"));
 const pc=el("td","",money(it.price));if(it.rrpPct!=null)pc.title=it.rrpPct+"% of RRP";
@@ -1366,13 +1380,13 @@ function priceTable(){const box=el("div");STK.products.forEach(p=>{const w=el("d
 t.innerHTML="<tr><th>Price</th><th>Days</th><th>Sold / day</th><th>Sales / day</th><th class='hide-s'>Customers / day</th><th class='hide-s'>Sold out</th></tr>";
 if(!p.groups.length){const tr=el("tr"),td=el("td","dim","No sales on record yet.");td.colSpan=6;tr.append(td);t.append(tr)}
 p.groups.slice().reverse().forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",money(x.price)));if(x.rrpPct!=null)a.append(el("span","dim"," "+x.rrpPct+"%"));if(p.best===x.price)a.append(el("span","tag am","Best"));if(p.price===x.price)a.append(el("span","tag","Now"));
-tr.append(a,el("td","",x.used===x.days?String(x.days):x.used+" of "+x.days),el("td","",fmt(x.soldAvg)+" t"),el("td","amber",ms(x.worthAvg)),el("td","hide-s",fmt(x.custAvg)),el("td","hide-s",x.outDays?String(x.outDays):"—"));t.append(tr)});
-w.append(t);box.append(w)});box.append(el("p","dim","Average tons sold, money from sales and customers per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. \u201cBest\u201d needs two prices with at least two usable days each."));return box}
-function stockWeeks(){const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>Made</th><th>Sold</th><th>Sales</th><th class='hide-s'>Customers</th><th class='hide-s'>Stock at end</th></tr>";
+tr.append(a,el("td","",x.used===x.days?String(x.days):x.used+" of "+x.days),el("td","",qty(x.soldAvg,p.unit)),el("td","amber",ms(x.worthAvg)),el("td","hide-s",fmt(x.custAvg)),el("td","hide-s",x.outDays?String(x.outDays):"—"));t.append(tr)});
+w.append(t);box.append(w)});box.append(el("p","dim","Average amount sold, money from sales and customers per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. \u201cBest\u201d needs two prices with at least two usable days each."));return box}
+function stockWeeks(){const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>"+ML()+"</th><th>Sold</th><th>Sales</th><th class='hide-s'>Customers</th><th class='hide-s'>Stock at end</th></tr>";
 STK.weeks.slice(0,8).forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",md(addD(x.week,-6))+" – "+md(x.week)));if(x.days<7)a.append(el("span","dim"," "+x.days+"d"));
 if(x.outDays)a.append(el("span","tag",x.outDays+" sold out"));if(x.fullDays)a.append(el("span","tag am",x.fullDays+" full"));
 tr.append(a,el("td","amber",x.madeDays?fmt(x.made)+(x.madeDays<x.days?"*":""):"—"),el("td","ok",fmt(x.sold)),el("td","",ms(x.worth)),el("td","hide-s",x.custDays?fmt(x.customers):"—"),el("td","hide-s",fmt(x.end)));t.append(tr)});
-w.append(t);const box=el("div");box.append(w);if(STK.weeks.some(x=>x.madeDays&&x.madeDays<x.days))box.append(el("p","dim","* made on the days with the day before on record."));return box}
+w.append(t);const box=el("div");box.append(w);if(STK.weeks.some(x=>x.madeDays&&x.madeDays<x.days))box.append(el("p","dim","* "+ML().toLowerCase()+" counted on the days with the day before on record."));return box}
 function alertCfg(){const c=stkCfg(),card=el("div","card stack stkcfg");
 const row=(lab,inp)=>{const l=el("label","");l.append(inp,el("span","",lab));return l};
 const cb1=el("input");cb1.type="checkbox";cb1.checked=c.storageAlert;const lv=el("input");lv.type="number";lv.min="1";lv.max="100";lv.value=String(c.level);lv.style.width="70px";lv.setAttribute("aria-label","Storage alert level, percent");
