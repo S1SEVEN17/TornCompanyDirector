@@ -6,7 +6,9 @@ A Torn.com company tool in two parts:
   after Torn's 18:00 company report), it records each signed-in director's own company and the public field of
   every company type that has a signed-in player. It runs on a timer, so days are recorded whether or not anyone
   has Torn open.
-- **Script** (`script/`, to come) - the Torn Company Director userscript, which shows what the Hub has collected.
+- **Script** (`script/torn-company-director.user.js`) - the Torn Company Director userscript, which shows what the Hub
+  has collected. Install it from Greasy Fork (https://greasyfork.org/en/scripts/609468); Greasy Fork syncs from this file
+  whenever it changes on `main` (GitHub webhook), so a new version here becomes the Greasy Fork version.
 
 ## What the Hub stores
 
