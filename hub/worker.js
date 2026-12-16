@@ -208,7 +208,7 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data",
   // Dec 15 2026 (user: "Allow actions that are restricted to directors to shared members. None of these actions actually
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
   // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
-  "pull", "check", "stock"]);
+  "pull", "check", "stock", "rerank"]);
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
 // read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
 // logout_delete.
@@ -308,14 +308,14 @@ async function keyFailed(env, u, e) {
 // snapshot ({console: …}). Net profit = daily income - the day's wages - the advertising budget (the script's sum).
 // Dec 15 2026 (Stock tab): the summary also carries the day's stock snapshot (stockOf) and is marked sv:2. Older
 // summaries (no sv:2) are summarised again by backfillSummaries, a few per request.
-const SUMMARY_V = 2;
+const SUMMARY_V = 3;   // 3 (Dec 15 2026): + totEff, the staff's total effectiveness (production measurement)
 function summarize(d) {
   if (!d || typeof d !== "object") return null;
   if (d.console) {
     const c = d.console, inc = num(c.dailyIncome), wages = num(c.wages), ads = num(c.adBudget);
     return {sv: SUMMARY_V, income: inc, customers: num(c.dailyCustomers), weekly: num(c.weeklyIncome), rating: num(c.rating), wages, ads,
       profit: num(c.netProfit) ?? (inc !== null ? inc - (wages || 0) - (ads || 0) : null),
-      pop: num(c.popularity), eff: num(c.efficiency), avgEff: num(c.avgEff), staff: num(c.employees), stock: stockOf(d)};
+      pop: num(c.popularity), eff: num(c.efficiency), avgEff: num(c.avgEff), staff: num(c.employees), totEff: num(c.totalEff), stock: stockOf(d)};
   }
   const co = d.company || {}, de = d.company_detailed || {}, em = d.company_employees || {};
   const list = Object.values(em).filter(e => e && typeof e === "object");
@@ -324,6 +324,7 @@ function summarize(d) {
   return {sv: SUMMARY_V, income: inc, customers: num(co.daily_customers), weekly: num(co.weekly_income), rating: num(co.rating), wages, ads,
     profit: inc !== null ? inc - wages - ads : null, pop: num(de.popularity), eff: num(de.efficiency),
     avgEff: effs.length ? Math.round(effs.reduce((a, b) => a + b, 0) / effs.length) : null,
+    totEff: effs.length ? effs.reduce((a, b) => a + b, 0) : null,
     staff: num(co.employees_hired), cap: num(co.employees_capacity), funds: num(de.company_funds), trains: num(de.trains_available),
     stock: stockOf(d)};
 }
@@ -364,10 +365,95 @@ function unitOf(name) {
   return /^(ton|tons|tonne|tonnes)$/.test(w) ? "t" : w.length <= 6 ? w : "";
 }
 const dayGap = (a, b) => Math.round((Date.parse(b + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
+const addDays = (k, n) => new Date(Date.parse(k + "T12:00:00Z") + n * 864e5).toISOString().slice(0, 10);
 const weekEndOf = k => { const g = new Date(k + "T12:00:00Z").getUTCDay(); return new Date(Date.parse(k + "T12:00:00Z") + ((7 - g) % 7) * 864e5).toISOString().slice(0, 10); };
 const avgOf = a => { const x = a.filter(v => v != null); return x.length ? x.reduce((s, v) => s + v, 0) / x.length : null; };
 const STOCK_FULL = 0.99;   // a read at 99%+ of storage counts as "full" (production past the cap is held back)
 // rows: oldest first, [{day, source, customers, income, stock}]. opts: {level (alert %, default 90), storageAlert, soldOutAlert}
+// least squares y = a + b*x, with R^2
+function linFit(pts) {
+  const n = pts.length; if (n < 2) return null;
+  const mx = pts.reduce((t, p) => t + p.x, 0) / n, my = pts.reduce((t, p) => t + p.y, 0) / n;
+  let sxx = 0, sxy = 0, syy = 0; pts.forEach(p => { sxx += (p.x - mx) ** 2; sxy += (p.x - mx) * (p.y - my); syy += (p.y - my) ** 2; });
+  if (!sxx) return null;
+  const b = sxy / sxx, a = my - b * mx, r2 = syy ? (sxy * sxy) / (sxx * syy) : 0;
+  return {a, b, r2, r: syy ? sxy / Math.sqrt(sxx * syy) : 0};
+}
+const roundPrice = v => v >= 20000 ? Math.round(v / 100) * 100 : v >= 1000 ? Math.round(v / 50) * 50 : Math.round(v);
+// SUGGESTED PRICE. Sold per day against price, from the days that didn't sell out (a sold-out day hides demand):
+//   demand = a + b*price  ->  the price that earns most per day is (b*cost - a) / (2b) (cost 0 for made stock);
+//   for made stock, if that price would sell more than is made a day, the price that sells what is made is used.
+// The suggestion stays within 10% of the prices actually tried. Confidence: high = 3+ prices, 10+ days, R^2 >= 0.6;
+// medium = 2+ prices, 6+ days, R^2 >= 0.3; else low. With too little to fit, a test plan: a price 5% up (selling out /
+// stock running down) or 5% down (stock building), for 3 days.
+function suggestPrice(p, days, now) {
+  const pts = days.filter(d => d.items[p.name] && d.items[p.name].price != null && d.items[p.name].sold != null && !d.items[p.name].out)
+    .map(d => ({x: d.items[p.name].price, y: d.items[p.name].sold}));
+  const prices = [...new Set(pts.map(q => q.x))], cur = p.price;
+  const recent = days.slice(-7).filter(d => d.items[p.name]);
+  const outRecent = recent.filter(d => d.items[p.name].out).length;
+  const supply = p.producer ? p.madeAvg : null, cost = p.cost > 0 ? p.cost : 0;
+  const test = why => {
+    if (cur == null) return null;
+    const up = outRecent > 0 || (now && now.net != null && now.net < 0);
+    const down = !up && now && now.net != null && now.net > 0;
+    const tp = roundPrice(cur * (down ? 0.95 : 1.05));
+    return {price: tp, days: 3, why: why + " " + (up ? "It sold out or stock is running down, so try a higher price." : down ? "Stock is building, so try a lower price to sell more." : "Try a slightly higher price.")};
+  };
+  const f = prices.length >= 2 && pts.length >= 4 ? linFit(pts) : null;
+  if (!f || f.b >= 0) {
+    const why = prices.length < 2 ? "Only one price has been tried" + (pts.length ? " (" + pts.length + " usable day" + (pts.length === 1 ? "" : "s") + ")." : ".")
+      : pts.length < 4 ? "Too few usable days (" + pts.length + ") to compare prices." : "Sales didn't fall as the price rose, so there's no pattern yet.";
+    return {kind: "test", days: pts.length, prices: prices.length, confidence: null, test: test(why)};
+  }
+  const lo = Math.min(...prices), hi = Math.max(...prices);
+  let best = (f.b * cost - f.a) / (2 * f.b), bound = false;
+  if (supply != null && supply > 0 && f.a + f.b * best > supply) { best = Math.max(best, (supply - f.a) / f.b); bound = true; }   // sell what is made
+  const clamped = Math.min(hi * 1.1, Math.max(lo * 0.9, best));
+  const price = roundPrice(clamped);
+  let sold = Math.max(0, f.a + f.b * price); if (supply != null && supply > 0) sold = Math.min(sold, supply);
+  const conf = prices.length >= 3 && pts.length >= 10 && f.r2 >= 0.6 ? "high" : pts.length >= 6 && f.r2 >= 0.3 ? "medium" : "low";
+  const why = "Fitted on " + pts.length + " days at " + prices.length + " prices (R² " + (Math.round(f.r2 * 100) / 100) + ")" +
+    (clamped !== best ? "; kept within 10% of the prices tried." : ".") +
+    (bound ? " At lower prices more would sell than the " + Math.round(supply).toLocaleString("en-US") + (p.unit ? " " + p.unit : "") + " made a day (the extra came out of stock), so this is about the price that sells what is made." : "");
+  return {kind: "fit", price, sold: Math.round(sold), worth: Math.round(sold * price), profit: cost ? Math.round(sold * (price - cost)) : null, confidence: conf,
+    r2: Math.round(f.r2 * 100) / 100, days: pts.length, prices: prices.length, why, current: cur,
+    test: conf === "low" ? test("The fit is weak so far.") : null};
+}
+function productionMeasure(days, names) {
+  const pts = days.map(d => { const ms = names.map(n => d.items[n] && d.items[n].made); if (ms.some(v => v == null) || !(d.totEff > 0)) return null;
+    const made = ms.reduce((a, b) => a + b, 0); return {day: d.day, made, eff: d.totEff, per100: Math.round(made / d.totEff * 1000) / 10}; }).filter(Boolean);
+  if (!pts.length) return {n: 0, days: []};
+  const v = pts.map(q => q.per100), f = pts.length >= 5 ? linFit(pts.map(q => ({x: q.eff, y: q.made}))) : null;
+  return {n: pts.length, avg: Math.round(avgOf(v) * 10) / 10, min: Math.min(...v), max: Math.max(...v), r: f ? Math.round(f.r * 100) / 100 : null,
+    avgEff: Math.round(avgOf(pts.map(q => q.eff))), days: pts.slice(-30).reverse()};
+}
+// Torn's storage steps and what each costs, as a % of the company type's start-up cost (Torn wiki, Company page);
+// the last step needs a Bachelor of Commerce.
+const STORAGE_STEPS = ["Small room", "Standard room", "Large room", "Huge room", "Warehouse", "Large warehouse", "Huge warehouse"];
+const STORAGE_PCT = [0, 5, 10, 15, 20, 25, 30];
+function storagePayback(days, products, names, now, o, allMade) {
+  const size = now && now.size, i = size ? STORAGE_STEPS.findIndex(x => x.toLowerCase() === String(size).toLowerCase()) : -1;
+  const next = i >= 0 && i < STORAGE_STEPS.length - 1 ? STORAGE_STEPS[i + 1] : null;
+  const cost = next && o.startupCost ? Math.round(o.startupCost * STORAGE_PCT[i + 1] / 100) : null;
+  const win = days.slice(-30), full = win.filter(d => d.full);
+  const out = {size: size || null, next, cost, degree: next === "Huge warehouse", window: win.length, fullDays: full.length, held: null, heldValue: null, payback: null, note: ""};
+  if (!size) { out.note = "Storage size isn't in the records."; return out; }
+  if (i === STORAGE_STEPS.length - 1) { out.note = "Storage is at the largest size."; return out; }
+  if (!allMade) { out.note = full.length ? "Storage was full on " + full.length + " of the last " + win.length + " days. For bought stock this limits how much you can order at once." : "Storage wasn't full on any of the last " + win.length + " days."; return out; }
+  if (!full.length) { out.note = "Storage wasn't full on any of the last " + win.length + " days, so a bigger room wouldn't add sales yet."; return out; }
+  const madeOf = d => { const ms = names.map(n => d.items[n] && d.items[n].made); return ms.some(v => v == null) ? null : ms.reduce((a, b) => a + b, 0); };
+  const base = avgOf(win.filter(d => !d.full).map(madeOf));
+  const lost = full.map(d => { const m = madeOf(d); return base == null || m == null ? null : Math.max(0, base - m); }).filter(v => v != null);
+  if (base == null || !lost.length) { out.note = "Storage was full on " + full.length + " of the last " + win.length + " days; there isn't enough made data yet to say how much was held back."; return out; }
+  const held = lost.reduce((a, b) => a + b, 0) / lost.length;   // per full day
+  const price = avgOf(products.map(p => p.avgPrice).filter(v => v != null)) || avgOf(products.map(p => p.price).filter(v => v != null)) || 0;
+  const perDay = held * full.length / win.length * price;          // averaged over the whole window
+  out.held = Math.round(held); out.heldValue = Math.round(perDay);
+  out.payback = cost && perDay > 0 ? Math.round(cost / perDay) : null;
+  out.note = "On full days about " + Math.round(held) + " less was made than on other days. At the average sale price that is about $" + Math.round(perDay).toLocaleString("en-US") + " a day over the last " + win.length + " days.";
+  return out;
+}
 function stockAnalysis(rows, opts) {
   const o = Object.assign({level: 90, storageAlert: true, soldOutAlert: true}, opts || {});
   const names = [];
@@ -389,7 +475,7 @@ function stockAnalysis(rows, opts) {
         out: i.in === 0 && (i.sold || 0) > 0};
     });
     const fill = st.space > 0 ? used / st.space : null;
-    days.push({day: r.day, source: r.source || null, customers: r.customers ?? null, income: r.income ?? null, space: st.space, size: st.size,
+    days.push({day: r.day, source: r.source || null, customers: r.customers ?? null, income: r.income ?? null, totEff: r.totEff ?? null, space: st.space, size: st.size,
       used, fill: fill == null ? null : Math.round(fill * 1000) / 10, full: fill != null && fill >= STOCK_FULL,
       out: names.filter(n => items[n] && items[n].out), items});
     prev = {day: r.day, stock: st};
@@ -452,7 +538,15 @@ function stockAnalysis(rows, opts) {
     alerts.push({kind: "storage", day: last.day, text: "Storage is " + last.fill + "% full" + (last.full ? (allMade ? " - anything made past the cap is held back until sales free up space." : " - new stock won't fit until sales free up space.") : now && now.daysToFull != null ? " - full in about " + now.daysToFull + " day" + (now.daysToFull === 1 ? "" : "s") + " at this week's pace." : ".")});
   if (last && o.soldOutAlert && last.out.length)
     alerts.push({kind: "soldout", day: last.day, text: last.out.join(", ") + " sold out at the " + last.day + " read - more could have sold at this price."});
-  return {products, now, days: days.slice().reverse(), weeks, alerts, level: o.level, unit, madeLabel};
+  // C+ (Dec 15 2026, "3. Yes"): a suggested price per product, with how sure it is - or a short test plan
+  products.forEach(p => { p.suggest = suggestPrice(p, days, now); });
+  // 2 (Dec 15 2026): "Track this as a measurement, but don't make decisions based off it as "fact" yet." - output per
+  // 100 points of staff effectiveness, day by day, with how closely the two have moved together so far. Shown as an
+  // experimental measurement only; nothing else uses it.
+  const production = allMade ? productionMeasure(days, names) : null;
+  // 6 (Dec 15 2026, "6. Yes"): storage upgrade payback, from storage-full days and the output held back on them
+  const storage = storagePayback(days, products, names, now, o, allMade);
+  return {products, now, days: days.slice().reverse(), weeks, alerts, level: o.level, unit, madeLabel, production, storage};
 }
 // Summarise days that have no summary, or one from before SUMMARY_V, OVERVIEW_BACKFILL per call. Returns how many are
 // still left (the page and the script ask again while there are).
@@ -729,6 +823,10 @@ async function doApi(env, ctx, req) {
   const LEAVE_OPS = ["signout", "logout", "logout_delete", "forget"];
   // SHARED COMPANY (Dec 14 2026): `company` names a company shared with this player -> read-only, as that company.
   let u = self, viewing = null;
+  // Dec 16 2026: on a shared company the stored key is the DIRECTOR's - a problem with it must not sign the viewer
+  // out (that would drop their session over someone else's key). Only the key's own owner is asked to sign in again.
+  const keyGone = () => u.viewer ? fail("The director's stored key isn't usable right now, so this can't be read from Torn.", 409, {owner_key: true})
+    : fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
   const co = num(b.company);
   if (co && !(self.director && co === self.company_id) && !LEAVE_OPS.includes(op)) {
     const sh = await env.DB.prepare("SELECT owner_pid, last_view FROM shares WHERE company_id = ? AND viewer_pid = ?").bind(co, pid).first();
@@ -767,7 +865,7 @@ async function doApi(env, ctx, req) {
   }
 
   if (op === "pull") {
-    if (u.key_state !== "ok") return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+    if (u.key_state !== "ok") return keyGone();
     if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Update HUB can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
     await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // a viewer's Update HUB counts as the director's
     // UPDATE HUB (Dec 7 2026): today missing -> the daily read now (with the rollover check); today stored -> a staff
@@ -897,7 +995,7 @@ async function doApi(env, ctx, req) {
   if (op === "reference") {
     const hit = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'ref:all'").first();
     if (hit && Date.now() - hit.at < REF_TTL && !b.force) return json({ok: true, at: hit.at, data: JSON.parse(hit.v)});
-    const key = await withKey(); if (!key) return hit ? json({ok: true, at: hit.at, data: JSON.parse(hit.v), stale: true}) : fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+    const key = await withKey(); if (!key) return hit ? json({ok: true, at: hit.at, data: JSON.parse(hit.v), stale: true}) : keyGone();
     let d; try { d = await torn(`https://api.torn.com/v2/torn/companies?key=${encodeURIComponent(key)}`); }
     catch (e) { if (hit) return json({ok: true, at: hit.at, data: JSON.parse(hit.v), stale: true}); return tornFail(e); }
     await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('ref:all', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(Date.now(), JSON.stringify(d)).run();
@@ -938,7 +1036,7 @@ async function doApi(env, ctx, req) {
     const ids = Array.isArray(b.ids) ? [...new Set(b.ids.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, CHECK_MAX) : [];
     if (!ids.length) return fail("Which players?", 400);
     if (u.last_check && Date.now() - u.last_check < CHECK_GAP_MS) return fail("Checking too quickly.", 429, {retry_in: CHECK_GAP_MS - (Date.now() - u.last_check)});
-    const key = await withKey(); if (!key) return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+    const key = await withKey(); if (!key) return keyGone();
     await env.DB.prepare("UPDATE users SET last_check = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // shared with viewers of the company
     const out = {};
     for (let i = 0; i < ids.length; i++) {
@@ -978,6 +1076,46 @@ async function doApi(env, ctx, req) {
     const rows = (await env.DB.prepare(`SELECT company_id AS id, name, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity
         FROM field_day WHERE type = ? AND day = ? ORDER BY weekly_income DESC`).bind(u.company_type, day).all()).results || [];
     return json({ok: true, type: u.company_type, day, mine: u.company_id, companies: rows});
+  }
+
+  // RE-RANK FORECAST (Dec 15 2026, suggestion 1 "Yes"): every company of your type projected to Sunday's re-rank from
+  // the Hub's daily company list (field_day): the days of this Monday-Sunday week already reported (their daily
+  // income) + the days still to come at each company's own pace (latest weekly income / 7). Your projected place
+  // overall and among the companies at your star rating, and the companies around you. No Torn calls.
+  // Torn doesn't publish how stars move, and companies at the same rating overlap widely in weekly income, so this
+  // says where you'll stand, not which star you'll get.
+  if (op === "rerank") {
+    if (!u.company_type) return fail("No company on record for you.", 404);
+    const L = await env.DB.prepare("SELECT day, captured FROM field_run WHERE type = ? AND complete = 1 ORDER BY day DESC LIMIT 1").bind(u.company_type).first();
+    if (!L) return json({ok: true, ready: false, note: "The Hub hasn't stored a company list for your type yet."});
+    // the week being ranked next: a Sunday list is read after that day's re-rank, so it starts the next week
+    let wk = weekEndOf(L.day); if (wk === L.day) wk = addDays(wk, 7);
+    const start = addDays(wk, -6);
+    const runs = ((await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day >= ? AND day <= ?").bind(u.company_type, start, wk).all()).results || []).map(r => r.day);
+    const rows = (await env.DB.prepare("SELECT company_id AS id, name, rating, weekly_income AS weekly, daily_income AS daily FROM field_day WHERE type = ? AND day = ?").bind(u.company_type, L.day).all()).results || [];
+    const known = {};
+    if (runs.length) {
+      const q = "SELECT company_id AS id, SUM(daily_income) AS s, COUNT(*) AS n FROM field_day WHERE type = ? AND day IN (" + runs.map(() => "?").join(",") + ") GROUP BY company_id";
+      ((await env.DB.prepare(q).bind(u.company_type, ...runs).all()).results || []).forEach(r => { known[r.id] = r; });
+    }
+    const left = 7 - runs.length;
+    const list = rows.map(c => { const k = known[c.id] || {s: 0, n: 0}, pace = (c.weekly || 0) / 7;
+      return {id: c.id, name: c.name, rating: c.rating, weekly: c.weekly || 0, projected: Math.round((k.s || 0) + (7 - (k.n || 0)) * pace)}; })
+      .sort((a, b) => b.projected - a.projected);
+    list.forEach((c, i) => { c.place = i + 1; });
+    const me = list.find(c => c.id === u.company_id) || null;
+    let out = {ok: true, ready: true, day: L.day, week: wk, start, knownDays: runs.length, leftDays: left, total: list.length};
+    if (me) {
+      const band = list.filter(c => c.rating === me.rating), bi = band.findIndex(c => c.id === me.id);
+      const i = me.place - 1, above = list[i - 1] || null;
+      const pick = c => ({id: c.id, name: c.name, rating: c.rating, projected: c.projected, place: c.place, mine: c.id === me.id});
+      out = Object.assign(out, {me: Object.assign(pick(me), {weekly: me.weekly, pct: Math.round((me.place / list.length) * 1000) / 10}),
+        band: {rating: me.rating, size: band.length, place: bi + 1, pct: band.length ? Math.round(((bi + 1) / band.length) * 1000) / 10 : null,
+          top: band[0] ? band[0].projected : null, bottom: band[band.length - 1] ? band[band.length - 1].projected : null},
+        near: list.slice(Math.max(0, i - 2), i + 3).map(pick),
+        gap: above ? {name: above.name, amount: above.projected - me.projected, perDay: left > 0 ? Math.round((above.projected - me.projected) / left) : null} : null});
+    }
+    return json(out);
   }
 
   if (op === "stars") {
@@ -1032,13 +1170,17 @@ async function doApi(env, ctx, req) {
     const left = await backfillSummaries(env, cid);
     const n = Math.max(1, Math.min(400, Number(b.days) || 120));
     const rows = ((await env.DB.prepare("SELECT day, source, summary FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT ?").bind(cid, n).all()).results || [])
-      .reverse().map(r => { let s = {}; try { s = JSON.parse(r.summary || "{}") || {}; } catch (e) { s = {}; } return {day: r.day, source: r.source, customers: s.customers, income: s.income, stock: s.stock || null}; });
+      .reverse().map(r => { let s = {}; try { s = JSON.parse(r.summary || "{}") || {}; } catch (e) { s = {}; } return {day: r.day, source: r.source, customers: s.customers, income: s.income, totEff: s.totEff ?? null, stock: s.stock || null}; });
     let cfg = null;
     try { const st = await env.DB.prepare("SELECT data FROM user_settings WHERE pid = ?").bind(u.pid).first(); cfg = st ? (JSON.parse(st.data) || {}).stockAlert || null : null; } catch (e) { cfg = null; }
     const opt = Object.assign({}, cfg || {});
     if (b.level != null && Number(b.level) >= 1 && Number(b.level) <= 100) opt.level = Number(b.level);
     if (b.storageAlert != null) opt.storageAlert = !!b.storageAlert;
     if (b.soldOutAlert != null) opt.soldOutAlert = !!b.soldOutAlert;
+    // the company type's start-up cost (Torn's public company list, cached on the Hub) prices the storage upgrades
+    try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
+      const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
+      const t = arr.find(c => Number(c.id) === Number(u.company_type)); opt.startupCost = t ? num(t.cost) : null; opt.typeName = t ? t.name : null; } catch (e) { opt.startupCost = null; }
     return json(Object.assign({ok: true, more: left, has: rows.some(r => r.stock && r.stock.items && r.stock.items.length)}, stockAnalysis(rows, opt)));
   }
 
@@ -1082,7 +1224,7 @@ async function doApi(env, ctx, req) {
       if (have) return fail("Already shared with that player.", 409);
       const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM shares WHERE company_id = ?").bind(cid).first();
       if (n && n.n >= SHARES_MAX) return fail("A company can be shared with up to " + SHARES_MAX + " players.", 409);
-      if (u.key_state !== "ok" || !u.key_sealed) return fail("Your stored key isn't usable - sign in again.", 409, {signin: true});
+      if (u.key_state !== "ok" || !u.key_sealed) return keyGone();
       let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return fail("Your stored key couldn't be read - sign in again.", 409); }
       let p;
       // [Torn API call - TornCompanyDirector] who the new viewer is (name), with the director's key
@@ -1212,6 +1354,11 @@ main{max-width:1080px}
 .g4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .s{font-size:11px;color:#a6a6b0}
 .strip{display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:8px 12px;margin:6px 0}
+.getscript{border-color:#6b4a18;align-items:center}.getscript .dim{font-size:12.5px;margin-top:2px;line-height:1.4}
+.getscript .dl{margin-top:0;padding:0 16px;flex:0 0 auto}
+@media(max-width:600px){.getscript{flex-direction:column;align-items:stretch}.getscript .dl{margin-top:8px}}
+.dl{display:flex;align-items:center;justify-content:center;margin-top:10px;min-height:44px;border-radius:8px;border:1px solid #f0a020;color:#f0a020;font-weight:700;text-decoration:none}
+.dl:hover,.dl:focus-visible{background:#2a2414}
 .strip select{background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;min-height:38px}
 .tag.am{background:#3a2a10;color:#f0c060;margin-left:0}
 .cols{display:grid;gap:14px}
@@ -1280,12 +1427,12 @@ const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:D
 const TABS=[["overview","Overview"],["days","Days"],["stock","Stock"],["employees","Employees"],["collection","Collection"],["account","Account"]];
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
-let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false;
+let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
 // which company to show: your own (a director), or one shared with you (remembered on this browser)
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -1351,8 +1498,26 @@ tile(ML()+" / day",N&&N.madeAvg!=null?qty(N.madeAvg):"—","","sold "+(N&&N.sold
 tile(N&&N.daysLeft!=null?"Runs out in":"Full in",N?(N.full?"Full now":N.daysToFull!=null?N.daysToFull+" days":N.daysLeft!=null?N.daysLeft+" days":"—"):"—",N&&(N.full||N.daysLeft!=null)?"bad":"",N&&N.net!=null?(N.net>=0?"+":"")+qty(N.net)+" a day":"needs two days in a row"));app.append(g);
 P.forEach(p=>{const s=el("div","strip");s.append(el("span","tag am",p.name),el("span","dim","Price "+money(p.price)+(p.rrpPct!=null?" · "+p.rrpPct+"% of RRP "+money(p.rrp):"")+(p.avgPrice!=null?" · sold at "+money(p.avgPrice)+(p.unit?"/"+p.unit:" each")+" on average":"")+(p.producer?" · no buy cost (made by your staff)":" · bought stock, cost "+money(p.cost))));app.append(s)});
 const cols=el("div","cols c2");cols.style.marginTop="14px";const L=el("div"),R=el("div");
-L.append(el("h2","","Made, sold and storage"),stockChart(),el("h2","","Every day"),stockDays());
-R.append(el("h2","","Price testing"),priceTable(),el("h2","","Weeks"),stockWeeks(),el("h2","","Alerts"),alertCfg());cols.append(L,R);app.append(cols)}
+L.append(el("h2","",ML()+", sold and storage"),stockChart());if(STK.production)L.append(el("h2","","Production rate (experimental)"),prodCard());L.append(el("h2","","Every day"),stockDays());
+R.append(el("h2","","Price testing"),suggestCards(),priceTable(),el("h2","","Weeks"),stockWeeks());if(STK.storage)R.append(el("h2","","Storage upgrade"),storageCard());R.append(el("h2","","Alerts"),alertCfg());cols.append(L,R);app.append(cols)}
+/* Dec 15 2026 (suggestion 3): the suggested price per product, with how sure it is - or a 3-day test plan */
+function suggestCards(){const box=el("div");STK.products.forEach(p=>{const g=p.suggest;if(!g)return;const c=el("div","card");c.style.marginBottom="8px";
+const h=el("div");h.append(el("b","amber",g.kind==="fit"?"Suggested price "+money(g.price):"Test a new price"),el("span","dim",STK.products.length>1?" · "+p.name:""));
+if(g.kind==="fit"){const conf=el("span","tag"+(g.confidence==="high"?"":" am"),g.confidence+" confidence");h.append(conf)}c.append(h);
+if(g.kind==="fit")c.append(el("p","",qty(g.sold,p.unit)+" a day, "+ms(g.worth)+" in sales"+(g.profit!=null?" ("+ms(g.profit)+" after cost)":"")+(g.current!=null&&g.current!==g.price?" · now "+money(g.current):" · the current price")),el("p","dim",g.why));
+const t=g.test;if(t){c.append(el("p","",(g.kind==="fit"?"To firm it up: ":"")+"try "+money(t.price)+" for "+t.days+" days."),el("p","dim",t.why))}box.append(c)});return box}
+/* Dec 15 2026 (suggestion 2): "Track this as a measurement, but don't make decisions based off it as "fact" yet." */
+function prodCard(){const P=STK.production,c=el("div","card");
+if(!P.n){c.append(el("p","dim","Needs days with both "+ML().toLowerCase()+" figures and the staff's effectiveness on record."));return c}
+const g=el("div","grid g3");g.append(tile("Per 100 effectiveness",qty(P.avg),"amber","average of "+P.n+" day"+(P.n===1?"":"s")),tile("Range",qty(P.min)+" – "+qty(P.max)),
+tile("Moves together",P.r==null?"—":String(P.r),"",P.r==null?"needs 5+ days":Math.abs(P.r)>=0.7?"strong so far":Math.abs(P.r)>=0.4?"some link so far":"weak link so far"));c.append(g);
+const w=el("div","tw"),t=el("table");t.style.marginTop="8px";t.innerHTML="<tr><th>Day</th><th>"+ML()+"</th><th>Staff effectiveness</th><th>Per 100</th></tr>";
+P.days.slice(0,7).forEach(d=>{const tr=el("tr");tr.append(el("td","",wd(d.day)+" "+md(d.day)),el("td","amber",qty(d.made)),el("td","",fmt(d.eff)),el("td","",qty(d.per100)));t.append(tr)});w.append(t);c.append(w);
+c.append(el("p","dim","A measurement only, not a proven rule: "+ML().toLowerCase()+" per day divided by the staff's total effectiveness. Nothing in the Hub or the script uses it to decide anything."));return c}
+/* Dec 15 2026 (suggestion 6): what the next storage size costs and how fast it would pay for itself */
+function storageCard(){const S=STK.storage,c=el("div","card");const g=el("div","grid g3");
+g.append(tile("Storage",S.size||"—","",S.next?"next: "+S.next:""),tile("Next upgrade",S.cost!=null?ms(S.cost):"—","amber",S.degree?"needs a Bachelor of Commerce":S.next?"from Torn's start-up cost":""),
+tile("Pays back in",S.payback!=null?fmt(S.payback)+" days":"—",S.payback!=null&&S.payback<=60?"ok":"",S.fullDays+" full of the last "+S.window+" days"));c.append(g,el("p","dim",S.note));return c}
 /* the 30-day chart: made / received (amber) and sold (green) bars in the products' unit; storage % as a blue line on its own 0-100% scale */
 function stockChart(){const ds=STK.days.slice(0,30).reverse(),names=STK.products.map(p=>p.name);const wrap=el("div","card");
 const sum=(d,f)=>{let t=0,any=false;names.forEach(n=>{const it=d.items[n];if(it&&it[f]!=null){t+=it[f];any=true}});return any?t:null};
@@ -1379,9 +1544,9 @@ w.append(t);const box=el("div");box.append(w);if(STK.days.length>14){const b=el(
 function priceTable(){const box=el("div");STK.products.forEach(p=>{const w=el("div","tw"),t=el("table");if(STK.products.length>1)box.append(el("p","dim",p.name));
 t.innerHTML="<tr><th>Price</th><th>Days</th><th>Sold / day</th><th>Sales / day</th><th class='hide-s'>Customers / day</th><th class='hide-s'>Sold out</th></tr>";
 if(!p.groups.length){const tr=el("tr"),td=el("td","dim","No sales on record yet.");td.colSpan=6;tr.append(td);t.append(tr)}
-p.groups.slice().reverse().forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",money(x.price)));if(x.rrpPct!=null)a.append(el("span","dim"," "+x.rrpPct+"%"));if(p.best===x.price)a.append(el("span","tag am","Best"));if(p.price===x.price)a.append(el("span","tag","Now"));
+p.groups.slice().reverse().forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",money(x.price)));if(x.rrpPct!=null)a.append(el("span","dim"," "+x.rrpPct+"%"));if(p.best===x.price)a.append(el("span","tag am","Best so far"));if(p.price===x.price)a.append(el("span","tag","Now"));
 tr.append(a,el("td","",x.used===x.days?String(x.days):x.used+" of "+x.days),el("td","",qty(x.soldAvg,p.unit)),el("td","amber",ms(x.worthAvg)),el("td","hide-s",fmt(x.custAvg)),el("td","hide-s",x.outDays?String(x.outDays):"—"));t.append(tr)});
-w.append(t);box.append(w)});box.append(el("p","dim","Average amount sold, money from sales and customers per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. \u201cBest\u201d needs two prices with at least two usable days each."));return box}
+w.append(t);box.append(w)});box.append(el("p","dim","Average amount sold, money from sales and customers per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. \u201cBest so far\u201d earned most per day in the past (it needs two prices with at least two usable days each); the suggestion above also counts what is made a day."));return box}
 function stockWeeks(){const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Week</th><th>"+ML()+"</th><th>Sold</th><th>Sales</th><th class='hide-s'>Customers</th><th class='hide-s'>Stock at end</th></tr>";
 STK.weeks.slice(0,8).forEach(x=>{const tr=el("tr"),a=el("td");a.append(el("b","",md(addD(x.week,-6))+" – "+md(x.week)));if(x.days<7)a.append(el("span","dim"," "+x.days+"d"));
 if(x.outDays)a.append(el("span","tag",x.outDays+" sold out"));if(x.fullDays)a.append(el("span","tag am",x.fullDays+" full"));
@@ -1416,12 +1581,29 @@ if(ME.warning){const wn=el("div","warn");wn.setAttribute("role","alert");const t
 if(V?ME.warning.kind==="missing":(m.director&&c&&m.key.state==="ok")){const ub=el("button","b2","Update HUB");ub.type="button";ub.onclick=()=>pull(ub);wn.append(ub)}app.append(wn)}
 const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":"",l);a.href="#"+k;a.onclick=e=>{e.preventDefault();TAB=k;history.replaceState(null,"","#"+k);draw()};nav.append(a)});app.append(nav);
 const noData=!c||!OV;
-if(noData&&TAB!=="account"){app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
+if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
 ({overview:drawOverview,days:drawDays,stock:drawStock,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
-function drawOverview(){app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
+/* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
+function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview")draw()})}return c}
+if(!RR.ok||!RR.ready||!RR.me){c.append(el("p","dim",RR.error||RR.note||"Your company isn't in the Hub's company list yet."));return c}
+const M=RR.me,B=RR.band;const g=el("div","grid g3");
+g.append(tile("Projected weekly",ms(M.projected),"amber","at Sun "+md(RR.week)+" re-rank"),tile("Place",M.place+" of "+RR.total,"",(M.pct<=50?"top "+M.pct+"%":"bottom "+Math.round((100-M.pct+100/RR.total)*10)/10+"%")+" of your type"),
+tile("Among "+B.rating+"★",B.place+" of "+B.size,"",B.size<2?"the only one at your rating":B.place===1?"highest at your rating":B.place===B.size?"lowest at your rating":(B.pct<=50?"top "+B.pct+"%":"bottom "+Math.round((100-B.pct+100/B.size)*10)/10+"%")+" at your rating"));c.append(g);
+if(RR.gap)c.append(el("p","",RR.gap.perDay!=null?"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more by Sunday, about "+ms(RR.gap.perDay)+" a day.":"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more."));
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Place</th><th style='text-align:left'>Company</th><th>Stars</th><th>Projected</th></tr>";
+RR.near.forEach(x=>{const tr=el("tr");if(x.mine)tr.style.background="#1c1a12";const nm=el("td",x.mine?"amber":"",x.name||("#"+x.id));nm.style.textAlign="left";tr.append(el("td",x.mine?"amber":"",String(x.place)),nm,el("td","",x.rating+"★"),el("td","",ms(x.projected)));t.append(tr)});w.append(t);c.append(w);
+c.append(el("p","dim",RR.knownDays+" of 7 days reported this week; the other "+RR.leftDays+" at each company's own pace (weekly income ÷ 7). Torn doesn't publish how stars move, and companies at the same rating overlap widely, so this shows where you'll stand, not your next stars."));return c}
+/* THE SCRIPT (Dec 16 2026: "Add a download link to the HUB for the script. This should inform new users about the script
+   that works in connection with the hub." -> "hidden behind the login page, only for users who have logged in" -> "on the
+   main page of the HUB after you login, not hidden on the account tab."): a strip at the top of the main page (Overview,
+   or the "nothing shared" screen a player without a company lands on). Greasy Fork listing 609468. */
+function scriptStrip(){const s=el("div","strip getscript");const t=el("div");t.style.flex="1";t.style.minWidth="0";
+t.append(el("b","amber","Torn Company Director script"),el("div","dim","Shows these records inside Torn: roster, training, wages, hiring, finance, stock and history. It reads from this Hub (no Torn API calls; your key isn't stored in it). Desktop browsers with Tampermonkey or Violentmonkey, and Torn PDA. Sign in to it with the same key."));
+const a=el("a","dl","Install from Greasy Fork");a.href="https://greasyfork.org/en/scripts/609468";a.target="_blank";a.rel="noopener";s.append(t,a);return s}
+function drawOverview(){app.append(scriptStrip());app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
 const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart(),el("h2","","Weeks"),weeksTable(5));
-R.append(el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
+R.append(el("h2","","Re-rank forecast"),rerankCard(),el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
 const more=el("a","dim","See the full log →");more.href="#collection";more.style.display="block";more.style.marginTop="6px";R.append(more);
 cols.append(L,R);app.append(cols)}
 function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=x.bytes});const days=OV.days,imp=days.filter(x=>x.source==="import").length;

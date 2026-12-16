@@ -416,8 +416,9 @@ Date.now = () => T0;
     ["2026-12-04", 7500, 2300, 350, 2625000, 5000, 55], ["2026-12-05", 6500, 0, 900, 5850000, 5000, 90],
     ["2026-12-06", 6500, 400, 500, 3250000, 5000, 80], ["2026-12-08", 7000, 4900, 450, 3150000, 5000, 70]];
   const ins = env.DB._db.prepare("INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source) VALUES (900, ?, ?, 666, 5, 1, ?, 1, ?, 5, ?, 'timer')");
-  salt.forEach(([day, price, inS, sold, worth, space, cust]) => ins.run(day, Date.parse(day + "T18:10:00Z"), worth, cust, JSON.stringify({
+  salt.forEach(([day, price, inS, sold, worth, space, cust], i) => ins.run(day, Date.parse(day + "T18:10:00Z"), worth, cust, JSON.stringify({
     company: {ID: 900, daily_income: worth, daily_customers: cust}, company_detailed: {upgrades: {storage_size: "Large room", storage_space: space}},
+    company_employees: {1: {name: "A", position: "Mill Operator", effectiveness: {total: 100 + i * 5}}, 2: {name: "B", position: "Electrician", effectiveness: {total: 90}}},
     company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price, in_stock: inS, on_order: 0, sold_amount: sold, sold_worth: worth}}})));
   env.DB._db.prepare("INSERT OR REPLACE INTO user_settings (pid, updated, data) VALUES (666, 200, ?)").run(JSON.stringify({stockAlert: {level: 95}}));
   let st = await post("/api", {s: f1.session, op: "stock", days: 30});
@@ -438,11 +439,38 @@ Date.now = () => T0;
 ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alerts.length === 0, "alerts: under the chosen level, no storage alert");
   st = await post("/api", {s: f1.session, op: "stock", days: 30, level: 90});
   ok(st.alerts.some(a => a.kind === "storage" && /98% full/.test(a.text)), "alerts: storage over the chosen level");
-  env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-08'").run(JSON.stringify({company: {ID: 900}, company_detailed: {upgrades: {storage_space: 5000}},
+  env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-08'").run(JSON.stringify({company: {ID: 900}, company_detailed: {upgrades: {storage_size: "Large room", storage_space: 5000}},
     company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price: 7000, in_stock: 0, on_order: 0, sold_amount: 450, sold_worth: 3150000}}}));
   st = await post("/api", {s: f1.session, op: "stock", days: 30});
   ok(st.alerts.some(a => a.kind === "soldout" && /Salt \(ton\) sold out/.test(a.text)), "alerts: a sell-out at the latest read");
   ok((await post("/api", {s: f1.session, op: "overview"})).days.every(d => d.stock === undefined), "overview: days come without the stock detail");
+  // Dec 15 2026 (suggestions 2, 3, 6): suggested price, production measurement, storage payback
+  env.DB._db.prepare("INSERT OR REPLACE INTO kv (k, at, v) VALUES ('ref:all', ?, ?)").run(Date.now(), JSON.stringify({companies: [{id: 37, name: "Private Security Firm", cost: 4500000000}]}));
+  env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-04'").run(JSON.stringify({company: {ID: 900, daily_income: 2625000, daily_customers: 55},
+    company_detailed: {upgrades: {storage_size: "Large room", storage_space: 2300}}, company_employees: {1: {effectiveness: {total: 120}}, 2: {effectiveness: {total: 90}}},
+    company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price: 7500, in_stock: 2300, on_order: 0, sold_amount: 350, sold_worth: 2625000}}}));
+  st = await post("/api", {s: f1.session, op: "stock", days: 30});
+  const sg = st.products[0].suggest;
+  ok(sg && sg.kind === "fit" && sg.price >= 5850 && sg.price <= 8250 && ["high", "medium", "low"].includes(sg.confidence) && sg.prices === 3 && sg.days === 6, "suggested price: fitted on 6 usable days (sold-out days left out) at 3 prices (" + JSON.stringify(sg) + ")");
+  ok(st.production && st.production.n >= 5 && st.production.avg > 0 && st.production.r !== null && st.production.days[0].per100 > 0, "production: made per 100 effectiveness, with r (" + JSON.stringify({n: st.production.n, avg: st.production.avg, r: st.production.r}) + ")");
+  ok(st.storage && st.storage.size === "Large room" && st.storage.next === "Huge room" && st.storage.cost === 675000000 && st.storage.fullDays === 1 && st.storage.held === 75 && st.storage.payback > 0, "storage payback: next room priced from start-up cost, output held back on full days (" + JSON.stringify(st.storage) + ")");
+  // a single price: a test plan instead of a fit
+  env.DB._db.prepare("UPDATE company_day SET data = replace(replace(replace(data, '\"price\":6500', '\"price\":7500'), '\"price\":7000', '\"price\":7500'), '\"price\":8000', '\"price\":7500'), summary = NULL WHERE company_id = 900").run();
+  st = await post("/api", {s: f1.session, op: "stock", days: 30});
+  ok(st.products[0].suggest.kind === "test" && st.products[0].suggest.test && st.products[0].suggest.test.days === 3 && /Only one price/.test(st.products[0].suggest.test.why), "suggested price: one price tried -> a 3-day test plan (" + JSON.stringify(st.products[0].suggest) + ")");
+
+  // Dec 15 2026 (suggestion 1): RE-RANK FORECAST from the daily company list
+  env.DB._db.prepare("DELETE FROM field_day WHERE type = 37").run(); env.DB._db.prepare("DELETE FROM field_run WHERE type = 37").run();
+  const fco = [[900, "Window Co", 5, 7e8, [1.1e8, 1.0e8, 1.2e8]], [901, "Above One", 5, 7.7e8, [1.1e8, 1.1e8, 1.1e8]], [902, "Way Up", 6, 1.4e9, [2e8, 2e8, 2e8]], [903, "Below", 5, 3.5e8, [5e7, 5e7, 5e7]], [904, "Low Six", 6, 7e8, [1e8, 1e8, 1e8]]];
+  ["2026-12-07", "2026-12-08", "2026-12-09"].forEach((day, di) => {
+    env.DB._db.prepare("INSERT INTO field_run (type, day, captured, companies, complete) VALUES (37, ?, ?, 5, 1)").run(day, Date.parse(day + "T19:00:00Z"));
+    fco.forEach(([id, name, rating, weekly, daily]) => env.DB._db.prepare("INSERT INTO field_day (type, day, company_id, name, rating, weekly_income, daily_income) VALUES (37, ?, ?, ?, ?, ?, ?)").run(day, id, name, rating, weekly, daily[di])); });
+  const rr = await post("/api", {s: f1.session, op: "rerank"});
+  // Window Co: 3.3e8 known + 4 x 1e8 = 7.3e8; Above One 3.3e8 + 4 x 1.1e8 = 7.7e8; Low Six 3e8 + 4e8 = 7e8; Way Up 6e8 + 8e8 = 1.4e9; Below 1.5e8 + 2e8 = 3.5e8
+  ok(rr.ok && rr.ready && rr.week === "2026-12-13" && rr.knownDays === 3 && rr.leftDays === 4 && rr.total === 5, "rerank: Mon-Sun week, 3 days reported, 4 to come (" + JSON.stringify({w: rr.week, k: rr.knownDays}) + ")");
+  ok(rr.me && rr.me.projected === 730000000 && rr.me.place === 3 && rr.band.rating === 5 && rr.band.place === 2 && rr.band.size === 3, "rerank: projected weekly, place overall (3 of 5) and in the 5-star band (2 of 3)");
+  ok(rr.gap && rr.gap.name === "Above One" && rr.gap.amount === 40000000 && rr.gap.perDay === 10000000 && rr.near.length === 5 && rr.near.find(c => c.mine), "rerank: gap to the next company up, per day left; the companies around you");
+
   // Dec 15 2026: dynamic for every company type - bought stock with no unit in its name
   env.DB._db.prepare("UPDATE company_day SET data = ?, summary = NULL WHERE company_id = 900 AND day = '2026-12-08'").run(JSON.stringify({company: {ID: 900}, company_detailed: {upgrades: {storage_space: 5000}},
     company_stock: {"Teddy Bear": {cost: 300, rrp: 600, price: 550, in_stock: 5000, on_order: 0, sold_amount: 20, sold_worth: 11000}}}));
@@ -453,7 +481,24 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   await post("/api", {s: f1.session, op: "share_add", pid: 333});
   const wv2 = await post("/login", {key: "CCCCCCCCCCCCCCCC"});
   ok((await post("/api", {s: wv2.session, op: "stock", company: 900})).ok, "stock: a shared viewer can read it");
+  ok((await post("/api", {s: wv2.session, op: "rerank", company: 900})).ok, "rerank: a shared viewer can read it");
 }
+
+// Dec 16 2026: a director's unusable key never signs a shared viewer out
+{ env.DB._db.prepare("DELETE FROM kv WHERE k = 'ref:all'").run();
+  env.DB._db.prepare("INSERT OR REPLACE INTO shares (company_id, viewer_pid, owner_pid, created) VALUES (900, 333, 666, ?)").run(Date.now());
+  const vs = (await post("/login", {key: "CCCCCCCCCCCCCCCC"})).session;
+  env.DB._db.prepare("UPDATE users SET key_state = 'none', key_sealed = NULL WHERE pid = 666").run();
+  const r = await post("/api", {s: vs, op: "reference", company: 900});
+  ok(r.status === 409 && r.owner_key && !r.signin, "viewer: the director's missing key gives an error, not a sign-out");
+  ok((await post("/api", {s: vs, op: "me", company: 900})).ok, "viewer: still signed in afterwards");
+  env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run(); }
+
+// Dec 16 2026: the script's download link is on the main page after sign-in, not on the sign-in page
+{ const sp = await (await worker.fetch(new Request("https://hub.test/signin"), env, ctx)).text();
+  ok(!/greasyfork/.test(sp) && !sp.includes("${"), "sign-in page: no download link (signed-in users only)");
+  const ap = await (await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: "tcd_s=" + f1.session}}), env, ctx)).text();
+  ok(ap.includes("https://greasyfork.org/en/scripts/609468") && ap.includes("Install from Greasy Fork") && /function drawOverview\(\)\{app\.append\(scriptStrip\(\)\)/.test(ap), "signed-in page: the script's download link on the main page (Overview)"); }
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
