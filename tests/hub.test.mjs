@@ -41,7 +41,7 @@ const KEYS = {
   DDDDDDDDDDDDDDDD: {pid: 444, name: "Jobless", job: {job: "None", company_id: 0}, level: 1},
   EEEEEEEEEEEEEEEE: {pid: 555, name: "Director5", job: {job: "Director", company_id: 800, company_name: "Late Co", company_type: 37}, level: 3},
 };
-let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce = false;
+let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce = false, failSnapOnce = false;
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
 let stale = false, trainsLeft = 9;
 globalThis.fetch = async url => {
@@ -66,6 +66,21 @@ globalThis.fetch = async url => {
     return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: 7, weekly_income: 512000000 + v, daily_income: 78300000 + v,
       weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1, trains_available: trainsLeft},
       company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50}}, company_stock: {}});
+  }
+  // Dec 17 2026: Torn's daily company snapshot (CSV) - the 230 type-37 companies, the two Hub companies (their daily
+  // income matching what /company/ answers, for the "own check"), and three type-38 companies, one with a quoted name.
+  // The file changes once per report day (days_old), like Torn's.
+  if (u.pathname === "/v2/company/snapshot") {
+    if (failSnapOnce) { failSnapOnce = false; return J({error: {code: 5, error: "Too many requests"}}); }
+    const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5), v = (dn % 100) * 1000;
+    const L = ["id,name,created_at,days_old,image,type,rating,director_id,employees_hired,employees_capacity,daily_income,daily_customers,weekly_income,weekly_customers,applications_allowed"];
+    for (let i = 0; i < fieldSize; i++) L.push([1000 + i, "Co " + i, 1700000000, dn, "", 37, 10 - Math.floor(i / 25), 5000 + i, 8, 8, 100000000, 70, 900000000 - i * 3000000, 500, 1].join(","));
+    L.push([105904, "FAFO LLC", 1600000000, dn, "", 37, 7, 974757, 6, 10, 78300000 + v, 73, 512000000 + v, 480, 0].join(","));
+    L.push([700, "Sentinel Group", 1600000000, dn, "", 37, 7, 222, 6, 10, 78300000 + v, 73, 512000000 + v, 480, 1].join(","));
+    L.push([2001, '"Rock, Paper ""Mines"""', 1650000000, dn, "img.png", 38, 5, 9001, 10, 12, 5000000, 40, 35000000, 280, 1].join(","));
+    L.push([2002, "Deep Dig", 1650000000, dn, "", 38, 9, 9002, 20, 20, 9000000, 60, 63000000, 420, 1].join(","));
+    L.push([2003, "Ore Ok", 1650000000, dn, "", 38, 3, 9003, 4, 10, 1000000, 10, 7000000, 70, 0].join(","));
+    return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
   }
   if (u.pathname === "/v2/company/search") {
     if (failSearchOnce) { failSearchOnce = false; return J({error: {code: 5, error: "Too many requests"}}); }
@@ -97,8 +112,22 @@ const stored = q("SELECT key_sealed FROM users WHERE pid = 974757")[0].key_seale
 ok(stored && !stored.includes("AAAAAAAA"), "key stored sealed, not plain");
 ok(q("SELECT COUNT(*) c FROM company_day")[0].c === 1, "sign-in collects the company at once");
 ok(q("SELECT source FROM company_day")[0].source === "signin", "sign-in day tagged source signin");
-ok(q("SELECT companies, complete FROM field_run")[0].companies === 230, "sign-in collects the field (3 pages, 230 companies)");
-ok(q("SELECT COUNT(*) c FROM field_day")[0].c === 230, "field rows written");
+// Dec 17 2026: the field comes from the hourly company snapshot, not from sign-in
+ok(q("SELECT COUNT(*) c FROM field_run")[0].c === 0 && !calls.some(x => x.startsWith("/v2/company/search")), "sign-in no longer reads the field (no paged search)");
+const at19 = T0 + 20 * 60000;   // 19:00 - an hourly (:00) run
+calls = []; callKeys = []; await worker.scheduled({scheduledTime: at19}, env, ctx); await settle();
+ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1 && callKeys[calls.findIndex(x => x.startsWith("/v2/company/snapshot"))] === "AAAAAAAAAAAAAAAA", "hourly run: ONE snapshot call, with a stored key");
+ok(q("SELECT companies, complete FROM field_run WHERE type = 37")[0].companies === 232 && q("SELECT companies FROM field_run WHERE type = 38")[0].companies === 3, "snapshot saves every type (37: 232, 38: 3), marked complete");
+ok(q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "field rows written for all types");
+const rp = q("SELECT name, rating, weekly_income, daily_income, hired, capacity, director_id, created_at, applications_allowed FROM field_day WHERE company_id = 2001")[0];
+ok(rp.name === 'Rock, Paper "Mines"' && rp.rating === 5 && rp.weekly_income === 35000000 && rp.daily_income === 5000000 && rp.hired === 10 && rp.capacity === 12
+   && rp.director_id === 9001 && rp.created_at === 1650000000 && rp.applications_allowed === 1, "CSV parsed: quoted name with a comma, every column stored");
+const snapLog = () => q("SELECT ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id");
+ok(snapLog().length === 1 && snapLog()[0].ok === 1 && /new file -> day .* 235 companies, 2 types/.test(snapLog()[0].note) && /own check: 1 of 1 Hub companies match/.test(snapLog()[0].note), "snapshot logged: new file, own check matches");
+calls = []; await worker.scheduled({scheduledTime: at19}, env, ctx); await settle();
+ok(snapLog().length === 2 && /^unchanged/.test(snapLog()[1].note) && q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "same file an hour later: logged as unchanged, nothing rewritten");
+calls = []; await worker.scheduled({scheduledTime: T0 + 5 * 60000}, env, ctx); await settle();
+ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot call off the hour (18:45)");
 
 // 2. sessions
 ok((await post("/api", {s: "tcd1.974757.9999999999999.forged", op: "me"})).status === 401, "forged session refused");
@@ -155,7 +184,7 @@ await post("/api", {s: a.session, op: "delete_day", day: y1}); await post("/api"
 const day = await post("/api", {s: b.session, op: "day"});
 ok(day.ok && day.data.company.ID === 700, "day returns the caller's own company only");
 const fld = await post("/api", {s: a.session, op: "field"});
-ok(fld.ok && fld.companies.length === 230 && fld.companies[0].weekly_income >= fld.companies[1].weekly_income, "field shared with same-type players, sorted");
+ok(fld.ok && fld.companies.length === 232 && fld.companies[0].weekly_income >= fld.companies[1].weekly_income, "field shared with same-type players, sorted");
 
 // 5. stars
 const st = await post("/api", {s: a.session, op: "stars"});
@@ -163,14 +192,15 @@ ok(st.ok && st.latest && st.latest.ratings.length >= 2 && st.latest.ratings[0].r
 
 // 6. next day: a dead key is retired, the other director is still collected, the field survives a 429
 const realNow = Date.now; Date.now = () => realNow() + 86400000;
-dead.add("AAAAAAAAAAAAAAAA"); failSearchOnce = true; calls = [];
+dead.add("AAAAAAAAAAAAAAAA"); failSnapOnce = true; calls = [];
 await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(q("SELECT key_state FROM users WHERE pid = 974757")[0].key_state === "bad", "refused key marked bad");
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 2, "other company still collected next day");
 ok(["timer", "retry"].includes(q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source), "timed run tags its day timer/retry");
-ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 1, "field not marked complete after a 429");
-await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
-ok(q("SELECT COUNT(*) c FROM field_run WHERE complete = 1")[0].c === 2, "retry run completes the field");
+await worker.scheduled({scheduledTime: Date.now() + 20 * 60000}, env, ctx); await settle();   // 19:00 next day, Torn answers 429
+ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 1 && /fail: Torn 5/.test(snapLog().pop().note), "snapshot not saved after a 429 (logged as failed)");
+await worker.scheduled({scheduledTime: Date.now() + 80 * 60000}, env, ctx); await settle();   // 20:00
+ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 2 && /new file/.test(snapLog().pop().note), "next hour saves the new day's file");
 const me2 = await post("/api", {s: a.session, op: "me"});
 ok(me2.me.key.state === "bad", "player is told their key stopped working");
 ok(me2.warning && me2.warning.kind === "key", "collection warning: key refused");
@@ -184,7 +214,7 @@ const kept700 = q("SELECT data, source, staff_at, trains_left FROM company_day W
 ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the staff update sits beside it");
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
 const dsum = await post("/api", {s: b.session, op: "data"});
-ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 230, "data: stored days + shared field summary");
+ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 232, "data: stored days + shared field summary");
 await post("/api", {s: b.session, op: "delete_day", day: dsum.days[1].day});
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 1, "delete_day removes one day");
 ok((await post("/api", {s: b.session, op: "logout_delete"})).status === 400, "logout_delete needs DELETE typed");

@@ -40,3 +40,5 @@ jobs:
           echo "STATUS field captures:"; q "SELECT type, day, companies, complete FROM field_run ORDER BY day DESC LIMIT 10"
           echo "STATUS field rows:";     q "SELECT day, COUNT(*) AS rows_stored, SUM(rating IS NOT NULL) AS with_rating, SUM(weekly_income > 0) AS with_income, COUNT(DISTINCT rating) AS ratings_seen FROM field_day GROUP BY day ORDER BY day DESC LIMIT 5"
           echo "STATUS timed runs:";     q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log ORDER BY id DESC LIMIT 6"
+          # Dec 17 2026: the hourly company snapshot (counts and timings only)
+          echo "STATUS snapshot checks:"; q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id DESC LIMIT 8"

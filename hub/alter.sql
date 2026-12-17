@@ -10,3 +10,6 @@ ALTER TABLE company_day ADD COLUMN staff TEXT;
 ALTER TABLE company_day ADD COLUMN staff_at INTEGER;
 ALTER TABLE company_day ADD COLUMN trains_left INTEGER;
 ALTER TABLE company_day ADD COLUMN summary TEXT;
+ALTER TABLE field_day ADD COLUMN director_id INTEGER;
+ALTER TABLE field_day ADD COLUMN created_at INTEGER;
+ALTER TABLE field_day ADD COLUMN applications_allowed INTEGER;

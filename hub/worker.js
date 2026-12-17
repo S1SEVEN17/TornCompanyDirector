@@ -80,8 +80,10 @@ const REPORT_HOUR = 18;           // Torn's daily company report (TCT = UTC)
 // add a manual 'Update HUB' button with an alert that it failed to pull todays data.")
 const WINDOW_START_MIN = 5;       // first daily read: 18:05
 const WINDOW_LAST_HOUR = 19;      // last timed daily read: 19:00 - after it a missing day is reported (warning)
-const FIELD_FROM_MIN = 30;        // the field (every company of a type) is read from 18:30, once Torn has usually
-                                  // processed every company - read earlier, part of it would still be yesterday's
+const FIELD_FROM_MIN = 30;        // RETIRED Dec 17 2026 with pullField (the hourly snapshot replaced it). Was: the field
+                                  // (every company of a type) is read from 18:30, once Torn has usually processed
+                                  // every company - read earlier, part of it would still be yesterday's
+const SNAP_CHUNK = 500;           // company rows per database statement when a new snapshot is saved
 // STAFF UPDATES (user, Dec 7 2026, trains: "Start at 18:05 and end when there are no trains remaining, every 15
 // minutes." / "Continue polling if all trains haven't been used. Only when 0 trains remain should the updates stop.")
 const STAFF_GAP_MS = 15 * 60 * 1000 - 60 * 1000;
@@ -629,6 +631,8 @@ async function pullCompany(env, u, source) {
   return "done";
 }
 
+// RETIRED Dec 17 2026 - no longer called. The hourly company snapshot (pullSnapshot, below) replaced it: user, Dec 17
+// 2026, "Yes, replace the paged search". Kept so the old way can be brought back if Torn's snapshot ever stops.
 // The whole field of one company type for today's report day, read with one player's key.
 // Torn v2: company/search?filters=type:Equal:<type>&limit=100&offset=N (the same request the Company Console's
 // "Load rankings" makes). Rows are written page by page; the run is marked complete only after the last page, and
@@ -680,11 +684,10 @@ async function pullField(env, type, users) {
   return "fail: " + lastErr;
 }
 
-// everything one player's sign-in / Update HUB can fill in for today (the field only from 18:30, see FIELD_FROM_MIN)
+// everything one player's sign-in / Update HUB can fill in for today. Dec 17 2026: the field (company list) is no
+// longer read here - it comes from the hourly snapshot (pullSnapshot) - so `field` is always "hourly".
 async function collectFor(env, u, source) {
-  const out = {company: await pullCompany(env, u, source), field: "skip"};
-  if (u.company_type && fieldReady()) out.field = await pullField(env, u.company_type, [u]);
-  return out;
+  return {company: await pullCompany(env, u, source), field: "hourly"};
 }
 function fieldReady(now) {
   const d = new Date(now || Date.now());
@@ -736,6 +739,107 @@ async function runStaff(env) {
   if (done || bad) await log(env, "staff", bad === 0, `day ${day} | staff updates: ${done} read, ${bad} failed`);
 }
 
+// HOURLY COMPANY SNAPSHOT - user, Dec 17 2026: "Run this command hourly and always save the result. Even if there's
+// no change, an hourly call costs almost nothing and can keep the HUB relatively up to date for ranking/etc."
+// The user's choices (Dec 17 2026): save the companies only when the file has changed, but log every call; keep ALL
+// 39 company types; the snapshot REPLACES the paged company search (pullField) for Rankings, star bands and the
+// re-rank forecast. The Hub is on Cloudflare Workers Paid.
+// Torn v2 company/snapshot (public key level, standalone selection): ONE call returns a CSV of every company of every
+// type - columns id, name, created_at, days_old, image, type, rating, director_id, employees_hired,
+// employees_capacity, daily_income, daily_customers, weekly_income, weekly_customers, applications_allowed.
+// Measured Dec 17 2026: 15,564 companies, 1.6 MB, ~0.3 s; two reads 46 s apart were byte-identical (Torn builds it
+// once a day); the file read at 07:16 TCT held companies created up to 20:18 TCT the evening before, i.e. it is built
+// some time after the 18:00 report.
+// WHICH DAY a new file belongs to: the report day at the moment it is first seen (hubDay()). A file built after the
+// 18:00 report is first seen within the hour, so it lands on that report's day; an unchanged file is never saved
+// again, so yesterday's file can't be written under today's day. The log line checks this: for every Hub company in
+// the file whose own day is stored, the snapshot's daily income should equal the stored one ("own check").
+// Saved as: field_day rows (one per company; director_id / created_at / applications_allowed too) + field_run per
+// type (complete = 1, so every Rankings / stars / rerank read works as before). image and days_old are not kept
+// (a picture link; days_old follows from created_at). kv 'snap:hash' = the last saved file's SHA-256.
+function parseCsv(text) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; continue; }
+    if (c === '"') q = true;
+    else if (c === ",") { row.push(f); f = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(f); f = ""; if (row.length > 1 || row[0] !== "") rows.push(row); row = []; }
+    else f += c;
+  }
+  if (f !== "" || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+async function pullSnapshot(env) {
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
+  let lastErr = "no usable key";
+  for (const u of users) {
+    let key; try { key = await openKey(env, u.key_sealed); } catch (e) { continue; }
+    let text;
+    try {
+      // [Torn API call - TornCompanyDirector] v2 company/snapshot - the daily CSV of every company (hourly check)
+      const r = await fetch(`https://api.torn.com/v2/company/snapshot?comment=${API_COMMENT}&key=${encodeURIComponent(key)}`, {headers: {"User-Agent": "tcd-hub"}});
+      text = await r.text();
+      if (text.trimStart().startsWith("{")) {   // Torn answers errors as JSON
+        let d; try { d = JSON.parse(text); } catch (e) { throw new Error("Torn answered with something unreadable (" + r.status + ")"); }
+        if (d && d.error) { const e = new Error(d.error.error || "Torn error " + d.error.code); e.code = Number(d.error.code); throw e; }
+        throw new Error("Torn answered without a CSV (" + r.status + ")");
+      }
+      if (!r.ok) throw new Error("Torn answered " + r.status);
+    } catch (e) {
+      lastErr = e.code ? "Torn " + e.code : e.message;
+      if (await keyFailed(env, u, e)) continue;          // that key is out - try the next player's
+      break;                                            // anything else (too many requests, Torn down): next hour
+    }
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text)))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const prev = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'snap:hash'").first();
+    if (prev && prev.v === hash) {
+      const since = new Date(prev.at).toISOString().slice(0, 16).replace("T", " ");
+      await log(env, "snapshot", true, `unchanged (file saved ${since} TCT) | ${text.length.toLocaleString("en-US")} bytes`);
+      return "unchanged";
+    }
+    const rows = parseCsv(text), head = rows.shift() || [], col = {};
+    head.forEach((h, i) => { col[h.trim()] = i; });
+    const need = ["id", "type", "rating", "daily_income", "weekly_income"];
+    if (need.some(n => col[n] === undefined)) { await log(env, "snapshot", false, "fail: the CSV is missing columns (" + head.join(",").slice(0, 200) + ")"); return "fail: columns"; }
+    const g = (r, n) => (col[n] === undefined ? null : r[col[n]]);
+    const list = rows.filter(r => num(g(r, "id")) && num(g(r, "type"))).map(r => [num(g(r, "type")), num(g(r, "id")), String(g(r, "name") || ""),
+      num(g(r, "rating")), num(g(r, "weekly_income")), num(g(r, "daily_income")), num(g(r, "weekly_customers")), num(g(r, "daily_customers")),
+      num(g(r, "employees_hired")), num(g(r, "employees_capacity")), num(g(r, "director_id")), num(g(r, "created_at")), num(g(r, "applications_allowed"))]);
+    if (!list.length) { await log(env, "snapshot", false, "fail: the CSV had no companies"); return "fail: empty"; }
+    const day = hubDay(), now = Date.now(), perType = {};
+    list.forEach(c => { perType[c[0]] = (perType[c[0]] || 0) + 1; });
+    // one statement per SNAP_CHUNK companies: the rows go in as one JSON parameter (D1 allows 100 bound values per
+    // statement, so a plain multi-row INSERT would need thousands of statements)
+    const ins = `INSERT INTO field_day (type, day, company_id, name, rating, weekly_income, daily_income, weekly_customers, daily_customers,
+        hired, capacity, director_id, created_at, applications_allowed)
+      SELECT json_extract(value, '$[0]'), ?, json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'),
+        json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'),
+        json_extract(value, '$[8]'), json_extract(value, '$[9]'), json_extract(value, '$[10]'), json_extract(value, '$[11]'), json_extract(value, '$[12]')
+      FROM json_each(?) WHERE true
+      ON CONFLICT(type, day, company_id) DO UPDATE SET name = excluded.name, rating = excluded.rating, weekly_income = excluded.weekly_income,
+        daily_income = excluded.daily_income, weekly_customers = excluded.weekly_customers, daily_customers = excluded.daily_customers,
+        hired = excluded.hired, capacity = excluded.capacity, director_id = excluded.director_id, created_at = excluded.created_at,
+        applications_allowed = excluded.applications_allowed`;
+    const st = [];
+    for (let i = 0; i < list.length; i += SNAP_CHUNK) st.push(env.DB.prepare(ins).bind(day, JSON.stringify(list.slice(i, i + SNAP_CHUNK))));
+    const runSt = env.DB.prepare(`INSERT INTO field_run (type, day, captured, companies, complete, by_pid) VALUES (?, ?, ?, ?, 1, ?)
+        ON CONFLICT(type, day) DO UPDATE SET captured = excluded.captured, companies = excluded.companies, complete = 1, by_pid = excluded.by_pid`);
+    Object.keys(perType).forEach(t => st.push(runSt.bind(Number(t), day, now, perType[t], u.pid)));
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('snap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
+    await env.DB.batch(st);
+    // own check: the Hub's own stored days for this report day against the snapshot's daily income
+    const mine = (await env.DB.prepare("SELECT company_id, daily_income FROM company_day WHERE day = ? AND daily_income IS NOT NULL").bind(day).all()).results || [];
+    const byId = new Map(list.map(c => [c[1], c[5]]));
+    const inFile = mine.filter(m => byId.has(m.company_id)), same = inFile.filter(m => byId.get(m.company_id) === m.daily_income).length;
+    await log(env, "snapshot", true, `new file -> day ${day} | ${list.length.toLocaleString("en-US")} companies, ${Object.keys(perType).length} types, `
+      + `${text.length.toLocaleString("en-US")} bytes | own check: ${inFile.length ? same + " of " + inFile.length + " Hub companies match their stored daily income" : "no Hub company stored for this day yet"}`);
+    return "saved " + list.length;
+  }
+  await log(env, "snapshot", false, "fail: " + lastErr);
+  return "fail: " + lastErr;
+}
+
 // THE DAILY READ (18:05-19:00 TCT every 5 minutes, see wrangler.toml). Does only what today's report day is still
 // missing, so the runs after a company's day is stored cost nothing for it.
 async function runDaily(env) {
@@ -756,17 +860,14 @@ async function runDaily(env) {
     else if (r === "notyet") { notyet++; await sleep(TORN_GAP_MS); }
     else if (r.startsWith("fail")) bad++;
   }
-  // the field of every company type that has at least one signed-in player
-  const byType = {};
-  users.forEach(u => { if (u.company_type) (byType[u.company_type] = byType[u.company_type] || []).push(u); });
-  const fields = [];
-  if (fieldReady()) for (const t of Object.keys(byType)) fields.push(`${t}: ${await pullField(env, Number(t), byType[t])}`);
+  // Dec 17 2026: the field of each company type is no longer read here - the hourly snapshot (pullSnapshot) saves
+  // every type's company list from one Torn call.
   // housekeeping: the run log keeps 60 days
   await env.DB.prepare("DELETE FROM run_log WHERE at < ?").bind(Date.now() - 60 * 864e5).run();
-  // nothing new this run (every company already stored, fields done): no log line, so the 5-minute runs don't flood it
-  if (!done && !bad && !notyet && !fields.some(f => !f.endsWith(": have"))) return "nothing to do";
-  const note = `day ${hubDay()} | companies: ${done} read, ${have} already had, ${notyet} not processed by Torn yet, ${bad} failed | fields: ${fields.join("; ") || "from 18:30"}`;
-  await log(env, "daily", bad === 0 && !fields.some(f => f.includes("fail")), note);
+  // nothing new this run (every company already stored): no log line, so the 5-minute runs don't flood it
+  if (!done && !bad && !notyet) return "nothing to do";
+  const note = `day ${hubDay()} | companies: ${done} read, ${have} already had, ${notyet} not processed by Torn yet, ${bad} failed`;
+  await log(env, "daily", bad === 0, note);
   return note;
 }
 
@@ -861,7 +962,7 @@ async function doApi(env, ctx, req) {
       // Dec 14 2026: the companies shared with this player, and (with `company`) the shared company being read
       shared: await sharedWith(env, pid), viewing,
       today_staff_at: today ? today.staff_at || null : null, today_trains_left: today ? today.trains_left : null,
-      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains"});
+      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains; company list hourly"});
   }
 
   if (op === "pull") {
@@ -1634,7 +1735,7 @@ function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.com
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
-app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left."));
+app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left. The list of all companies (Rankings) is checked hourly."));
 if((V||m.director)&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
 pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
@@ -1768,32 +1869,6 @@ setTimeout(()=>{location.href="/"},1200)}}
 catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});
 </script></body></html>`;
 
-// ---------- TEMPORARY: company snapshot check (Dec 17 2026) ----------
-// User (Dec 17 2026): "Run 2 instances of the command and compare them too eachother. Companies are changing every
-// second in the game ... Space this out so there's for sure a change recorded, if any. 30-60 seconds should work fine."
-// Used ONLY by the "Snapshot check" GitHub Action (.github/workflows/snapcheck.yml), which sends the TCD_SECRET as a
-// bearer token. One Torn call per request with one stored director key; the CSV is passed straight back (it holds no
-// key - only Torn's public company list). The key itself never leaves the Hub. Remove this route (and the workflow)
-// once the check is done.
-async function diagSnapshot(env, req) {
-  const want = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("Bearer " + env.TCD_SECRET)));
-  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(req.headers.get("Authorization") || "")));
-  let diff = 0; for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i];
-  if (diff) return fail("Not found.", 404);
-  const u = await env.DB.prepare("SELECT key_sealed FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC LIMIT 1").first();
-  if (!u) return fail("No usable director key.", 503);
-  const key = await openKey(env, u.key_sealed);
-  const t0 = Date.now();
-  // [Torn API call - TornCompanyDirector] v2 company/snapshot: Torn's daily CSV of all companies (public key level)
-  const r = await fetch(`https://api.torn.com/v2/company/snapshot?comment=${API_COMMENT}&key=${encodeURIComponent(key)}`, {headers: {"User-Agent": "tcd-hub"}});
-  const h = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
-    "X-Torn-Status": String(r.status), "X-Torn-Ms": String(Date.now() - t0)};
-  for (const n of ["content-type", "content-length", "date", "last-modified", "etag", "cache-control", "age", "expires", "cf-cache-status", "content-disposition"]) {
-    const v = r.headers.get(n); if (v) h["X-Torn-" + n] = v;
-  }
-  return new Response(r.body, {status: 200, headers: h});
-}
-
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1804,7 +1879,6 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
-      if (url.pathname === "/diag/company-snapshot" && req.method === "GET") return await diagSnapshot(env, req);   // TEMPORARY - see diagSnapshot
       if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       if (url.pathname === "/" && req.method === "GET") {
         // the account page for a signed-in player; anyone else goes to the sign-in page
@@ -1819,8 +1893,9 @@ export default {
       return fail("Something went wrong on the Hub.", 500);
     }
   },
-  // Dec 7 2026: 18:05-18:55 every 5 minutes + every 15 minutes the rest of the day (wrangler.toml).
-  //   18:05-19:00 -> the daily read (19:00 is its last try);  every run -> staff updates that are due.
+  // Dec 7 2026: 18:05-18:55 every 5 minutes + every 15 minutes the rest of the day (wrangler.toml); Dec 17 2026: + 18:00.
+  //   18:05-19:00 -> the daily read (19:00 is its last try);  every run -> staff updates that are due;
+  //   every :00 (hourly) -> the company snapshot.
   async scheduled(event, env, ctx) {
     if (!env.DB || !env.TCD_SECRET) return;
     const t = new Date(event && event.scheduledTime ? event.scheduledTime : Date.now());
@@ -1829,6 +1904,8 @@ export default {
     ctx.waitUntil((async () => {
       if (daily) await runDaily(env).catch(e => log(env, "daily", false, "crashed: " + (e && e.message)));
       await runStaff(env).catch(e => log(env, "staff", false, "crashed: " + (e && e.message)));
+      // Dec 17 2026: every hour on the hour - Torn's company snapshot (pullSnapshot); last, so it never delays the above
+      if (m === 0) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
     })());
   },
 };
