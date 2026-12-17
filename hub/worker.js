@@ -1768,6 +1768,32 @@ setTimeout(()=>{location.href="/"},1200)}}
 catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});
 </script></body></html>`;
 
+// ---------- TEMPORARY: company snapshot check (Dec 17 2026) ----------
+// User (Dec 17 2026): "Run 2 instances of the command and compare them too eachother. Companies are changing every
+// second in the game ... Space this out so there's for sure a change recorded, if any. 30-60 seconds should work fine."
+// Used ONLY by the "Snapshot check" GitHub Action (.github/workflows/snapcheck.yml), which sends the TCD_SECRET as a
+// bearer token. One Torn call per request with one stored director key; the CSV is passed straight back (it holds no
+// key - only Torn's public company list). The key itself never leaves the Hub. Remove this route (and the workflow)
+// once the check is done.
+async function diagSnapshot(env, req) {
+  const want = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("Bearer " + env.TCD_SECRET)));
+  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(req.headers.get("Authorization") || "")));
+  let diff = 0; for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i];
+  if (diff) return fail("Not found.", 404);
+  const u = await env.DB.prepare("SELECT key_sealed FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC LIMIT 1").first();
+  if (!u) return fail("No usable director key.", 503);
+  const key = await openKey(env, u.key_sealed);
+  const t0 = Date.now();
+  // [Torn API call - TornCompanyDirector] v2 company/snapshot: Torn's daily CSV of all companies (public key level)
+  const r = await fetch(`https://api.torn.com/v2/company/snapshot?comment=${API_COMMENT}&key=${encodeURIComponent(key)}`, {headers: {"User-Agent": "tcd-hub"}});
+  const h = {"Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+    "X-Torn-Status": String(r.status), "X-Torn-Ms": String(Date.now() - t0)};
+  for (const n of ["content-type", "content-length", "date", "last-modified", "etag", "cache-control", "age", "expires", "cf-cache-status", "content-disposition"]) {
+    const v = r.headers.get(n); if (v) h["X-Torn-" + n] = v;
+  }
+  return new Response(r.body, {status: 200, headers: h});
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1778,6 +1804,7 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
+      if (url.pathname === "/diag/company-snapshot" && req.method === "GET") return await diagSnapshot(env, req);   // TEMPORARY - see diagSnapshot
       if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       if (url.pathname === "/" && req.method === "GET") {
         // the account page for a signed-in player; anyone else goes to the sign-in page
