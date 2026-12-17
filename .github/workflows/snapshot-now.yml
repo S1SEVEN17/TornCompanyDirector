@@ -1,0 +1,27 @@
+# Snapshot now (Actions -> Snapshot now -> Run workflow): runs the Hub's hourly company snapshot immediately.
+# User, Dec 17 2026: "Trigger the hourly run manually."
+# The Hub makes the Torn call with a stored director key (the key never leaves the Hub); this job sends the TCD_SECRET
+# repository secret to prove it may ask, and prints only the outcome line (counts) - this is a public repository.
+name: Snapshot now
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the hourly snapshot now
+        env:
+          TCD_SECRET: ${{ secrets.TCD_SECRET }}
+        run: |
+          set -euo pipefail
+          out=$(curl -sS --max-time 300 -X POST -H "Authorization: Bearer ${TCD_SECRET}" "https://tcd-hub.heartbreakers.workers.dev/run/snapshot")
+          echo "$out" | python3 -c "import json,sys
+          d = json.load(sys.stdin)
+          print('Result:', d.get('result') or d.get('error'))
+          print('Log:   ', d.get('log'))
+          sys.exit(0 if d.get('ok') else 1)"

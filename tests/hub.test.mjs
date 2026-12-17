@@ -126,6 +126,10 @@ const snapLog = () => q("SELECT ok, note FROM run_log WHERE kind = 'snapshot' OR
 ok(snapLog().length === 1 && snapLog()[0].ok === 1 && /new file -> day .* 235 companies, 2 types/.test(snapLog()[0].note) && /own check: 1 of 1 Hub companies match/.test(snapLog()[0].note), "snapshot logged: new file, own check matches");
 calls = []; await worker.scheduled({scheduledTime: at19}, env, ctx); await settle();
 ok(snapLog().length === 2 && /^unchanged/.test(snapLog()[1].note) && q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "same file an hour later: logged as unchanged, nothing rewritten");
+const runNow = auth => worker.fetch(new Request("https://hub.test/run/snapshot", {method: "POST", headers: auth ? {Authorization: auth} : {}}), env, ctx);
+ok((await runNow()).status === 404 && (await runNow("Bearer wrong")).status === 404, "manual run: refused without the secret");
+const rn = await (await runNow("Bearer " + env.TCD_SECRET)).json();
+ok(rn.ok && rn.result === "unchanged" && /^unchanged/.test(rn.log) && !JSON.stringify(rn).includes("AAAAAAAA"), "manual run with the secret: runs the snapshot, answers the outcome only");
 calls = []; await worker.scheduled({scheduledTime: T0 + 5 * 60000}, env, ctx); await settle();
 ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot call off the hour (18:45)");
 

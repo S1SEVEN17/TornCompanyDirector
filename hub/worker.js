@@ -1869,6 +1869,20 @@ setTimeout(()=>{location.href="/"},1200)}}
 catch(x){show("Couldn't reach the Hub - try again.",false)}b.disabled=false});
 </script></body></html>`;
 
+// MANUAL HOURLY RUN - user, Dec 17 2026: "Trigger the hourly run manually." POST /run/snapshot runs pullSnapshot
+// now, exactly as the :00 timer does (same key choice, same log line). Only the "Snapshot now" GitHub Action calls
+// it: it sends the TCD_SECRET repository secret as a bearer token (compared as SHA-256 digests). Anyone else gets
+// "Not found". The answer holds only the run's outcome line - never a key.
+async function runSnapshotNow(env, req) {
+  const want = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("Bearer " + env.TCD_SECRET)));
+  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(req.headers.get("Authorization") || "")));
+  let diff = 0; for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i];
+  if (diff) return fail("Not found.", 404);
+  const result = await pullSnapshot(env);
+  const last = await env.DB.prepare("SELECT note FROM run_log WHERE kind = 'snapshot' ORDER BY id DESC LIMIT 1").first();
+  return json({ok: !String(result).startsWith("fail"), result, log: last ? last.note : null});
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1879,6 +1893,7 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
+      if (url.pathname === "/run/snapshot" && req.method === "POST") return await runSnapshotNow(env, req);   // manual hourly run (Snapshot now action)
       if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       if (url.pathname === "/" && req.method === "GET") {
         // the account page for a signed-in player; anyone else goes to the sign-in page
