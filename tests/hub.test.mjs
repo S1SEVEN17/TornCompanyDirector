@@ -132,6 +132,9 @@ const rn = await (await runNow("Bearer " + env.TCD_SECRET)).json();
 ok(rn.ok && rn.result === "unchanged" && /^unchanged/.test(rn.log) && !JSON.stringify(rn).includes("AAAAAAAA"), "manual run with the secret: runs the snapshot, answers the outcome only");
 calls = []; await worker.scheduled({scheduledTime: T0 + 5 * 60000}, env, ctx); await settle();
 ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot call off the hour (18:45)");
+calls = []; await worker.scheduled({scheduledTime: T0 - 10 * 60000}, env, ctx); await settle();
+ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1, "snapshot also checked at :30 (every 30 minutes)");
+ok(/newest company created 2023-11-14 22:13 TCT/.test(snapLog()[0].note), "new-file line gives the newest company's creation time");
 
 // 2. sessions
 ok((await post("/api", {s: "tcd1.974757.9999999999999.forged", op: "me"})).status === 401, "forged session refused");

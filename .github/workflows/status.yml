@@ -42,3 +42,9 @@ jobs:
           echo "STATUS timed runs:";     q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log ORDER BY id DESC LIMIT 6"
           # Dec 17 2026: the hourly company snapshot (counts and timings only)
           echo "STATUS snapshot checks:"; q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id DESC LIMIT 8"
+          # Dec 17 2026, the build-time watch: every NEW snapshot file (when first seen + newest company inside it),
+          # the failed checks, and the daily reads (when Torn had processed the Hub's companies) to compare against
+          echo "STATUS snapshot new files:";  q "SELECT datetime(at/1000,'unixepoch') AS seen_tct, note FROM run_log WHERE kind = 'snapshot' AND note LIKE 'new file%' ORDER BY id DESC LIMIT 21"
+          echo "STATUS snapshot failures:";   q "SELECT datetime(at/1000,'unixepoch') AS at_tct, note FROM run_log WHERE kind = 'snapshot' AND ok = 0 ORDER BY id DESC LIMIT 10"
+          echo "STATUS snapshot checks/day:"; q "SELECT date(at/1000,'unixepoch') AS day, COUNT(*) AS checks, SUM(note LIKE 'new file%') AS new_files, SUM(ok = 0) AS failed FROM run_log WHERE kind = 'snapshot' GROUP BY 1 ORDER BY 1 DESC LIMIT 21"
+          echo "STATUS daily reads:";         q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 21"

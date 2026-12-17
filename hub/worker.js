@@ -832,7 +832,11 @@ async function pullSnapshot(env) {
     const mine = (await env.DB.prepare("SELECT company_id, daily_income FROM company_day WHERE day = ? AND daily_income IS NOT NULL").bind(day).all()).results || [];
     const byId = new Map(list.map(c => [c[1], c[5]]));
     const inFile = mine.filter(m => byId.has(m.company_id)), same = inFile.filter(m => byId.get(m.company_id) === m.daily_income).length;
-    await log(env, "snapshot", true, `new file -> day ${day} | ${list.length.toLocaleString("en-US")} companies, ${Object.keys(perType).length} types, `
+    // the newest company's created_at: the file was built after that moment - with the time this new file was first
+    // seen (the log line's own time) it brackets when Torn built it (Dec 17 2026, for the build-time watch)
+    const newest = list.reduce((m, c) => Math.max(m, c[11] || 0), 0);
+    const newestAt = newest ? new Date(newest * 1000).toISOString().slice(0, 16).replace("T", " ") + " TCT" : "unknown";
+    await log(env, "snapshot", true, `new file -> day ${day} | ${list.length.toLocaleString("en-US")} companies, ${Object.keys(perType).length} types, newest company created ${newestAt}, `
       + `${text.length.toLocaleString("en-US")} bytes | own check: ${inFile.length ? same + " of " + inFile.length + " Hub companies match their stored daily income" : "no Hub company stored for this day yet"}`);
     return "saved " + list.length;
   }
@@ -962,7 +966,7 @@ async function doApi(env, ctx, req) {
       // Dec 14 2026: the companies shared with this player, and (with `company`) the shared company being read
       shared: await sharedWith(env, pid), viewing,
       today_staff_at: today ? today.staff_at || null : null, today_trains_left: today ? today.trains_left : null,
-      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains; company list hourly"});
+      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains; company list every 30 minutes"});
   }
 
   if (op === "pull") {
@@ -1735,7 +1739,7 @@ function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.com
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
-app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left. The list of all companies (Rankings) is checked hourly."));
+app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left. The list of all companies (Rankings) is checked every 30 minutes."));
 if((V||m.director)&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
 pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
@@ -1910,7 +1914,7 @@ export default {
   },
   // Dec 7 2026: 18:05-18:55 every 5 minutes + every 15 minutes the rest of the day (wrangler.toml); Dec 17 2026: + 18:00.
   //   18:05-19:00 -> the daily read (19:00 is its last try);  every run -> staff updates that are due;
-  //   every :00 (hourly) -> the company snapshot.
+  //   every :00 and :30 -> the company snapshot (Dec 17 2026, every 30 minutes while its build time is watched).
   async scheduled(event, env, ctx) {
     if (!env.DB || !env.TCD_SECRET) return;
     const t = new Date(event && event.scheduledTime ? event.scheduledTime : Date.now());
@@ -1919,8 +1923,11 @@ export default {
     ctx.waitUntil((async () => {
       if (daily) await runDaily(env).catch(e => log(env, "daily", false, "crashed: " + (e && e.message)));
       await runStaff(env).catch(e => log(env, "staff", false, "crashed: " + (e && e.message)));
-      // Dec 17 2026: every hour on the hour - Torn's company snapshot (pullSnapshot); last, so it never delays the above
-      if (m === 0) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
+      // Dec 17 2026: Torn's company snapshot (pullSnapshot); last, so it never delays the above. First hourly; then the
+      // user: "Watch the logs and report back to me when a determination exists on if data stops updating, and if that
+      // time changes at all each day, and why. Until then, request every 30 minutes, not hourly." -> every :00 and :30.
+      // (Back to hourly = drop "|| m === 30" once that is settled.)
+      if (m === 0 || m === 30) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
     })());
   },
 };
