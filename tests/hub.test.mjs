@@ -380,6 +380,10 @@ const u2 = await post("/api", {s: f1.session, op: "pull"});
 ok(u2.ok && u2.result.company === "done" && rows900().length === 3 && rows900()[2].source === "pull" && (await post("/api", {s: f1.session, op: "me"})).warning === null, "Update HUB after Torn processed: stored (Update HUB), warning gone");
 // 7h. Dec 11 2026: the Hub page's overview - summaries, employees, collection log
 const ov = await post("/api", {s: f1.session, op: "overview"});
+// Dec 17 2026: the Employees tab's Suggested roster (assignment) needs the company type and each employee's working-stats part
+ok(ov.type === 37 && "ws" in ov.employees[0], "overview: company type + working-stats effectiveness for the Suggested roster");
+ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") && homeT.includes("Math.floor(Math.min(45,(45/req)*stat)+Math.max(0,5*(Math.log(stat/req)/Math.log(2))))")
+   && homeT.includes('api("settings_put",{data,updated:Date.now()})') && homeT.includes("asViewer()"), "page: Suggested roster with the script's equation + solver; saves to synced settings, viewers never save");
 ok(ov.ok && ov.days.length === 3 && ov.days[0].income != null && ov.days[0].profit === ov.days[0].income && ov.more === 0, "overview: a summary per stored day (no wages/ads in the fake -> profit = income)");
 ok(ov.employees.length === 1 && ov.employees[0].name === "Harlan" && ov.latest && ov.latest.day === rows900()[2].day && ov.latest.staff_from === "record", "overview: employees from the newest collected record (no staff update on it yet)");
 ok(ov.log.some(x => x.kind === "daily" && x.ok === 1) && ov.log.some(x => x.kind === "daily" && x.ok === 0 && /processed/.test(x.note)) && ov.log.some(x => x.kind === "staff" && /0 trains left/.test(x.note)), "overview: collection log has stored / not processed / staff entries");

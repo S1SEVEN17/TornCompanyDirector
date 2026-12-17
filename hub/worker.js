@@ -1260,11 +1260,14 @@ async function doApi(env, ctx, req) {
       const em = (st && st.company_employees) || (d && d.company_employees) || {};
       employees = Object.keys(em).map(id => { const e = em[id] || {}, ef = e.effectiveness || {};
         return {id, name: e.name || id, position: e.position || "", eff: num(ef.total), wage: num(e.wage), man: num(e.manual_labor), int: num(e.intelligence), end: num(e.endurance),
-          days: num(e.days_in_company), addiction: num(ef.addiction), inactivity: num(ef.inactivity), settled: num(ef.settled_in)}; });
+          days: num(e.days_in_company), addiction: num(ef.addiction), inactivity: num(ef.inactivity), settled: num(ef.settled_in),
+          ws: num(ef.working_stats)}; });   // ws (Dec 17 2026): the Employees tab's Suggested roster needs it (effInPos)
       latest = {day: lr.day, captured: lr.captured, staff_at: lr.staff_at || null, trains_left: lr.trains_left, staff_from: st ? "staff" : "record"};
     }
     const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
-    return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0});
+    // type (Dec 17 2026): the company type, so the Hub page's Suggested roster finds its position requirements
+    return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0,
+      type: u.company_type || null});
   }
 
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
@@ -1467,7 +1470,7 @@ main{max-width:1080px}
 .strip select{background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;min-height:38px}
 .tag.am{background:#3a2a10;color:#f0c060;margin-left:0}
 .cols{display:grid;gap:14px}
-@media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}}
+@media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}.cols.c2r{grid-template-columns:minmax(0,1fr) minmax(0,1.6fr)}}
 .cols h2:first-child{margin-top:0}
 .rows{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;overflow:hidden}
 .row{display:flex;align-items:center;gap:10px;padding:8px 12px}.row+.row{border-top:1px solid #2a2a31}
@@ -1487,7 +1490,19 @@ main{max-width:1080px}
 .warn.am{background:#2a2414;border-color:#f0a020}.warn.am b{color:#f0c060}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#a6a6b0;margin-top:6px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 .narrowcol{max-width:600px}
-@media(max-width:600px){.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.hide-s{display:none}.show-s{display:inline}.tw td,.tw th{padding:7px 6px}.tabs a{padding:9px 5px;font-size:12px}}
+.seg{display:inline-flex;border:1px solid #34343c;border-radius:8px;overflow:hidden;max-width:100%}
+.seg button{min-height:38px;border:0;border-radius:0;background:transparent;color:#c8c8d0;padding:0 14px;font-size:13px}
+.seg button+button{border-left:1px solid #34343c}.seg button.on{background:#f0a020;color:#141418}
+.tw select{background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:7px;padding:5px 6px;font:inherit;font-size:12.5px;max-width:200px}
+.tw select.mv{border-color:#f0a020}
+.tw input.slot{width:68px;height:34px;padding:0 8px;font-size:14px;text-align:right}
+.tw td .sub{display:block;font-size:10.5px;color:#a6a6b0;white-space:normal}
+.tw td.l{text-align:left;white-space:normal}
+.tw th.l{text-align:left}.tw td .sub.show-s{display:none}
+.tw td .ord{min-height:30px;width:30px;padding:0;margin-right:3px;font-size:12px}
+.asbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.asbtns button{min-height:40px}
+.chg{display:inline-block;margin-right:12px}
+@media(max-width:600px){.tw td .sub.show-s{display:block}.seg button{padding:0 10px}.tw select{max-width:170px}.g4{grid-template-columns:repeat(2,minmax(0,1fr))}.hide-s{display:none}.show-s{display:inline}.tw td,.tw th{padding:7px 6px}.tabs a{padding:9px 5px;font-size:12px}}
 `;
 const ACCOUNT_PAGE = PAGE_HEAD("Torn Company Director Hub") + `<style>${ACCOUNT_CSS}</style>
 <div class="top"><div class="t"><h1>Torn Company Director Hub</h1><div class="dim" id="sub">Your company's records, read from Torn every day from 18:05 TCT.</div></div><span class="pill" id="who" hidden></span></div>
@@ -1537,7 +1552,7 @@ let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLO
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;RR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -1727,7 +1742,173 @@ del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? Th
 dc.append(del);tr.append(dc);t.append(tr)});w.append(t);app.append(w);
 if(days.length>31){const mb=el("button","b5 full",showAll?"Show the newest 31 days":"Show all "+days.length+" days");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{showAll=!showAll;draw()};app.append(mb)}
 const what=el("p","dim","Each collected day holds Torn's report: rating, income and customers; funds, popularity, efficiency, environment and advertising; every employee's position, working stats, effectiveness and wage; stock and sales. Imported days hold what the Company Console recorded.");what.style.marginTop="10px";app.append(what)}
-function drawEmployees(){const L=OV.latest||{};const s=el("div","strip");
+/* ===== EMPLOYEE ASSIGNMENT (Dec 17 2026) - user: "Add the Employee Assignment features from the script to the HUB."
+   The script's Roster tab > Suggested roster, ported to the Employees tab. The user's choices (Dec 17 2026):
+   - placement: inside Employees, with a Current roster / Suggested roster switch (remembered: localStorage tcd_emp_view)
+   - saving: a director's changes (role slots, priority order, optimisation mode, forced roles, reset) are saved as the
+     director's synced script settings (rosterPlan in op settings_put, the other synced keys kept as they are), so the
+     script uses them when its opt-in settings sync is on, and the script's synced plan shows here
+   - a shared member (viewer) sees the director's plan and can try changes, which are never saved
+   Same equation and solver as the script: effPerStat (Torn's work-stat formula, FLOOR per stat), effInPos (only the
+   work-stat difference between the two positions is applied to Torn's reported total - management, settle-in, merits
+   and education stay as they are), the Hungarian algorithm, priority weight 1 + 0.2 per place from the bottom.
+   Position requirements: op reference (torn/companies, cached a week on the Hub) for the company's type, with the
+   director's synced position overrides (settings.positions) where they set any stat.
+   Benchmark vs higher-rated companies: as the script - the 6 closest companies above you by weekly income in the
+   Hub's company list (default rating filter, dormant ones left out), their rosters read by op compositions (cached a
+   day on the Hub); the last benchmark is kept on this browser (localStorage tcd_bench_<company>) to show changes. */
+const AS_STEP=0.2;
+let EV="current";try{if(localStorage.getItem("tcd_emp_view")==="suggested")EV="suggested"}catch(e){}
+let AS=null,ASLOAD=false,ASMSG="";
+const asViewer=()=>!!(ME&&ME.viewing);
+function asReq(p){const ws=p.working_stats||{},q=ws.required||p.required||p.requirement||p.requirements||p.stats||{};
+const g=(o,ks)=>{for(const k of ks)if(o&&o[k]!=null&&!isNaN(Number(o[k])))return Number(o[k]);return 0};
+let man=g(q,["manual_labor","man","manual"]),int=g(q,["intelligence","int"]),end=g(q,["endurance","end"]);
+if(!man&&!int&&!end){man=g(p,["man_required","manual_required","manual_labor_required"]);int=g(p,["int_required","intelligence_required"]);end=g(p,["end_required","endurance_required"])}
+return {man,int,end}}
+async function asLoad(){ASLOAD=true;try{const rs=await Promise.all([api("settings_get"),api("reference")]),s=rs[0],r=rs[1];
+const data=s.ok&&s.data&&typeof s.data==="object"?s.data:null,syn=(data&&data.positions)||{};
+let list=r.ok&&r.data?(r.data.companies||r.data.company):null;if(list&&!Array.isArray(list))list=Object.keys(list).map(k=>Object.assign({id:Number(k)},list[k]));
+const co=(list||[]).find(c=>Number(c.id!=null?c.id:c.company_type)===Number(OV.type));
+let ps=co?(co.positions||co.position||[]):[];if(!Array.isArray(ps))ps=Object.keys(ps).map(k=>Object.assign({name:k},ps[k]));
+const pos={};ps.forEach(p=>{const n=String(p.name||p.title||"").trim();if(!n)return;const o=syn[n];
+pos[n]=o&&(Number(o.man)||Number(o.int)||Number(o.end))?{man:Number(o.man)||0,int:Number(o.int)||0,end:Number(o.end)||0}:asReq(p)});
+AS={pos,plan:data&&data.rosterPlan&&typeof data.rosterPlan==="object"?data.rosterPlan:null,
+err:co?"":(r.ok?"Torn's reference data has no positions for this company type.":(r.error||"Couldn't load the position requirements."))}}
+catch(e){AS={pos:{},plan:null,err:"Couldn't load the position requirements."}}ASLOAD=false;if(TAB==="employees")draw()}
+function asCfg(){const c=(AS&&AS.plan)||{};return {slots:c.slots||{},order:Array.isArray(c.order)?c.order:null,pins:c.pins||{},excluded:c.excluded||[],usePriority:c.usePriority===true}}
+function asReqs(p){const c=AS.pos[p];if(!c)return [];return ["man","int","end"].filter(s=>Number(c[s])>0).map(s=>({stat:s,req:Number(c[s])})).sort((a,b)=>b.req-a.req)}
+function asPositions(){return Object.keys(AS.pos).filter(p=>asReqs(p).length)}
+function asOrder(){const c=asCfg(),ps=asPositions(),o=(c.order||[]).filter(p=>ps.includes(p));ps.forEach(p=>{if(!o.includes(p))o.push(p)});return o}
+function asWeight(p){const o=asOrder(),i=o.indexOf(p);return i<0?1:1+(o.length-1-i)*AS_STEP}
+/* Torn's work-stat efficiency formula (wiki: Company > Employee Effectiveness), FLOOR applied per required stat -
+   identical to the script's effPerStat ("always follow the equation") */
+function effPerStat(stat,req){if(!req||req<=0||!stat||stat<=0)return 0;return Math.floor(Math.min(45,(45/req)*stat)+Math.max(0,5*(Math.log(stat/req)/Math.log(2))))}
+function modelWs(e,p){const r=asReqs(p);if(!r.length)return null;return r.reduce((t,x)=>t+effPerStat(Number(e[x.stat]||0),x.req),0)}
+function effInPos(e,p){const tg=modelWs(e,p);if(tg===null)return null;const tot=e.eff==null?0:e.eff,here=modelWs(e,e.position);
+if(here===null)return (tot-(e.ws==null?0:e.ws))+tg;return tot+(tg-here)}
+/* Hungarian algorithm (maximisation via negation): cost[i][j] = value of employee i in slot j; returns assign[i] = j or -1 */
+function hungarian(cost){const n=cost.length,m=cost[0].length,INF=1e18,N=Math.max(n,m),a=[];
+for(let i=0;i<N;i++){a.push([]);for(let j=0;j<N;j++)a[i].push(i<n&&j<m?-cost[i][j]:0)}
+const u=new Array(N+1).fill(0),v=new Array(N+1).fill(0),p=new Array(N+1).fill(0),way=new Array(N+1).fill(0);
+for(let i=1;i<=N;i++){p[0]=i;let j0=0;const minv=new Array(N+1).fill(INF),used=new Array(N+1).fill(false);
+do{used[j0]=true;const i0=p[j0];let delta=INF,j1=0;
+for(let j=1;j<=N;j++)if(!used[j]){const cur=a[i0-1][j-1]-u[i0]-v[j];if(cur<minv[j]){minv[j]=cur;way[j]=j0}if(minv[j]<delta){delta=minv[j];j1=j}}
+for(let j=0;j<=N;j++){if(used[j]){u[p[j]]+=delta;v[j]-=delta}else minv[j]-=delta}j0=j1}while(p[j0]!==0);
+do{const j1=way[j0];p[j0]=p[j1];j0=j1}while(j0)}
+const as=new Array(n).fill(-1);for(let j=1;j<=N;j++){const i=p[j]-1;if(i>=0&&i<n&&j-1<m)as[i]=j-1}return as}
+/* the optimal roster under the plan; with no slots set yet it mirrors the current roster's shape (as the script) */
+function asBuild(){const c=asCfg(),emps=OV.employees.filter(e=>!c.excluded.includes(String(e.id))),ps=asPositions();if(!emps.length||!ps.length)return null;
+const any=ps.some(p=>Number(c.slots[p])>0),sl=[];
+ps.forEach(p=>{let n=Number(c.slots[p]);if(!any)n=OV.employees.filter(e=>e.position===p).length;n=Math.max(0,Math.min(50,n||0));for(let i=0;i<n;i++)sl.push(p)});
+if(!sl.length)return {rows:[],slotList:[],totalNow:0,totalNew:0,unassigned:[]};
+const val=[],raw=[];emps.forEach(e=>{const rv=[],rr=[];sl.forEach(p=>{const pin=c.pins[String(e.id)];let x=effInPos(e,p);if(x===null)x=0;rr.push(x);
+const w=c.usePriority?asWeight(p):1;let y=x*(isNaN(w)||w<=0?1:w);if(pin)y=pin===p?y+1e6:y-1e6;rv.push(y)});val.push(rv);raw.push(rr)});
+const as=hungarian(val);const rows=emps.map((e,i)=>{const j=as[i],to=j>=0?sl[j]:null,now=e.eff==null?0:e.eff,nw=j>=0?raw[i][j]:null;
+return {id:e.id,name:e.name||e.id,from:e.position||"—",to,nowEff:now,newEff:nw,delta:nw===null?null:nw-now,pinned:!!c.pins[String(e.id)]}});
+return {rows,slotList:sl,totalNow:rows.reduce((t,r)=>t+(r.nowEff||0),0),totalNew:rows.reduce((t,r)=>t+(r.newEff===null?0:r.newEff),0),unassigned:rows.filter(r=>!r.to).map(r=>r.name)}}
+/* save a director's plan into their synced settings (null = reset); a viewer's changes stay on screen only */
+async function asSave(plan){AS.plan=plan;
+if(asViewer()){ASMSG="Trying changes: nothing is saved, and "+ME.viewing.owner_name+"'s plan stays as it is.";draw();return}
+ASMSG="Saving…";draw();
+try{const g=await api("settings_get");const data=g.ok&&g.data&&typeof g.data==="object"&&!Array.isArray(g.data)?g.data:{};
+if(plan)data.rosterPlan=plan;else delete data.rosterPlan;
+const r=await api("settings_put",{data,updated:Date.now()});ASMSG=r.ok?"Saved to the Hub. The script uses this plan when its settings sync is on.":(r.error||"Couldn't save the plan.")}
+catch(e){ASMSG="Couldn't save the plan."}if(TAB==="employees")draw()}
+const asPlanCopy=()=>JSON.parse(JSON.stringify(Object.assign({},asCfg(),{order:asCfg().order})));
+const agoS=t=>{const s=Math.max(0,Math.floor((Date.now()-t)/1000));return s<3600?Math.max(1,Math.floor(s/60))+"m":s<86400?Math.floor(s/3600)+"h":Math.floor(s/86400)+"d"};
+/* --- benchmark vs higher-rated companies --- */
+const benchKey=()=>"tcd_bench_"+(CO||ownCo()||"");
+function benchGet(){try{return JSON.parse(localStorage.getItem(benchKey())||"null")}catch(e){return null}}
+function benchCalc(rec){if(!rec||!rec.rosters||!rec.rosters.length)return null;const mine={};OV.employees.forEach(e=>{const p=e.position||"—";mine[p]=(mine[p]||0)+1});const my=OV.employees.length;
+const st={},ps={};rec.rosters.forEach(r=>{Object.keys(r.comp).forEach(p=>{ps[p]=true;st[p]=(st[p]||0)+r.comp[p]/r.count})});Object.keys(mine).forEach(p=>{ps[p]=true});const n=rec.rosters.length;
+const rows=Object.keys(ps).map(p=>{const sh=(st[p]||0)/n,tr=sh*my;return {pos:p,mine:mine[p]||0,share:sh,targetRaw:tr,target:Math.round(tr)}});
+let diff=my-rows.reduce((t,r)=>t+r.target,0);const ord=rows.slice().sort((a,b)=>(b.targetRaw-b.target)-(a.targetRaw-a.target));let gi=0;
+while(diff!==0&&ord.length){const r=ord[gi%ord.length];if(diff>0){r.target++;diff--}else if(r.target>0){r.target--;diff++}gi++;if(gi>400)break}
+rows.forEach(r=>{r.delta=r.target-r.mine});rows.sort((a,b)=>Math.abs(b.delta)-Math.abs(a.delta)||b.target-a.target);
+return {rows,rosters:rec.rosters,myCount:my,at:rec.at,changes:rec.changes||null,firstRun:!!rec.firstRun,prevAt:rec.prevAt||null}}
+async function benchFetch(btn){btn.disabled=true;btn.textContent="Fetching…";
+try{const f=await api("field");if(!f.ok||!f.companies||!f.companies.length)throw new Error(f.error||"The Hub has no company list yet.");
+const me=f.companies.find(c=>c.id===f.mine);if(!me)throw new Error("This company isn't in the Hub's company list yet.");
+const mw=Number(me.weekly_income)||0,mr=Number(me.rating)||0;
+const ab=f.companies.filter(c=>(Number(c.weekly_income)||0)>mw&&(mr>=10?Number(c.rating)<=mr:Number(c.rating)>mr)&&(Number(c.weekly_income)>0||Number(c.daily_income)>0||Number(c.weekly_customers)>0))
+.sort((a,b)=>(Number(a.weekly_income)||0)-(Number(b.weekly_income)||0)).slice(0,6);
+if(!ab.length)throw new Error("No higher-rated companies above you in the Hub's company list.");
+const res=await api("compositions",{ids:ab.map(c=>c.id)});if(!res.ok)throw new Error(res.error||"The Hub could not read the rival rosters.");
+const rosters=[];ab.forEach(t=>{const r=res.rosters&&res.rosters[t.id];if(r&&r.count)rosters.push({id:t.id,name:t.name,rating:t.rating,weekly:t.weekly_income,count:r.count,comp:r.comp})});
+if(!rosters.length)throw new Error("No rival rosters could be read.");
+const prev=benchGet(),before=benchCalc(prev),pt={};if(before)before.rows.forEach(r=>{pt[r.pos]=r.target});
+const out={at:Date.now(),rosters,prevTargets:pt,prevAt:prev?prev.at:null,sampled:rosters.length},after=benchCalc(out),ch=[];
+if(after&&before){after.rows.forEach(r=>{const w=pt[r.pos];if(w===undefined&&r.target>0)ch.push({pos:r.pos,from:0,to:r.target});else if(w!==undefined&&w!==r.target)ch.push({pos:r.pos,from:w,to:r.target})});
+Object.keys(pt).forEach(p=>{if(!after.rows.some(r=>r.pos===p)&&pt[p]>0)ch.push({pos:p,from:pt[p],to:0})})}
+out.changes=ch;out.firstRun=!before;try{localStorage.setItem(benchKey(),JSON.stringify(out))}catch(e){}}
+catch(e){say(e.message,false)}if(TAB==="employees")draw()}
+function benchCard(){const box=el("div","card"),b=benchCalc(benchGet());
+const fb=el("button","b2",b?"Refresh compositions":"Fetch rival compositions");fb.type="button";fb.onclick=()=>benchFetch(fb);
+if(!b){box.append(el("p","dim","Compare your role mix with the companies ranked above you (from the Hub's company list)."));const r=el("div","asbtns");r.append(fb);box.append(r);return box}
+const diffs=b.rows.filter(r=>r.delta!==0);
+if(b.firstRun){const t=el("div","tile");t.style.marginBottom="8px";t.append(el("div","k amber","Benchmark captured"),el("div","v","First fetch: "+b.rosters.length+" compan"+(b.rosters.length===1?"y":"ies")+" sampled"),el("div","s","Fetch again later to see whether the typical role mix has shifted."));box.append(t)}
+else if(b.changes&&b.changes.length){const t=el("div","warn am");t.style.marginTop="0";t.style.marginBottom="8px";const d=el("div");d.append(el("b","","Composition changed since last fetch"));
+const l=el("div");b.changes.forEach(c=>{const s=el("span","chg",c.pos+" "+c.from+" → ");s.append(el("b",c.to>c.from?"ok":"bad",String(c.to)));l.append(s)});d.append(l,el("div","s","Higher-rated companies are running a different mix than when you last checked."));t.append(d);box.append(t)}
+else if(b.changes){const t=el("div","tile");t.style.marginBottom="8px";t.append(el("div","k ok","No change since last fetch"),el("div","v ok","Benchmark is stable"),el("div","s","The typical role mix among higher-rated companies is the same as last time"+(b.prevAt?" (checked "+agoS(b.prevAt)+" ago)":"")+"."));box.append(t)}
+const nt=el("p","dim","Averaged across "+b.rosters.length+" compan"+(b.rosters.length===1?"y":"ies")+" ranked above you, scaled to your "+b.myCount+" employees. ");nt.append(el("b",diffs.length?"amber":"ok",diffs.length?diffs.length+" role"+(diffs.length===1?"":"s")+" differ.":"Your mix already matches."));box.append(nt);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>You</th><th>Typical</th><th>Change</th></tr>";
+b.rows.forEach(r=>{const tr=el("tr"),ty=el("td","",String(r.target)),c=(b.changes||[]).find(x=>x.pos===r.pos);if(c)ty.append(el("span","tag am",(c.to>c.from?"▲":"▼")+" was "+c.from));ty.append(el("span","sub",(r.share*100).toFixed(0)+"% of staff"));
+const dl=el("td",r.delta>0?"ok":r.delta<0?"bad":"dim",r.delta>0?"+"+r.delta:r.delta?String(r.delta):"—");if(r.delta)dl.style.fontWeight="700";tr.append(el("td","",r.pos),el("td","",String(r.mine)),ty,dl);t.append(tr)});w.append(t);box.append(w);
+/* who to move: for each surplus role, the employee who loses least by leaving it; for each shortfall, whoever gains most by taking it */
+if(diffs.length){const sur=b.rows.filter(r=>r.delta<0),sho=b.rows.filter(r=>r.delta>0),cand=[];
+sur.forEach(sp=>{OV.employees.filter(e=>e.position===sp.pos).forEach(e=>{sho.forEach(sf=>{const now=Number(e.eff)||0,to=effInPos(e,sf.pos);if(to===null)return;cand.push({name:e.name||e.id,from:sp.pos,to:sf.pos,now,after:Math.round(to),delta:Math.round(to)-now})})})});
+cand.sort((a,c)=>c.delta-a.delta);const pk=[],used={},fill={};sho.forEach(sf=>{fill[sf.pos]=sf.delta});cand.forEach(c=>{if(used[c.name]||!(fill[c.to]>0))return;used[c.name]=1;fill[c.to]--;pk.push(c)});
+if(pk.length){box.append(el("p","dim","Best employees to move, ranked by effectiveness change:"));const w2=el("div","tw"),t2=el("table");t2.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th><th>Eff after</th><th>Δ</th></tr>";
+pk.forEach(c=>{const tr=el("tr"),nm=el("td","l",c.name);nm.append(el("span","sub show-s","from "+c.from));const dl=el("td",c.delta>0?"ok":c.delta<0?"bad":"dim",(c.delta>0?"+":"")+c.delta);dl.style.fontWeight="700";
+tr.append(nm,el("td","hide-s l",c.from),el("td","amber l",c.to),el("td","hide-s",String(c.now)),el("td","",String(c.after)),dl);t2.append(tr)});w2.append(t2);box.append(w2)}}
+const r=el("div","asbtns");r.style.alignItems="center";r.append(fb,el("span","dim","from "+b.rosters.map(x=>x.name).slice(0,4).join(", ")+(b.rosters.length>4?" +"+(b.rosters.length-4)+" more":"")+" · fetched "+agoS(b.at)+" ago"));box.append(r);
+box.append(el("p","s","Rival work stats are usually hidden, so this compares role mix only; move suggestions are scored against your own employees' stats."));return box}
+function empSwitch(){const s=el("div","seg");[["current","Current roster"],["suggested","Suggested roster"]].forEach(x=>{const b=el("button",EV===x[0]?"on":"",x[1]);b.type="button";
+b.onclick=()=>{EV=x[0];try{localStorage.setItem("tcd_emp_view",x[0])}catch(e){}draw()};s.append(b)});return s}
+function drawSuggested(){if(!AS){app.append(el("p","dim","Loading position requirements…"));if(!ASLOAD)asLoad();return}
+if(AS.err){app.append(el("p","dim",AS.err));return}
+const ps=asOrder();if(!ps.length){app.append(el("p","dim","No position requirements for this company type yet."));return}
+const c=asCfg(),plan=asBuild(),cur={};OV.employees.forEach(e=>{cur[e.position]=(cur[e.position]||0)+1});
+const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am",L.staff_from==="staff"?"Staff update "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),
+el("span","dim",asViewer()?"Plan: "+ME.viewing.owner_name+"'s (changes here are only tried, never saved).":AS.plan?"Plan: your synced plan.":"Plan: none saved yet. Slots follow your current roster."));app.append(s0);
+if(plan&&plan.rows.length){const mv=plan.rows.filter(r=>r.to&&r.to!==r.from),gain=plan.totalNew-plan.totalNow,g=el("div","grid g4");
+g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Total eff now",fmt(plan.totalNow)),tile("Total eff suggested",fmt(plan.totalNew),"ok"),tile("Change",(gain>=0?"+":"")+fmt(gain),gain>=0?"ok":"bad"));app.append(g);
+const h=el("h2","","Assignment ");h.append(el("span","tag am",mv.length?mv.length+" move"+(mv.length===1?"":"s"):"already optimal"));app.append(h);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th><th>Eff after</th><th>Δ</th></tr>";
+plan.rows.slice().sort((a,b)=>(b.delta==null?-1e9:b.delta)-(a.delta==null?-1e9:a.delta)).forEach(r=>{const id=String(r.id),pin=c.pins[id]||"",moved=r.to&&r.to!==r.from,tr=el("tr");
+const nm=el("td","l",r.name);nm.append(el("span","sub show-s","from "+r.from));
+const sel=el("select",moved?"mv":"");sel.setAttribute("aria-label","Position for "+r.name);const o0=el("option","",(r.to?r.to:"unassigned")+" — auto");o0.value="";sel.append(o0);
+ps.forEach(p=>{const o=el("option","","force: "+p);o.value=p;if(pin===p)o.selected=true;sel.append(o)});
+sel.onchange=()=>{const pl=asPlanCopy();if(sel.value)pl.pins[id]=sel.value;else delete pl.pins[id];asSave(pl)};
+const tc=el("td","l");tc.append(sel);if(pin)tc.append(el("span","tag","forced"));
+const dl=el("td",(r.delta||0)>0?"ok":(r.delta||0)<0?"bad":"dim",r.delta===null?"—":(r.delta>0?"+":"")+fmt(r.delta));
+tr.append(nm,el("td","hide-s l",r.from),tc,el("td","hide-s",fmt(r.nowEff)),el("td","",r.newEff===null?"—":fmt(r.newEff)),dl);t.append(tr)});w.append(t);app.append(w);
+if(plan.unassigned.length)app.append(el("p","bad","Unassigned (more employees than slots): "+plan.unassigned.join(", ")))}
+else app.append(el("p","dim","Set at least one role slot below to get a suggested roster."));
+if(ASMSG)app.append(el("p",/^Couldn|^Those/.test(ASMSG)?"bad":"dim",ASMSG));
+const cols=el("div","cols c2r");cols.style.marginTop="6px";const left=el("div"),right=el("div");
+left.append(el("h2","","Benchmark vs higher-rated companies"),benchCard());
+right.append(el("h2","","Optimisation mode"));const sg=el("div","seg");[[false,"Maximum total effectiveness"],[true,"Respect role priority"]].forEach(x=>{const b=el("button",c.usePriority===x[0]?"on":"",x[1]);b.type="button";
+b.onclick=()=>{if(c.usePriority===x[0])return;const pl=asPlanCopy();pl.usePriority=x[0];asSave(pl)};sg.append(b)});right.append(sg);
+right.append(el("p","dim",c.usePriority?"Roles higher in the list below are weighted more heavily, so the solver will give up some total effectiveness to strengthen them.":"Every role counts equally: the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected."));
+const h2=el("h2","",c.usePriority?"Role slots & priority ":"Role slots ");h2.append(el("span","dim",c.usePriority?"highest priority first":"order ignored in this mode"));right.append(h2);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>Slots</th></tr>";const inputs={};
+ps.forEach((p,i)=>{const tr=el("tr"),pc=el("td","l");
+if(c.usePriority){const mk=(lab,dir,dis)=>{const b=el("button","b5 ord",lab);b.type="button";b.disabled=dis;b.setAttribute("aria-label",(dir<0?"Move up: ":"Move down: ")+p);
+b.onclick=()=>{const o=asOrder(),k=o.indexOf(p);o.splice(k,1);o.splice(k+dir,0,p);const pl=asPlanCopy();pl.order=o;asSave(pl)};return b};
+pc.append(mk("▲",-1,i===0),mk("▼",1,i===ps.length-1),el("span","tag am","#"+(i+1)),document.createTextNode(" "))}
+pc.append(document.createTextNode(p));pc.append(el("span","sub","now: "+(cur[p]||0)+(c.usePriority?" · weight ×"+asWeight(p).toFixed(1):"")));
+const planned=c.slots[p],val=planned===undefined||planned===""?(cur[p]||0):planned,inp=el("input","slot");inp.type="number";inp.min="0";inp.max="50";inp.value=String(val);inp.setAttribute("aria-label","Slots: "+p);inputs[p]=inp;
+const sc=el("td");sc.append(inp);tr.append(pc,sc);t.append(tr)});w.append(t);right.append(w);
+const bt=el("div","asbtns"),ap=el("button","b1","Apply slots"),mi=el("button","b5","Match current roster"),rs=el("button","b3","Reset plan");[ap,mi,rs].forEach(b=>{b.type="button"});
+ap.onclick=()=>{const pl=asPlanCopy();ps.forEach(p=>{pl.slots[p]=Math.max(0,Number(inputs[p].value)||0)});asSave(pl)};
+mi.onclick=()=>{const pl=asPlanCopy();pl.slots={};ps.forEach(p=>{pl.slots[p]=cur[p]||0});asSave(pl)};
+rs.onclick=()=>{if(!confirm("Reset the roster plan (slots, priority order, forced roles)?"))return;asSave(null)};
+bt.append(ap,mi,rs);right.append(bt);cols.append(right,left);app.append(cols);
+app.append(el("p","s","Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan. Set a role in the To column to force that employee; leave it on auto to let the solver choose. Management bonus is held at each employee's current value: Torn derives it from whoever holds the manager roles, which the API doesn't show, so a manager swap's knock-on effect isn't modelled."))}
+function drawEmployees(){app.append(empSwitch());if(EV==="suggested"){drawSuggested();return}
+const L=OV.latest||{};const s=el("div","strip");
 s.append(el("span","tag am",L.staff_from==="staff"?"Staff update "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),el("span","dim",(L.trains_left==null?"":L.trains_left+" trains left · ")+"working stats and effectiveness as Torn showed them then."));app.append(s);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Eff</th><th class='hide-s'>Manual</th><th class='hide-s'>Intelligence</th><th class='hide-s'>Endurance</th><th>Wage</th><th class='hide-s'>Days</th><th class='hide-s'>Addiction</th><th class='hide-s'>Inactivity</th></tr>";
 OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
