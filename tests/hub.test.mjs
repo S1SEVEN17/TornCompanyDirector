@@ -435,6 +435,11 @@ let ro = true;
 for (const opx of ["export", "delete_day", "delete_data", "import", "settings_put", "share_add"]) { const r = await post("/api", {s: j1.session, op: opx, company: 900, day: "2026-01-01", confirm: "DELETE", data: {}, days: [], ids: [1], pid: 5}); if (r.ok || r.status !== 403) ro = false; }
 ok(ro && rows900().length === 3, "viewer: export / delete / import / settings / share still refused (they change or hand out the director's records)");
 ok((await post("/api", {s: j1.session, op: "overview", company: 105904})).status === 403, "viewer: a company not shared with them is refused");
+// Dec 18 2026: a viewer who becomes director of the shared company no longer sees it listed as shared (no double entry)
+env.DB._db.prepare("UPDATE users SET director = 1, company_id = 900 WHERE pid = 444").run();
+ok(((await post("/api", {s: j1.session, op: "me"})).shared || []).length === 0, "viewer now directs the shared company: it isn't listed as shared too");
+env.DB._db.prepare("UPDATE users SET director = 0, company_id = NULL WHERE pid = 444").run();
+ok((await post("/api", {s: j1.session, op: "me"})).shared.length === 1, "...and is listed again once they no longer direct it");
 const sl = await post("/api", {s: f1.session, op: "share_list"});
 ok(sl.ok && sl.shares[0].last_view > 0, "share_list: when the viewer last looked");
 const sr = await post("/api", {s: f1.session, op: "share_remove", pid: 444});

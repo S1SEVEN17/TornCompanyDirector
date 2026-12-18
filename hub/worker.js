@@ -214,9 +214,14 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data",
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
 // read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
 // logout_delete.
+// Dec 18 2026 - user: yes to "make the Hub hide a shared entry when you're the director of that same company" (they became
+// director of a company that had been shared with them, and it would have shown twice in the company dropdown). The
+// share itself stays on file - only the list leaves it out while the viewer directs that company.
 async function sharedWith(env, pid) {
   const rows = (await env.DB.prepare(`SELECT s.company_id, s.created, s.owner_pid, o.name AS owner_name, o.company_name, o.company_type
-      FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.viewer_pid = ? ORDER BY s.created`).bind(pid).all()).results || [];
+      FROM shares s LEFT JOIN users o ON o.pid = s.owner_pid WHERE s.viewer_pid = ?
+      AND NOT EXISTS (SELECT 1 FROM users v WHERE v.pid = s.viewer_pid AND v.director = 1 AND v.company_id = s.company_id)
+      ORDER BY s.created`).bind(pid).all()).results || [];
   return rows.map(r => ({company_id: r.company_id, company_name: r.company_name || "Company " + r.company_id, company_type: r.company_type, owner_pid: r.owner_pid, owner_name: r.owner_name || "", since: r.created}));
 }
 
