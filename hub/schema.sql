@@ -126,3 +126,37 @@ CREATE TABLE IF NOT EXISTS shares (
   PRIMARY KEY (company_id, viewer_pid)
 );
 CREATE INDEX IF NOT EXISTS shares_viewer ON shares (viewer_pid);
+
+-- Dec 18 2026: EMPLOYEE VALUE WATCH (user: "when a secretary is eventually selected, I will select a single employee to
+-- change roles. I want to measure what that change does to our overall production/sales/efficiency/etc." - then:
+-- automatic once a secretary is in place, always ongoing, no fixed windows, other factors flagged not excluded, every
+-- measurement, Hub only for now). Torn v2 company/employees (director, Limited key) gives each employee's `value`
+-- (null without a secretary) with stats and the effectiveness breakdown.
+-- emp_reading: one row per employee per reading, written only when something in it changed since that employee's last row.
+CREATE TABLE IF NOT EXISTS emp_reading (
+  company_id   INTEGER NOT NULL,
+  emp_id       INTEGER NOT NULL,
+  at           INTEGER NOT NULL,           -- ms, when the Hub read it
+  name         TEXT,
+  position     TEXT,
+  value        INTEGER,                    -- the secretary's figure; NULL without a secretary
+  wage         INTEGER,
+  st_man       INTEGER, st_int INTEGER, st_end INTEGER,
+  eff_total    INTEGER, eff_ws INTEGER, eff_settled INTEGER, eff_merits INTEGER, eff_mgmt INTEGER,
+  eff_addict   INTEGER, eff_inact INTEGER, eff_book INTEGER, eff_edu INTEGER, eff_gender INTEGER,
+  PRIMARY KEY (company_id, emp_id, at)
+);
+CREATE INDEX IF NOT EXISTS emp_reading_at ON emp_reading (company_id, at);
+-- emp_event: what changed between two readings - move (position change), join, leave, secretary_on, secretary_off.
+CREATE TABLE IF NOT EXISTS emp_event (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  company_id  INTEGER NOT NULL,
+  at          INTEGER NOT NULL,            -- the reading that showed it
+  prev_at     INTEGER,                     -- the reading before it (the change happened between the two)
+  kind        TEXT NOT NULL,
+  emp_id      INTEGER,
+  name        TEXT,
+  from_pos    TEXT,
+  to_pos      TEXT
+);
+CREATE INDEX IF NOT EXISTS emp_event_co ON emp_event (company_id, at);

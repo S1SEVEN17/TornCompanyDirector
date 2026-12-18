@@ -44,6 +44,13 @@ const KEYS = {
 let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce = false, failSnapOnce = false;
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
 let stale = false, trainsLeft = 9;
+// Dec 18 2026: the employee value watch's v2 company/employees (director view: stats, effectiveness breakdown, wage, value)
+let vwSecretary = false;
+const vwEmps = [
+  {id: 101, name: "Harlan", position: {id: 1, name: "Guard"}, stats: {manual_labor: 1000, intelligence: 500, endurance: 2000}, wage: 100000,
+   effectiveness: {working_stats: 80, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 95}, v: 1000},
+  {id: 102, name: "Ysolde", position: {id: 2, name: "Trainer"}, stats: {manual_labor: 900, intelligence: 900, endurance: 900}, wage: 90000,
+   effectiveness: {working_stats: 70, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 85}, v: 800}];
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
@@ -58,6 +65,7 @@ globalThis.fetch = async url => {
   if (u.pathname === "/v2/torn/companies") return J({companies: [{id: 37, name: "Private Security Firm", positions: [{name: "Guard", working_stats: {required: {manual_labor: 1000, intelligence: 0, endurance: 2000}}}]}]});
   const cm = /^\/v2\/company\/(\d+)\/employees$/.exec(u.pathname);
   if (cm) return J({employees: [{id: 1, position: {name: "Guard"}}, {id: 2, position: {name: "Guard"}}, {id: 3, position: {name: "Trainer"}}]});
+  if (u.pathname === "/v2/company/employees") return J({employees: vwEmps.map(e => Object.assign({}, e, {v: undefined, value: vwSecretary ? e.v : null}))});
   if (u.pathname === "/key/") return J({access_level: who.level});
   if (u.pathname === "/company/") {
     if (who.job.job !== "Director") return J({error: {code: 7, error: "Incorrect ID-entity relation"}});
@@ -545,6 +553,42 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   ok(!/greasyfork/.test(sp) && !sp.includes("${"), "sign-in page: no download link (signed-in users only)");
   const ap = await (await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: "tcd_s=" + f1.session}}), env, ctx)).text();
   ok(ap.includes("https://greasyfork.org/en/scripts/609468") && ap.includes("Install from Greasy Fork") && /function drawOverview\(\)\{app\.append\(scriptStrip\(\)\)/.test(ap), "signed-in page: the script's download link on the main page (Overview)"); }
+
+// Dec 18 2026: EMPLOYEE VALUE WATCH - readings after daily reads / Update HUB, every 15 minutes with a secretary,
+// moves / joins / leaves found automatically, comparisons per move until the next one
+{ const cid = q("SELECT company_id FROM users WHERE pid = 666")[0].company_id;   // f1 = Director6, company 900
+  ok(q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c >= 2, "value watch: the daily read also stores the employees' readings");
+  const w0 = await post("/api", {s: f1.session, op: "valuewatch"});
+  ok(w0.ok && !w0.secretary && w0.current.length === 2 && w0.current.every(r => r.value === null), "no secretary: readings kept, values empty");
+  const base = T0 + 60 * 86400000;   // well after every earlier test's clock (cooldowns, last reads)
+  Date.now = () => base; vwSecretary = true; calls = [];
+  const s9 = (await post("/login", {key: "FFFFFFFFFFFFFFFF"})).session; await settle();   // sign-in -> daily read -> value read
+  const w1 = await post("/api", {s: s9, op: "valuewatch"});
+  ok(w1.secretary && w1.current.find(r => r.emp_id === 101).value === 1000 && w1.events.some(e => e.kind === "secretary_on"), "secretary noticed (after the daily read): values stored, event logged");
+  Date.now = () => base + 11 * 60000; const pu = await post("/api", {s: s9, op: "pull"});
+  ok(pu.ok && pu.result.values === "done 0", "Update HUB reads the values too (nothing changed -> no rows)");
+  // no change -> no new rows
+  const nr = q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c;
+  Date.now = () => base + 26 * 60000; calls = []; await worker.scheduled({scheduledTime: base + 26 * 60000}, env, ctx); await settle();
+  ok(calls.some(c => c.startsWith("/v2/company/employees")) && q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c === nr, "15-minute read with a secretary; nothing changed -> no new rows");
+  // one employee changes role; their value and effectiveness change
+  vwEmps[0].position = {id: 2, name: "Trainer"}; vwEmps[0].v = 1500; vwEmps[0].effectiveness = Object.assign({}, vwEmps[0].effectiveness, {working_stats: 90, total: 105});
+  Date.now = () => base + 41 * 60000; await worker.scheduled({scheduledTime: base + 41 * 60000}, env, ctx); await settle();
+  // later: someone else's addiction changes, then they leave
+  vwEmps[1].effectiveness = Object.assign({}, vwEmps[1].effectiveness, {addiction: -5, total: 80});
+  Date.now = () => base + 56 * 60000; await worker.scheduled({scheduledTime: base + 56 * 60000}, env, ctx); await settle();
+  const w2 = await post("/api", {s: s9, op: "valuewatch"}), m = w2.moves[0];
+  ok(w2.moves.length === 1 && m.emp_id === 101 && m.from === "Guard" && m.to === "Trainer" && !m.next_at && m.prev_at === base + 26 * 60000, "move found between two readings: Guard -> Trainer, ongoing");
+  const b0 = m.before.find(r => r.emp_id === 101), a0 = m.after.find(r => r.emp_id === 101), a1 = m.after.find(r => r.emp_id === 102), b1 = m.before.find(r => r.emp_id === 102);
+  ok(b0.value === 1000 && a0.value === 1500 && b0.eff_ws === 80 && a0.eff_ws === 90 && m.first_after.value === 1500, "mover: value and work stats before / after, first value after the move");
+  ok(b1.eff_addict === 0 && a1.eff_addict === -5 && a1.value === 800, "everyone else: latest reading (addiction change kept for the flags)");
+  const vg = vwEmps.pop();
+  Date.now = () => base + 71 * 60000; await worker.scheduled({scheduledTime: base + 71 * 60000}, env, ctx); await settle();
+  const w3 = await post("/api", {s: s9, op: "valuewatch"});
+  ok(w3.events.some(e => e.kind === "leave" && e.name === "Ysolde") && w3.moves[0].events.some(e => e.kind === "leave") && w3.current.length === 1, "leave found and flagged in the open comparison");
+  vwEmps.push(vg); vwSecretary = false;
+  ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
+  Date.now = () => T0; }
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
