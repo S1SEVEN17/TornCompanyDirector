@@ -212,7 +212,8 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data",
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
   // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
   "pull", "check", "stock", "rerank",
-  "valuewatch"]);   // Dec 18 2026: the employee value watch (read-only)
+  "valuewatch",
+  "breakdown"]);   // Dec 18 2026: daily income / expenses breakdown (read-only)   // Dec 18 2026: the employee value watch (read-only)
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
 // read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
 // logout_delete.
@@ -1122,6 +1123,49 @@ async function doApi(env, ctx, req) {
     return json(await valueWatch(env, u.company_id));
   }
 
+  // DAILY INCOME / EXPENSES BREAKDOWN (Dec 18 2026) - user: "Give a breakdown of the income/expenses each day for the
+  // total profit." Their choices: on the Hub's Days tab and Overview; lines = income, wages (each employee's wage),
+  // ads, profit, + stock bought, + income split by product. Profit stays income - wages - ad budget (the figure used
+  // everywhere else); stock bought is shown as its own expense with a "profit after stock bought" line.
+  // Stock bought = stock received that day (in stock - the day before's + sold; stockAnalysis) x the item's cost, for
+  // items with a cost (a Mining Corp's own output has none). Products = each item's sold amount and sold worth.
+  // Input: days [YYYY-MM-DD, …] (max 31). Reads only the Hub's stored records - no Torn calls.
+  if (op === "breakdown") {
+    const no = directorOnly(); if (no) return no;
+    const want = [...new Set((Array.isArray(b.days) ? b.days : []).map(String).filter(x => /^\d{4}-\d{2}-\d{2}$/.test(x)))].slice(0, 31);
+    if (!want.length) return fail("No days asked for.", 400);
+    const ask = [...new Set(want.concat(want.map(d => addDays(d, -1))))];
+    const rows = ((await env.DB.prepare(`SELECT day, source, data, summary FROM company_day WHERE company_id = ? AND day IN (${ask.map(() => "?").join(",")})`)
+      .bind(u.company_id, ...ask).all()).results) || [];
+    const recs = {}, sums = {};
+    rows.forEach(r => { let d = null, sm = null; try { d = JSON.parse(r.data); } catch (e) { d = null; } try { sm = JSON.parse(r.summary || "null"); } catch (e) { sm = null; }
+      if (!sm || sm.sv !== SUMMARY_V) sm = summarize(d); recs[r.day] = {d, source: r.source}; sums[r.day] = sm || {}; });
+    const out = want.filter(day => recs[day]).sort().map(day => {
+      const sm = sums[day], d = recs[day].d || {}, prevDay = addDays(day, -1);
+      // each employee's wage on that day's record (imported Company Console days carry their own employee list)
+      let staff = [];
+      if (d.company_employees) staff = Object.values(d.company_employees).filter(e => e && typeof e === "object")
+        .map(e => ({name: String(e.name || ""), position: String(e.position || ""), wage: num(e.wage)}));
+      else if (d.console && Array.isArray(d.console.emp)) staff = d.console.emp.map(e => ({name: String(e.name || ""), position: String(e.position || ""), wage: num(e.wage)}));
+      staff.sort((a, b) => (b.wage || 0) - (a.wage || 0));
+      const st = sm.stock, pv = sums[prevDay] && sums[prevDay].stock;
+      const products = st ? st.items.map(i => ({name: i.name, sold: i.sold, worth: i.worth, price: i.price})) : [];
+      // received = in stock - the day before's in stock + sold (the same sum as the Stock tab's "made / received");
+      // needs the day before's record; a negative result (a manual change the sum can't explain) counts as unknown
+      const bought = [];
+      if (st) st.items.forEach(i => { if (!(i.cost > 0)) return;
+        const p = pv ? pv.items.find(x => x.name === i.name) : null;
+        let qty = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
+        if (qty != null && qty < 0) qty = null;
+        bought.push({name: i.name, qty, cost: i.cost, total: qty != null ? qty * i.cost : null}); });
+      const bt = bought.filter(b => b.total != null);
+      return {day, source: recs[day].source || null, income: sm.income ?? null, wages: sm.wages ?? null, ads: sm.ads ?? null, profit: sm.profit ?? null,
+        staff, products, bought, boughtTotal: bt.length ? bt.reduce((t, b) => t + b.total, 0) : (bought.length ? null : 0),
+        boughtKnown: bought.every(b => b.total != null)};
+    });
+    return json({ok: true, days: out});
+  }
+
   if (op === "history") {
     const no = directorOnly(); if (no) return no;
     const n = Math.max(1, Math.min(800, Number(b.days) || 120));
@@ -1648,7 +1692,7 @@ main{max-width:1080px}
 .tw input.slot{width:68px;height:34px;padding:0 8px;font-size:14px;text-align:right}
 .tw td .sub{display:block;font-size:10.5px;color:#a6a6b0;white-space:normal}
 .tw td.l{text-align:left;white-space:normal}
-.tw th.l{text-align:left}.tw.vw td.l{min-width:120px}.tw td .sub.show-s{display:none}
+.tw th.l{text-align:left}.tw td.l.ind{padding-left:24px;color:#c8c8d0}.tw.vw td.l{min-width:120px}.tw td .sub.show-s{display:none}
 .tw td .ord{min-height:30px;width:30px;padding:0;margin-right:3px;font-size:12px}
 .asbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.asbtns button{min-height:40px}
 .chg{display:inline-block;margin-right:12px}
@@ -1702,7 +1746,7 @@ let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLO
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};BKOPEN={};SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -1871,8 +1915,54 @@ c.append(el("p","dim",RR.knownDays+" of 7 days reported this week; the other "+R
 function scriptStrip(){const s=el("div","strip getscript");const t=el("div");t.style.flex="1";t.style.minWidth="0";
 t.append(el("b","amber","Torn Company Director script"),el("div","dim","Shows these records inside Torn: roster, training, wages, hiring, finance, stock and history. It reads from this Hub (no Torn API calls; your key isn't stored in it). Desktop browsers with Tampermonkey or Violentmonkey, and Torn PDA. Sign in to it with the same key."));
 const a=el("a","dl","Install from Greasy Fork");a.href="https://greasyfork.org/en/scripts/609468";a.target="_blank";a.rel="noopener";s.append(t,a);return s}
+/* ===== DAILY INCOME / EXPENSES BREAKDOWN (Dec 18 2026) - user: "Give a breakdown of the income/expenses each day for
+   the total profit." Choices: Days tab + Overview; lines: income, wages (each employee), ads, profit, + stock bought,
+   + income split by product. Data: op breakdown (the stored records; no Torn calls), cached per day in BK.
+   Profit = income - wages - ad budget (as everywhere on the Hub); stock bought is its own expense line, with
+   "Profit after stock bought" when there is any. Week view: the days of one week summed. */
+let BK={},BKWEEK=null,BKOPEN={};
+async function loadBK(days){const need=days.filter(d=>!BK[d]);if(!need.length)return;need.forEach(d=>{BK[d]={loading:true}});
+try{const r=await api("breakdown",{days:need});if(r.ok)(r.days||[]).forEach(x=>{BK[x.day]=x});need.forEach(d=>{if(BK[d]&&BK[d].loading)BK[d]={missing:true}})}
+catch(e){need.forEach(d=>{BK[d]={missing:true}})}draw()}
+const bkMoney=v=>{const td=el("td","");td.append(el("span","hide-s",v==null?"—":money(v)),el("span","show-s",ms(v)));return td};
+function bkCard(list){const box=el("div","tw"),t=el("table");box.append(t);const L=list.filter(x=>x&&!x.loading&&!x.missing);
+if(!L.length){t.append(el("tr","",""));box.append(el("p","dim",list.some(x=>x&&x.loading)?"Loading…":"No stored record."));return box}
+const sum=f=>{const v=L.map(x=>x[f]).filter(x=>x!=null);return v.length?v.reduce((a,b)=>a+b,0):null},n=L.length;
+const row=(label,v,cls,sub,bold)=>{const ind=label.startsWith("  "),tr=el("tr"),a=el("td","l"+(ind?" ind":""),label.trim());if(sub)a.append(el("span","sub",sub));const b=bkMoney(v);if(cls)b.className=cls;if(bold){a.style.fontWeight="700";b.style.fontWeight="700"}tr.append(a,b);t.append(tr);return tr};
+const head=x=>{const tr=el("tr"),th=el("th","l",x);th.colSpan=2;tr.append(th);t.append(tr)};
+/* income, and the products that made it */
+head("Income");row("Daily income"+(n>1?" ("+n+" days)":""),sum("income"),"amber");
+const P={};L.forEach(x=>(x.products||[]).forEach(p=>{const o=P[p.name]||(P[p.name]={sold:0,worth:0,any:false});if(p.sold!=null)o.sold+=p.sold;if(p.worth!=null){o.worth+=p.worth;o.any=true}}));
+Object.keys(P).forEach(k=>{const o=P[k];row("  "+k,o.any?o.worth:null,"",fmt(o.sold)+" sold")});
+/* expenses */
+head("Expenses");row("Wages",sum("wages"),"bad");
+const W={};L.forEach(x=>(x.staff||[]).forEach(e=>{const k=e.name+"|"+e.position;const o=W[k]||(W[k]={name:e.name,position:e.position,wage:0,days:0});o.wage+=e.wage||0;o.days++}));
+Object.values(W).sort((a,b)=>b.wage-a.wage).forEach(o=>{row("  "+o.name,o.wage,"dim",o.position+(n>1&&o.days<n?" · "+o.days+" of "+n+" days":""))});
+row("Advertising",sum("ads"),"bad");
+const anyBought=L.some(x=>(x.bought||[]).length),bt=sum("boughtTotal");
+if(anyBought){row("Stock bought",bt,"bad",L.some(x=>x.boughtKnown===false)?"some days unknown (no stock record the day before)":null);
+const S={};L.forEach(x=>(x.bought||[]).forEach(b=>{const o=S[b.name]||(S[b.name]={qty:0,total:0,cost:b.cost});if(b.qty!=null)o.qty+=b.qty;if(b.total!=null)o.total+=b.total}));
+Object.keys(S).forEach(k=>row("  "+k,S[k].total,"dim",fmt(S[k].qty)+" × "+money(S[k].cost)))}
+else if(Object.keys(P).length)row("Stock bought",0,"dim","none - this company's stock has no cost");
+/* profit */
+head("Profit");const pr=sum("profit");row("Profit",pr,pr==null?"":pr>=0?"ok":"bad","income − wages − advertising",true);
+if(anyBought&&bt){const pa=pr==null?null:pr-bt;row("Profit after stock bought",pa,pa==null?"":pa>=0?"ok":"bad",null,true)}
+return box}
+function bkWeekCard(){const weeks=[...new Set(OV.days.map(d=>weekEnd(d.day)))].sort().reverse();if(!weeks.length)return el("p","dim","No days yet.");
+if(!BKWEEK||!weeks.includes(BKWEEK))BKWEEK=weeks[0];const box=el("div");
+const sel=el("select");sel.setAttribute("aria-label","Week");weeks.slice(0,60).forEach(wk=>{const o=el("option","",md(addD(wk,-6))+" – "+md(wk));o.value=wk;if(wk===BKWEEK)o.selected=true;sel.append(o)});
+sel.onchange=()=>{BKWEEK=sel.value;draw()};sel.style.cssText="background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;margin-bottom:10px;max-width:100%";box.append(sel);
+const days=OV.days.filter(d=>weekEnd(d.day)===BKWEEK).map(d=>d.day).sort();loadBK(days);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Day</th><th>Income</th><th>Wages</th><th class='hide-s'>Ads</th><th class='hide-s'>Stock bought</th><th>Profit</th></tr>";
+const L=days.map(d=>BK[d]);days.forEach((d,i)=>{const x=L[i]||{},tr=el("tr"),a=el("td","l");a.append(el("b","",wd(d)+" "+md(d)));const ok=x&&!x.loading&&!x.missing;
+const c=(v,cls,hide)=>{const td=bkMoney(ok?v:null);if(cls)td.classList.add(cls);if(hide)td.classList.add("hide-s");return td};
+tr.append(a,c(x.income,"amber"),c(x.wages),c(x.ads,null,true),c(x.boughtTotal,null,true),c(x.profit,ok&&x.profit>=0?"ok":"bad"));t.append(tr)});w.append(t);box.append(w);
+box.append(el("h2","","Week total"),bkCard(L));return box}
 function drawOverview(){app.append(scriptStrip());app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
-const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart(),el("h2","","Weeks"),weeksTable(5));
+const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart());
+/* Dec 18 2026: the latest day's income / expenses breakdown */
+if(OV.days.length){const ld=OV.days[0].day;loadBK([ld]);L.append(el("h2","","Breakdown · "+wd(ld)+" "+md(ld)),bkCard([BK[ld]]))}
+L.append(el("h2","","Weeks"),weeksTable(5));
 R.append(el("h2","","Re-rank forecast"),rerankCard(),el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
 const more=el("a","dim","See the full log →");more.href="#collection";more.style.display="block";more.style.marginTop="6px";R.append(more);
 cols.append(L,R);app.append(cols)}
@@ -1880,16 +1970,21 @@ function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=
 const tg=el("div","grid g4");tg.append(tile("Days recorded",String(days.length),"amber",imp?(days.length-imp)+" collected · "+imp+" imported":"collected by the Hub"),tile("Stored size",size(d.bytes)),
 tile("First day",days.length?md(days[days.length-1].day):"—","",days.length?days[days.length-1].day.slice(0,4):""),tile("Latest day",days.length?md(days[0].day):"—","",days.length?days[0].day.slice(0,4):""));app.append(tg);
 if(ME.me.last_import&&!ME.viewing)app.append(el("p","dim","Last import: "+DT(ME.me.last_import.at)+", "+T(ME.me.last_import.at)+" · "+ME.me.last_import.added+" day"+(ME.me.last_import.added===1?"":"s")+" added, "+ME.me.last_import.skipped+" skipped (already on the Hub)."));
+app.append(el("h2","","Breakdown by week"),bkWeekCard());
 app.append(el("h2","","Weeks"),weeksTable(1000));
-app.append(el("h2","","Every day"));
+app.append(el("h2","","Every day"));app.append(el("p","s","Tap a day to see its income and expenses."));
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Day</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Pop</th><th class='hide-s'>Avg eff</th><th class='hide-s'>Recorded</th><th></th></tr>";
-(showAll?days:days.slice(0,31)).forEach(x=>{const tr=el("tr"),a=el("td"),b=el("b","",wd(x.day)+" "+md(x.day));a.append(b);if(x.source==="import")a.append(el("span","tag","Imported"));
+(showAll?days:days.slice(0,31)).forEach(x=>{const tr=el("tr"),a=el("td"),b=el("b","",(BKOPEN[x.day]?"▾ ":"▸ ")+wd(x.day)+" "+md(x.day));a.append(b);if(x.source==="import")a.append(el("span","tag","Imported"));
+/* Dec 18 2026: tap the day to open its breakdown under it */
+a.style.cursor="pointer";a.setAttribute("role","button");a.tabIndex=0;a.setAttribute("aria-expanded",BKOPEN[x.day]?"true":"false");
+a.onclick=()=>{BKOPEN[x.day]=!BKOPEN[x.day];if(BKOPEN[x.day])loadBK([x.day]);draw()};a.onkeydown=ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();a.onclick()}};
 const two=(cls,v)=>{const td=el("td",cls);td.append(el("span","hide-s",money(v)),el("span","show-s",ms(v)));return td};
 tr.append(a,two("amber",x.income),two(x.profit>=0?"ok":"bad",x.profit),el("td","hide-s",fmt(x.customers)),el("td","hide-s",x.pop==null?"—":String(x.pop)),el("td","hide-s",x.avgEff==null?"—":String(x.avgEff)),
 el("td","hide-s dim",x.source==="import"?"Company Console":T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:"")+(bytes[x.day]?" · "+size(bytes[x.day]):"")));
-const dc=el("td");if(ME.viewing){tr.append(dc);t.append(tr);return}const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
+const dc=el("td");if(ME.viewing){tr.append(dc);t.append(tr);if(BKOPEN[x.day]){const er=el("tr"),ec=el("td");ec.colSpan=8;ec.style.cssText="padding:6px 0 12px;background:#141418";ec.append(bkCard([BK[x.day]]));er.append(ec);t.append(er)}return}const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
 del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};
-dc.append(del);tr.append(dc);t.append(tr)});w.append(t);app.append(w);
+dc.append(del);tr.append(dc);t.append(tr);
+if(BKOPEN[x.day]){const er=el("tr"),ec=el("td");ec.colSpan=8;ec.style.cssText="padding:6px 0 12px;background:#141418";ec.append(bkCard([BK[x.day]]));er.append(ec);t.append(er)}});w.append(t);app.append(w);
 if(days.length>31){const mb=el("button","b5 full",showAll?"Show the newest 31 days":"Show all "+days.length+" days");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{showAll=!showAll;draw()};app.append(mb)}
 const what=el("p","dim","Each collected day holds Torn's report: rating, income and customers; funds, popularity, efficiency, environment and advertising; every employee's position, working stats, effectiveness and wage; stock and sales. Imported days hold what the Company Console recorded.");what.style.marginTop="10px";app.append(what)}
 /* ===== EMPLOYEE ASSIGNMENT (Dec 17 2026) - user: "Add the Employee Assignment features from the script to the HUB."

@@ -587,6 +587,23 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   const w3 = await post("/api", {s: s9, op: "valuewatch"});
   ok(w3.events.some(e => e.kind === "leave" && e.name === "Ysolde") && w3.moves[0].events.some(e => e.kind === "leave") && w3.current.length === 1, "leave found and flagged in the open comparison");
   vwEmps.push(vg); vwSecretary = false;
+  // Dec 18 2026: daily income / expenses breakdown
+  const bdays = q("SELECT day FROM company_day WHERE company_id = 900 ORDER BY day").map(r => r.day);
+  const bk = await post("/api", {s: s9, op: "breakdown", days: bdays.slice(-2).concat(["2001-01-01", "bad"])});
+  const bx = bk.days && bk.days[bk.days.length - 1];
+  ok(bk.ok && bk.days.length === Math.min(2, bdays.length) && bx.staff.length > 0 && bx.wages === bx.staff.reduce((t, e) => t + (e.wage || 0), 0)
+     && bx.profit === bx.income - bx.wages - bx.ads && Array.isArray(bx.products) && Array.isArray(bx.bought), "breakdown: income, each wage, ads, profit, products, stock bought (unknown days skipped)");
+  ok((await post("/api", {s: s9, op: "breakdown", days: []})).ok === false, "breakdown: needs days");
+  { const rec = (inS, sold) => JSON.stringify({company: {ID: 900, daily_income: 2000000, company_type: 1}, company_detailed: {advertising_budget: 100000},
+      company_employees: {"1": {name: "Ann", position: "Clerk", wage: 50000}},
+      company_stock: {"Teddy Bear": {cost: 5000, rrp: 9000, price: 9500, in_stock: inS, on_order: 0, sold_amount: sold, sold_worth: sold * 9500}}});
+    env.DB._db.prepare("INSERT INTO company_day (company_id, day, captured, by_pid, data, source) VALUES (900, '2030-01-01', 1, 666, ?, 'timer')").run(rec(100, 40));
+    env.DB._db.prepare("INSERT INTO company_day (company_id, day, captured, by_pid, data, source) VALUES (900, '2030-01-02', 2, 666, ?, 'timer')").run(rec(80, 50));
+    const bb = (await post("/api", {s: s9, op: "breakdown", days: ["2030-01-02"]})).days[0];
+    ok(bb.bought.length === 1 && bb.bought[0].qty === 30 && bb.boughtTotal === 150000 && bb.products[0].worth === 475000 && bb.profit === 2000000 - 50000 - 100000,
+      "breakdown: stock bought = received (80 - 100 + 50 = 30) x cost $5,000; product sold worth; profit unchanged");
+    env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900 AND day LIKE '2030-%'").run(); }
+  ok(homeT.includes("function bkCard(") && homeT.includes("Breakdown by week") && homeT.includes("Profit after stock bought"), "page: breakdown on Overview and Days");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
   Date.now = () => T0; }
 
