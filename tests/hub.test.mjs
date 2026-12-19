@@ -610,8 +610,15 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
     const bb = (await post("/api", {s: s9, op: "breakdown", days: ["2030-01-02"]})).days[0];
     ok(bb.bought.length === 1 && bb.bought[0].qty === 30 && bb.boughtTotal === 150000 && bb.products[0].worth === 475000 && bb.profit === 2000000 - 50000 - 100000,
       "breakdown: stock bought = received (80 - 100 + 50 = 30) x cost $5,000; product sold worth; profit unchanged");
+    // Dec 19 2026 (Overview revamp): each product carries received / in stock / on order for the Stock tile
+    const pp = bb.products[0];
+    ok(pp.made === 30 && pp.in === 80 && pp.ord === 0 && pp.bought === true && pp.sold === 50, "breakdown: product received 30, 80 left in stock, nothing on order");
+    const b1 = (await post("/api", {s: s9, op: "breakdown", days: ["2030-01-01"]})).days[0];
+    ok(b1.products[0].made === null && b1.boughtTotal === null, "breakdown: no day before stored -> received and stock bought unknown (never estimated)");
     env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900 AND day LIKE '2030-%'").run(); }
   ok(homeT.includes("function bkCard(") && homeT.includes("Breakdown by week") && homeT.includes("Profit after stock bought"), "page: breakdown on Overview and Days");
+  ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
+    && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
   Date.now = () => T0; }
 

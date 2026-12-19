@@ -1275,7 +1275,13 @@ async function doApi(env, ctx, req) {
       else if (d.console && Array.isArray(d.console.emp)) staff = d.console.emp.map(e => ({name: String(e.name || ""), position: String(e.position || ""), wage: num(e.wage)}));
       staff.sort((a, b) => (b.wage || 0) - (a.wage || 0));
       const st = sm.stock, pv = sums[prevDay] && sums[prevDay].stock;
-      const products = st ? st.items.map(i => ({name: i.name, sold: i.sold, worth: i.worth, price: i.price})) : [];
+      // Dec 19 2026 (Overview revamp: "an indication of produced/remaining stock"): each product also carries what was
+      // made / received that day (Torn's created_amount, else in stock - the day before's in stock + sold; blank when
+      // the day before isn't stored or the sum comes out negative), what is left in stock, on order, and the storage
+      const products = st ? st.items.map(i => { const p = pv ? pv.items.find(x => x.name === i.name) : null;
+        let made = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
+        if (made != null && made < 0) made = null;
+        return {name: i.name, sold: i.sold, worth: i.worth, price: i.price, made, in: i.in, ord: i.ord, bought: i.cost > 0, unit: unitOf(i.name)}; }) : [];
       // received = in stock - the day before's in stock + sold (the same sum as the Stock tab's "made / received");
       // needs the day before's record; a negative result (a manual change the sum can't explain) counts as unknown
       const bought = [];
@@ -1286,7 +1292,7 @@ async function doApi(env, ctx, req) {
         bought.push({name: i.name, qty, cost: i.cost, total: qty != null ? qty * i.cost : null}); });
       const bt = bought.filter(b => b.total != null);
       return {day, source: recs[day].source || null, income: sm.income ?? null, wages: sm.wages ?? null, ads: sm.ads ?? null, profit: sm.profit ?? null,
-        staff, products, bought, boughtTotal: bt.length ? bt.reduce((t, b) => t + b.total, 0) : (bought.length ? null : 0),
+        staff, products, space: st ? st.space : null, bought, boughtTotal: bt.length ? bt.reduce((t, b) => t + b.total, 0) : (bought.length ? null : 0),
         boughtKnown: bought.every(b => b.total != null)};
     });
     return json({ok: true, days: out});
@@ -1899,6 +1905,21 @@ main{max-width:1080px}
 .dl:hover,.dl:focus-visible{background:#2a2414}
 .strip select{background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;font-size:14px;min-height:38px}
 .tag.am{background:#3a2a10;color:#f0c060;margin-left:0}.tag.ok{background:#12301c;color:#4ade80;margin-left:0}
+/* Overview (Dec 19 2026): figure tiles with up/down markers, grouped breakdown tiles */
+.ovk{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:6px 0 4px}
+.ovt{padding:10px 12px}.ovt .v{font-size:21px;margin-top:2px}.ovt .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
+.chip{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#1b1b21;color:#a6a6b0;white-space:nowrap}
+.chip.ok{background:#12301c;color:#4ade80}.chip.bad{background:#3a1616;color:#f87171}
+.bkt{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:start;margin-top:6px}
+.grp{padding:10px 12px}.grp .gh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px}
+.grp .gh .k{font-size:12px;font-weight:700;color:#e8e8ea;text-transform:uppercase;letter-spacing:.04em}.grp .gh .v{font-size:16px}
+.grp .en{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:6px 0;border-top:1px solid #222229;font-size:13px}
+.grp .en .n{min-width:0;overflow-wrap:anywhere}.grp .en small{display:block;font-size:11px;color:#a6a6b0}.grp .en>span:last-child{white-space:nowrap;font-weight:600}
+.grp .en.tot{border-top:1px solid #3a3a44;font-weight:700}.grp .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
+.grp .bar{height:6px;background:#222229;border-radius:4px;margin-top:8px;overflow:hidden}.grp .bar i{display:block;height:100%;background:#f0a020}
+@media(max-width:900px){.bkt{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:600px){.ovk,.bkt{grid-template-columns:minmax(0,1fr)}.ovt{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px}.ovt .chips{margin-top:0;flex-direction:column;align-items:flex-end;grid-row:1/3;grid-column:2}.ovt .s{grid-column:1}}
 .cols{display:grid;gap:14px}
 @media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}.cols.c2r{grid-template-columns:minmax(0,1fr) minmax(0,1.6fr)}}
 .cols h2:first-child{margin-top:0}
@@ -1997,35 +2018,12 @@ function wsum(B,wk,only){const ds=[];for(let i=6;i>=0;i--){const k=addD(wk,-i);i
 const s=f=>ds.reduce((t,d)=>t+(d[f]||0),0),av=f=>{const x=ds.map(d=>d[f]).filter(v=>v!=null);return x.length?Math.round(x.reduce((a,b)=>a+b,0)/x.length):null};
 return {n:ds.length,income:s("income"),profit:s("profit"),customers:s("customers"),avgEff:av("avgEff"),present:ds.map(d=>{const g=new Date(d.day+"T12:00:00Z").getUTCDay();return (7-g)%7})}}
 // --- shared pieces -------------------------------------------------------------------------------------------
-function todayTiles(){const d=OV.days[0],L=OV.latest||{};const g=el("div","grid g4");
-g.append(tile("Daily income",money(d.income),"amber",fmt(d.customers)+" customers · "+md(d.day)),
-tile("Net profit",money(d.profit),d.profit>=0?"ok":"bad","after wages "+ms(d.wages)+" and ads "+ms(d.ads)),
-tile("Weekly income (Torn)",money(d.weekly),"","rolling 7 days"+(d.rating!=null?" · "+d.rating+"★":"")),
-tile("Trains left",L.trains_left==null?"—":String(L.trains_left),"",L.staff_at?"updated "+T(L.staff_at):"at the daily read"));return g}
-function staffStrip(){const L=OV.latest;const s=el("div","strip");if(!L){s.append(el("span","dim","No collected record yet."));return s}
-s.append(el("span","tag am","Record "+md(L.day)+" · "+T(L.captured)));
-s.append(el("span","dim",L.trains_left===0?"No trains left - staff updates resume after the next daily read.":(L.staff_at?"Staff updated "+T(L.staff_at)+" · ":"")+(L.trains_left==null?"":L.trains_left+" trains left · ")+"employees and trains update every 15 minutes until 0 trains."));return s}
-function empBars(){const box=el("div","rows");const list=OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0));
-if(!list.length)box.append(el("div","row dim","No employees on record."));
-list.forEach(e=>{const r=el("div","row"),m=el("div","m"),nm=el("b","",e.name+" ");nm.append(el("span","dim",e.position));const bar=el("div","bar"),i=el("i");
-i.style.width=Math.max(2,Math.min(100,(e.eff||0)/1.5))+"%";i.style.background=effCol(e.eff);bar.append(i);m.append(nm,bar);
-const rt=el("div","r"),v=el("b","",e.eff==null?"—":String(e.eff));v.style.color=effCol(e.eff);rt.append(v,el("div","s",e.wage!=null?ms(e.wage)+"/day":""));r.append(m,rt);box.append(r)});return box}
+/* (Dec 19 2026: the old Overview tiles, trains strip, employee bars and income/profit graph were removed with the
+   Overview revamp; the Overview is now drawn by ovTiles / ovBreakdown below) */
 function logRows(n){const box=el("div","rows");const L=(OV.log||[]).slice(0,n);if(!L.length)box.append(el("div","row dim","Nothing yet. The first entry appears at the next read."));
 L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||"");h.append(el("b",x.ok?"ok":wait?"amber":"bad",x.ok?"OK":wait?"Waiting":"Problem"),el("span","dim"," "+(x.kind==="staff"?"staff update":"daily read")+" · "+DT(x.at)+", "+T(x.at)));
 m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
 // the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
-function chart(){const last=OV.days.slice(0,30).reverse();const wrap=el("div","card");if(!last.length){wrap.append(el("p","dim","No days yet."));return wrap}
-const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?190:210,pl=52,pb=24,top=10;/* drawn at the card's width so the axis text stays readable on a phone */const mx=Math.max(1,...last.map(d=>Math.max(d.income||0,d.profit||0))),mn=Math.min(0,...last.map(d=>d.profit||0));
-const y=v=>(H-pb)-(v-mn)/(mx-mn)*(H-pb-top),bw=(W-pl-6)/last.length;let s="";
-const ticks=[mn<0?mn:null,0,mx/2,mx].filter(v=>v!==null);
-ticks.forEach(v=>{s+="<line x1='"+pl+"' x2='"+W+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+ms(v)+"</text>"});
-last.forEach((d,i)=>{const x=pl+i*bw+1,w=Math.max(1,bw-3);const inc=Math.max(0,d.income||0),pr=d.profit||0;
-s+="<rect x='"+x+"' y='"+y(inc)+"' width='"+w+"' height='"+Math.max(0,y(0)-y(inc))+"' rx='2' fill='#f0a020' opacity='.35'><title>"+md(d.day)+": income "+money(d.income)+"</title></rect>";
-s+="<rect x='"+(x+w*0.2)+"' y='"+(pr>=0?y(pr):y(0))+"' width='"+(w*0.6)+"' height='"+Math.abs(y(pr)-y(0))+"' rx='2' fill='"+(pr>=0?"#4ade80":"#f87171")+"'"+(d.source==="import"?" opacity='.6'":"")+"><title>"+md(d.day)+": profit "+money(d.profit)+(d.source==="import"?" (imported)":"")+"</title></rect>";
-if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10' text-anchor='middle'>"+md(d.day)+"</text>"});
-const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Daily income and net profit, last "+last.length+" recorded days");sv.innerHTML=s;
-const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020;opacity:.5'></i>Income</span><span><i style='background:#4ade80'></i>Net profit</span><span><i style='background:#4ade80;opacity:.6'></i>Imported day</span>";
-lg.append(el("span","","Last "+last.length+" recorded days"));wrap.append(sv,lg);return wrap}
 /* --- STOCK tab (Dec 15 2026: "A. Stock tab, build it into the HUB and Script. B. Yes. C. Yes. D. Yes.") ----------
    One Hub request (op stock) gives the days, the latest position, weeks, price groups and alerts. The alert level and
    switches are remembered on this browser (tcd_stock_alert) and sent with the request. */
@@ -2274,14 +2272,75 @@ if(new Date().getUTCDay()===0&&new Date().getUTCHours()>=18)Rt.append(el("p","s 
 /* 6 role composition */
 const h6=el("h2","","6 · Role composition ");h6.append(el("span","dim","6 companies just above you on "+md(R.day)));Rt.append(h6,benchCard());
 cols.append(L,Rt);app.append(cols)}
-function drawOverview(){app.append(scriptStrip());app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
-const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart());
-/* Dec 18 2026: the latest day's income / expenses breakdown */
-if(OV.days.length){const ld=OV.days[0].day;loadBK([ld]);L.append(el("h2","","Breakdown · "+wd(ld)+" "+md(ld)),bkCard([BK[ld]]))}
-L.append(el("h2","","Weeks"),weeksTable(5));
-R.append(el("h2","","Re-rank forecast"),rerankCard(),el("h2","","Employees · "+OV.employees.length),empBars(),el("h2","","Collection log"),logRows(6));
-const more=el("a","dim","See the full log →");more.href="#collection";more.style.display="block";more.style.marginTop="6px";R.append(more);
-cols.append(L,R);app.append(cols)}
+/* OVERVIEW (Dec 19 2026 revamp - user: "make it much easier to read while removing guesses and only reporting accurate
+   information." Asked for: daily income / expenses / net, weekly income / expenses / net, up/down markers against
+   earlier days and weeks, the income and profit as a breakdown (not a graph) in grouped tiles: sales, expenses and
+   made / remaining stock. Removed from the Overview: trains, the graph, the re-rank forecast, the collection log and
+   the employees (they have their own tab)).
+   Nothing is estimated. Every figure is Torn's own (from the stored daily records) or a plain sum of them; a figure
+   that needs a day the Hub doesn't have shows "—" and names the missing days.
+     daily expenses = wages + advertising + stock bought (stock bought only for products with a buy cost)
+     net            = income - expenses
+     weekly income  = Torn's own rolling 7-day figure on that day's record
+     weekly expenses= the same 7 days' expenses added up (needs all 7 stored)
+   Markers: the change against the day before and the same weekday a week earlier (daily), and against the 7 days
+   ending 1 / 2 / 3 weeks earlier (weekly). Green = better for the company (income up, expenses down). */
+const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
+function ovDay(k){const s=OV.days.find(x=>x.day===k);if(!s||s.income==null)return null;const b=BK[k],known=b&&!b.loading&&!b.missing;
+const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s.ads||0)+(bought||0);
+return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
+function ovWeek(w){const end=addD(OV.days[0].day,-7*w),ks=[];for(let i=6;i>=0;i--)ks.push(addD(end,-i));
+const ds=ks.map(ovDay),miss=ks.filter((k,i)=>!ds[i]),e=ds[6],all=!miss.length&&ds.every(x=>x.exp!=null);
+const exp=all?ds.reduce((t,x)=>t+x.exp,0):null,inc=e&&e.weekly!=null?e.weekly:null;
+return {end,start:ks[0],income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss,loading:ds.some(x=>x&&x.loading)}}
+/* one marker: the % change from an earlier figure; "—" when that figure isn't stored */
+function chip(lbl,cur,prev,goodUp){const c=el("span","chip");if(cur==null||prev==null||prev===0){c.textContent=lbl+" —";c.title="No stored figure to compare with";return c}
+const p=(cur-prev)/Math.abs(prev)*100,up=p>=0.05,dn=p<=-0.05;c.textContent=(up?"▲ ":dn?"▼ ":"= ")+(up||dn?Math.abs(p).toFixed(1)+"% ":"")+lbl;
+if(up||dn)c.classList.add(up===goodUp?"ok":"bad");c.title=lbl+": "+money(prev);return c}
+function ovTile(k,v,cls,chips,sub){const t=el("div","tile ovt"),a=el("div","ovh");a.append(el("div","k",k),el("div","v"+(v!=null&&cls?" "+cls:""),v==null?"—":money(v)));t.append(a);
+const c=el("div","chips");(chips||[]).forEach(x=>c.append(x));t.append(c);if(sub)t.append(el("div","s",sub));return t}
+const missTxt=m=>"No record for "+m.map(md).join(", ");
+function ovTiles(){const D=OV.days[0].day,d0=ovDay(D)||{},d1=ovDay(addD(D,-1)),d7=ovDay(addD(D,-7)),y="vs "+wd(addD(D,-1)),lw="vs last "+wd(D),box=el("div");
+const g1=el("div","ovk");
+g1.append(ovTile("Daily income",d0.income,"amber",[chip(y,d0.income,d1&&d1.income,true),chip(lw,d0.income,d7&&d7.income,true)],d0.customers!=null?fmt(d0.customers)+(d0.customers===1?" customer":" customers"):""),
+ovTile("Daily expenses",d0.exp,"bad",[chip(y,d0.exp,d1&&d1.exp,false),chip(lw,d0.exp,d7&&d7.exp,false)],d0.loading?"Loading…":"wages "+ms(d0.wages)+" · ads "+ms(d0.ads)+(d0.bought?" · stock "+ms(d0.bought):"")),
+ovTile("Net daily income",d0.net,d0.net>=0?"ok":"bad",[chip(y,d0.net,d1&&d1.net,true),chip(lw,d0.net,d7&&d7.net,true)],"income − expenses"));
+const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
+const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
+const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?missTxt(w0.miss)+" - can't be totalled":"";
+g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
+ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days added up"),
+ovTile("Net weekly income",w0.net,w0.net>=0?"ok":"bad",ch("net",true),why||"weekly income − weekly expenses"));
+const h1=el("h2","","Today ");h1.append(el("span","dim",wd(D)+" "+md(D)+" report"));
+const h2=el("h2","","This week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)));
+box.append(h1,g1,h2,g2);return box}
+/* the latest day's breakdown as grouped tiles. group(title, total text, colour, [[label, value, small note, colour]], note) */
+function ovGroup(title,total,cls,rows,note){const t=el("div","tile grp"),h=el("div","gh");h.append(el("span","k",title),el("span","v"+(cls?" "+cls:""),total));t.append(h);
+rows.forEach(r=>{const e=el("div","en"+(r[4]?" tot":"")),a=el("span","n",r[0]);if(r[2])a.append(el("small","",r[2]));e.append(a,el("span",r[3]||"",r[1]));t.append(e)});
+if(note)t.append(el("div","s",note));return t}
+function ovBreakdown(k){const b=BK[k],box=el("div","bkt");if(!b||b.loading){box.append(el("p","dim","Loading…"));return box}if(b.missing){box.append(el("p","dim","No stored record."));return box}
+const s=OV.days.find(x=>x.day===k)||{},P=b.products||[];
+/* sales: each product's amount sold and what it brought in (Torn's sold worth) */
+const sales=P.map(p=>[p.name,p.worth==null?"—":money(p.worth),qty(p.sold,p.unit||"")+" sold"]);if(s.customers!=null)sales.push(["Customers",fmt(s.customers)]);
+box.append(ovGroup("Sales",money(b.income),"amber",sales,P.length?null:"No products on this record."));
+/* stock: made / received, sold, left in stock (storage used), on order */
+if(P.length){const st=[];P.forEach(p=>{const u=p.unit||"",nm=P.length>1?p.name+" · ":"";st.push([nm+(p.bought?"Received":"Made"),qty(p.made,u),p.made==null?"needs the day before's record":""],[nm+"Sold",qty(p.sold,u)],[nm+"In stock",qty(p.in,u)]);if(p.bought||p.ord)st.push([nm+"On order",qty(p.ord,u)])});
+const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",st);
+if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);g.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}box.append(g)}
+/* net income: the day's sum */
+const net=b.boughtTotal==null?null:b.income-(b.wages||0)-(b.ads||0)-b.boughtTotal,nr=[["Income",money(b.income),"","amber"],["Wages","−"+money(b.wages),"","bad"],["Advertising","−"+money(b.ads),"","bad"]];
+if(P.some(p=>p.bought))nr.push(["Stock bought",b.boughtTotal==null?"unknown":"−"+money(b.boughtTotal),"","bad"]);nr.push(["Net income",money(net),"",net==null?"":net>=0?"ok":"bad",true]);
+box.append(ovGroup("Net income",money(net),net==null?"":net>=0?"ok":"bad",nr,b.boughtTotal==null?"Stock bought isn't known (no stock record the day before), so this can't be totalled.":null));
+/* wages: each employee's wage on that day's record */
+box.append(ovGroup("Wages",money(b.wages),"bad",(b.staff||[]).map(e=>[e.name,money(e.wage),e.position]),(b.staff||[]).length+" employees"));
+/* running costs: advertising and stock bought */
+const rc=[["Advertising",money(b.ads),"daily budget"]];if(P.some(p=>p.bought)){(b.bought||[]).forEach(x=>rc.push([x.name,x.total==null?"unknown":money(x.total),x.qty==null?"no record the day before":fmt(x.qty)+" × "+money(x.cost)]))}
+else rc.push(["Stock bought","none","the stock has no buy cost","dim"]);
+box.append(ovGroup("Running costs",money((b.ads||0)+(b.boughtTotal||0)),"bad",rc));return box}
+function drawOverview(){app.append(scriptStrip());if(!OV.days.length){app.append(el("p","dim","No days yet."));return}
+const D=OV.days[0].day,need=[];for(let i=0;i<7*OVW+1;i++)need.push(addD(D,-i));loadBK(need.slice(0,31).filter(k=>OV.days.some(x=>x.day===k)));
+const s=el("div","strip");s.append(el("span","tag am",wd(D)+" "+md(D)),el("span","dim","Figures from Torn's daily report, read by the Hub at "+T(OV.days[0].captured)+(OV.days[0].source==="import"?" (imported)":"")+"."));app.append(s);
+app.append(ovTiles());const h=el("h2","","Income and profit ");h.append(el("span","dim",wd(D)+" "+md(D)));app.append(h,ovBreakdown(D))}
 function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=x.bytes});const days=OV.days,imp=days.filter(x=>x.source==="import").length;
 const tg=el("div","grid g4");tg.append(tile("Days recorded",String(days.length),"amber",imp?(days.length-imp)+" collected · "+imp+" imported":"collected by the Hub"),tile("Stored size",size(d.bytes)),
 tile("First day",days.length?md(days[days.length-1].day):"—","",days.length?days[days.length-1].day.slice(0,4):""),tile("Latest day",days.length?md(days[0].day):"—","",days.length?days[0].day.slice(0,4):""));app.append(tg);
