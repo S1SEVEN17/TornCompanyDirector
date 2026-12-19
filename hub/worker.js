@@ -2401,7 +2401,8 @@ async function diagBandTest(env, req) {
     if (d.error) { out.levels.push({stars: st, error: d.error}); continue; }
     const list = d.search || d.companies || d.results || [];
     const ids = list.map(c => c.id);
-    const snap = ids.length ? ((await env.DB.prepare(`SELECT company_id, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity FROM field_day WHERE type = ? AND day = ? AND company_id IN (${ids.map(() => "?").join(",")})`).bind(type, snapDay, ...ids).all()).results || []) : [];
+    // the whole type's saved day (D1 allows 100 bound values, so no IN list of 100 ids)
+    const snap = ((await env.DB.prepare("SELECT company_id, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity FROM field_day WHERE type = ? AND day = ?").bind(type, snapDay).all()).results || []);
     const sm = new Map(snap.map(r => [r.company_id, r])); let same = 0, diffIncome = 0, missing = 0, diffStaff = 0;
     list.forEach(c => { const r = sm.get(c.id); if (!r) { missing++; return; }
       const inc = num(c.income && c.income.weekly) === r.weekly_income && num(c.income && c.income.daily) === r.daily_income
