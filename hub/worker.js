@@ -2399,13 +2399,14 @@ async function diagBandTest(env, req) {
     // [Torn API call - TornCompanyDirector] v2 company/search - one star level of the director's company type (test)
     const d = await torn(`https://api.torn.com/v2/company/search?filters=${encodeURIComponent("type:Equal:" + type + ",rating:Equal:" + st)}&limit=100&offset=0&key=${encodeURIComponent(key)}`).catch(e => ({error: e.code || e.message}));
     if (d.error) { out.levels.push({stars: st, error: d.error}); continue; }
-    const list = d.companies || d.company || [];
+    const list = d.search || d.companies || d.results || [];
     const ids = list.map(c => c.id);
     const snap = ids.length ? ((await env.DB.prepare(`SELECT company_id, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity FROM field_day WHERE type = ? AND day = ? AND company_id IN (${ids.map(() => "?").join(",")})`).bind(type, snapDay, ...ids).all()).results || []) : [];
     const sm = new Map(snap.map(r => [r.company_id, r])); let same = 0, diffIncome = 0, missing = 0, diffStaff = 0;
     list.forEach(c => { const r = sm.get(c.id); if (!r) { missing++; return; }
-      const inc = num(c.weekly_income) === r.weekly_income && num(c.daily_income) === r.daily_income && num(c.weekly_customers) === r.weekly_customers && num(c.daily_customers) === r.daily_customers;
-      const emp = c.employees || {}; const staff = num(emp.hired ?? c.employees_hired) === r.hired && num(emp.capacity ?? c.employees_capacity) === r.capacity;
+      const inc = num(c.income && c.income.weekly) === r.weekly_income && num(c.income && c.income.daily) === r.daily_income
+        && num(c.customers && c.customers.weekly) === r.weekly_customers && num(c.customers && c.customers.daily) === r.daily_customers;
+      const emp = c.employees || {}; const staff = num(emp.hired) === r.hired && num(emp.capacity) === r.capacity;
       if (inc) same++; else diffIncome++; if (!staff) diffStaff++; });
     out.levels.push({stars: st, returned: list.length, allThisStar: list.every(c => num(c.rating) === st), keys: Object.keys(list[0] || {}).join(","),
       meta: d._metadata ? JSON.stringify(d._metadata).slice(0, 200) : null, matchSnapshot: same, incomeDiffers: diffIncome, staffDiffers: diffStaff, notInSnapshot: missing});
