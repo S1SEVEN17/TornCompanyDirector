@@ -2319,9 +2319,9 @@ const pos={};ps.forEach(p=>{const n=String(p.name||p.title||"").trim();if(!n)ret
 pos[n]=o&&(Number(o.man)||Number(o.int)||Number(o.end))?{man:Number(o.man)||0,int:Number(o.int)||0,end:Number(o.end)||0}:asReq(p)});
 AS={pos,plan:data&&data.rosterPlan&&typeof data.rosterPlan==="object"?data.rosterPlan:null,
 err:co?"":(r.ok?"Torn's reference data has no positions for this company type.":(r.error||"Couldn't load the position requirements."))}}
-catch(e){AS={pos:{},plan:null,err:"Couldn't load the position requirements."}}ASLOAD=false;if(TAB==="employees")draw()}
+catch(e){AS={pos:{},plan:null,err:"Couldn't load the position requirements."}}ASLOAD=false;if(TAB==="employees"||TAB==="rankings")draw()}
 function asCfg(){const c=(AS&&AS.plan)||{};return {slots:c.slots||{},order:Array.isArray(c.order)?c.order:null,pins:c.pins||{},excluded:c.excluded||[],usePriority:c.usePriority===true}}
-function asReqs(p){const c=AS.pos[p];if(!c)return [];return ["man","int","end"].filter(s=>Number(c[s])>0).map(s=>({stat:s,req:Number(c[s])})).sort((a,b)=>b.req-a.req)}
+function asReqs(p){if(!AS||!AS.pos)return [];const c=AS.pos[p];if(!c)return [];return ["man","int","end"].filter(s=>Number(c[s])>0).map(s=>({stat:s,req:Number(c[s])})).sort((a,b)=>b.req-a.req)}
 function asPositions(){return Object.keys(AS.pos).filter(p=>asReqs(p).length)}
 function asOrder(){const c=asCfg(),ps=asPositions(),o=(c.order||[]).filter(p=>ps.includes(p));ps.forEach(p=>{if(!o.includes(p))o.push(p)});return o}
 function asWeight(p){const o=asOrder(),i=o.indexOf(p);return i<0?1:1+(o.length-1-i)*AS_STEP}
@@ -2400,7 +2400,10 @@ const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>You</
 b.rows.forEach(r=>{const tr=el("tr"),ty=el("td","",String(r.target)),c=(b.changes||[]).find(x=>x.pos===r.pos);if(c)ty.append(el("span","tag am",(c.to>c.from?"▲":"▼")+" was "+c.from));ty.append(el("span","sub",(r.share*100).toFixed(0)+"% of staff"));
 const dl=el("td",r.delta>0?"ok":r.delta<0?"bad":"dim",r.delta>0?"+"+r.delta:r.delta?String(r.delta):"—");if(r.delta)dl.style.fontWeight="700";tr.append(el("td","",r.pos),el("td","",String(r.mine)),ty,dl);t.append(tr)});w.append(t);box.append(w);
 /* who to move: for each surplus role, the employee who loses least by leaving it; for each shortfall, whoever gains most by taking it */
-if(diffs.length){const sur=b.rows.filter(r=>r.delta<0),sho=b.rows.filter(r=>r.delta>0),cand=[];
+/* Dec 19 2026 fix: the Rankings tab shows this card too, where the position requirements (AS) may not be loaded yet -
+   the move suggestions wait for them instead of failing (that error blanked the whole page) */
+if(diffs.length&&!AS){if(!ASLOAD)asLoad();box.append(el("p","dim","Loading position requirements for the move suggestions…"))}
+if(diffs.length&&AS){const sur=b.rows.filter(r=>r.delta<0),sho=b.rows.filter(r=>r.delta>0),cand=[];
 sur.forEach(sp=>{OV.employees.filter(e=>e.position===sp.pos).forEach(e=>{sho.forEach(sf=>{const now=Number(e.eff)||0,to=effInPos(e,sf.pos);if(to===null)return;cand.push({name:e.name||e.id,from:sp.pos,to:sf.pos,now,after:Math.round(to),delta:Math.round(to)-now})})})});
 cand.sort((a,c)=>c.delta-a.delta);const pk=[],used={},fill={};sho.forEach(sf=>{fill[sf.pos]=sf.delta});cand.forEach(c=>{if(used[c.name]||!(fill[c.to]>0))return;used[c.name]=1;fill[c.to]--;pk.push(c)});
 if(pk.length){box.append(el("p","dim","Best employees to move, ranked by effectiveness change:"));const w2=el("div","tw"),t2=el("table");t2.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th><th>Eff after</th><th>Δ</th></tr>";

@@ -657,6 +657,7 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
      && rk.rivals.length >= 2 && rk.rivals.some(r => r.mine) && Array.isArray(rk.sundays) && rk.typeName !== undefined, "rankings: newest full report day, movement per day, rivals, Sundays");
   ok((await post("/api", {s: rs, op: "rank_set", mode: "all"})).mode === "all", "toggle: All of your type");
   ok(homeT.includes('["rankings","Rankings"]') && homeT.includes("function drawRankings(") && homeT.includes("Within your range"), "page: Rankings tab");
+  ok(homeT.includes("function asReqs(p){if(!AS||!AS.pos)return [];") && homeT.includes("if(diffs.length&&!AS){if(!ASLOAD)asLoad();"), "page: role composition on Rankings waits for the position requirements (no blank page)");
   bandDone.clear(); Date.now = () => T0; }
 
 // 8. misc
