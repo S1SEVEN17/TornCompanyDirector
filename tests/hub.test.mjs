@@ -656,6 +656,10 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   ok(rk.day === q("SELECT MAX(day) d FROM field_run WHERE complete = 1")[0].d && rk.movement.length >= 2 && rk.movement.every(m => m.total > 0)
      && rk.rivals.length >= 2 && rk.rivals.some(r => r.mine) && Array.isArray(rk.sundays) && rk.typeName !== undefined, "rankings: newest full report day, movement per day, rivals, Sundays");
   ok((await post("/api", {s: rs, op: "rank_set", mode: "all"})).mode === "all", "toggle: All of your type");
+  const SS = rk.standings, mr = rk.me.rating;
+  ok(SS && SS.all.place === rk.me.place && SS.all.size === rk.total && SS.same.near.every(r => r.rating === mr) && SS.higher.near.every(r => r.mine || r.rating > mr)
+     && SS.both.near.every(r => r.rating >= mr) && SS.same.near.some(r => r.mine) && SS.higher.near.some(r => r.mine) && SS.higher.others === rk.near.length * 0 + SS.higher.size - 1
+     && SS.both.size === SS.same.size + SS.higher.size - 1, "standing filters: everyone / same stars / above / same + above, you placed in each");
   ok(homeT.includes('["rankings","Rankings"]') && homeT.includes("function drawRankings(") && homeT.includes("Within your range"), "page: Rankings tab");
   ok(homeT.includes("function asReqs(p){if(!AS||!AS.pos)return [];") && homeT.includes("if(diffs.length&&!AS){if(!ASLOAD)asLoad();"), "page: role composition on Rankings waits for the position requirements (no blank page)");
   bandDone.clear(); Date.now = () => T0; }

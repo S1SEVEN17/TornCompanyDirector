@@ -1335,6 +1335,18 @@ async function doApi(env, ctx, req) {
       out.near = rows.slice(Math.max(0, i - 5), i + 6).map(r => Object.assign({}, r, {mine: r.id === cid}));
       out.gapAbove = i > 0 ? rows[i - 1].weekly - me.weekly : null;
       out.gapBelow = rows[i + 1] ? me.weekly - rows[i + 1].weekly : null;
+      // STANDING FILTERS (Dec 19 2026) - user: "Add filters on the "Standings" This should help showing your ranking
+      // compared to the same, or higher rated companies, or both." Same report day; your company is always placed in
+      // the list (for "higher" it is ranked among companies rated above you). place = your place in that list.
+      const st = {all: () => true, same: r => r.rating === me.rating, higher: r => r.rating > me.rating, both: r => r.rating >= me.rating};
+      out.standings = {};
+      Object.keys(st).forEach(k => {
+        const f = rows.filter(r => r.id === cid || st[k](r)), j = f.findIndex(r => r.id === cid);
+        out.standings[k] = {size: f.length, others: f.length - 1, place: j + 1,
+          ahead: f.length > 1 ? Math.round((f.length - 1 - j) / (f.length - 1) * 1000) / 10 : null,
+          near: f.slice(Math.max(0, j - 5), j + 6).map(r => Object.assign({}, r, {mine: r.id === cid, list: f.indexOf(r) + 1})),
+          gapAbove: j > 0 ? f[j - 1].weekly - me.weekly : null, gapBelow: f[j + 1] ? me.weekly - f[j + 1].weekly : null};
+      });
       // movement: your place on every full report day in the last month, with the companies just above / below
       const since = addDays(day, -30);
       const runs = (((await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day >= ? AND day <= ? ORDER BY day DESC").bind(type, since, day).all()).results) || []).map(r => r.day);
@@ -2223,12 +2235,17 @@ const t1=tile("Your place · everyone of your type",M.place+" of "+fmt(R.total),
 const t2=tile("At "+M.rating+"★",M.starPlace+" of "+M.starSize,"");if(M.sunStarPlace!=null)sub(t2).append(rkDelta(M.starPlace,M.sunStarPlace,true),el("span","dim"," since Sun "+md(M.sunDay)));else sub(t2,"your star level");
 const S0=(R.sundays||[])[0];g.append(t1,t2,tile("Weekly income",ms(M.weekly),"","daily "+ms(M.daily)),tile("Last Sunday",S0&&S0.place?S0.place+" · "+S0.rating+"★":"—","",S0?"Sun "+md(S0.day)+" report":"no Sunday report yet"));app.append(g);
 const cols=el("div","cols c2"),L=el("div"),Rt=el("div");
-/* 1 standing */
+/* 1 standing - with the Dec 19 2026 filters (everyone / same stars / higher stars / same + higher), remembered on this browser */
 const h1=el("h2","","1 · Standing ");h1.append(el("span","dim",md(R.day)+" report · companies around you"));L.append(h1);
+const SF=[["all","Everyone"],["same",M.rating+"★"],["higher","Above "+M.rating+"★"],["both",M.rating+"★ and above"]];
+let fk="all";try{fk=localStorage.getItem("tcd_rank_filter")||"all"}catch(e){}if(!R.standings||!R.standings[fk])fk="all";
+const fs=el("div","seg");fs.style.marginBottom="8px";SF.forEach(x=>{const bt=el("button",fk===x[0]?"on":"",x[1]);bt.type="button";bt.onclick=()=>{try{localStorage.setItem("tcd_rank_filter",x[0])}catch(e){}draw()};fs.append(bt)});L.append(fs);
+const SD=(R.standings&&R.standings[fk])||{near:R.near,gapAbove:R.gapAbove,gapBelow:R.gapBelow,place:M.place,size:R.total,others:R.total-1,ahead:M.ahead};
+L.append(el("p","s",SD.others?"You: "+SD.place+" of "+fmt(SD.size)+(fk==="higher"?" (ranked among the "+fmt(SD.others)+" companies rated above you)":"")+" · ahead of "+(SD.ahead==null?"—":SD.ahead+"%"):"No "+(fk==="higher"?"companies rated above you":"other companies")+" on this report day."));
 let w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Cust/day</th><th class='hide-s'>$ / cust</th><th>Staff</th></tr>";
-R.near.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""));nm.append(r.mine?el("b","",r.name+" (you)"):document.createTextNode(r.name));
-tr.append(el("td","l"+(r.mine?" amber":""),String(r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.dc==null?"—":fmt(r.dc)),el("td","hide-s",r.dc?ms(Math.round(r.daily/r.dc)):"—"),el("td","",r.hired==null?"—":r.hired+"/"+r.capacity));t.append(tr)});w.append(t);L.append(w);
-L.append(el("p","s",(R.gapAbove!=null?"Gap: "+ms(R.gapAbove)+" to the company above":"Top of your type")+(R.gapBelow!=null?", "+ms(R.gapBelow)+" ahead of the one below":"")+". Staff counted around midnight."));
+SD.near.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""));nm.append(r.mine?el("b","",r.name+" (you)"):document.createTextNode(r.name));
+tr.append(el("td","l"+(r.mine?" amber":""),String(r.list||r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.dc==null?"—":fmt(r.dc)),el("td","hide-s",r.dc?ms(Math.round(r.daily/r.dc)):"—"),el("td","",r.hired==null?"—":r.hired+"/"+r.capacity));t.append(tr)});w.append(t);L.append(w);
+L.append(el("p","s",(SD.gapAbove!=null?"Gap: "+ms(SD.gapAbove)+" to the company above":"Top of this list")+(SD.gapBelow!=null?", "+ms(SD.gapBelow)+" ahead of the one below":"")+". Staff counted around midnight."));
 /* today's band read, on its own */
 if(R.band&&R.band.rows&&R.band.rows.length){const hb=el("h2","","Today so far ");hb.append(el("span","dim",md(R.band.day)+" · "+(R.band.mode==="all"?"every company of your type":"your range only")+" · "+fmt(R.band.updated)+" of "+fmt(R.band.total)+" updated"));L.append(hb);
 w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Read</th></tr>";
