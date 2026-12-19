@@ -213,7 +213,8 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data",
   // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
   "pull", "check", "stock", "rerank",
   "valuewatch",
-  "breakdown"]);   // Dec 18 2026: daily income / expenses breakdown (read-only)   // Dec 18 2026: the employee value watch (read-only)
+  "breakdown",
+  "rankings"]);   // Dec 19 2026: the Rankings tab (read-only; rank_set is the director's own)   // Dec 18 2026: daily income / expenses breakdown (read-only)   // Dec 18 2026: the employee value watch (read-only)
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
 // read Torn: import, delete_day, delete_data, export (user, Dec 14: "no download option"), settings_put, share_*,
 // logout_delete.
@@ -874,6 +875,125 @@ async function runStaff(env) {
   if (done || bad) await log(env, "staff", bad === 0, `day ${day} | staff updates: ${done} read, ${bad} failed`);
 }
 
+// =====================================================================================================
+// RANKINGS (Dec 19 2026). The user's decisions: a Rankings tab on the Hub (and its own tab in the script, replacing the
+// Finance section); compare against "Everyone of your type"; all six sections (standing, movement, star decisions,
+// re-rank forecast, rival history, role composition); one month of history; ONLY THE SAME REPORT DAY IS EVER COMPARED.
+// Data: the midnight snapshot (field_day, every company, report day = the 18:00 report it holds) + the 18:00 BAND READS:
+// "For companies within your band, (+/- 1star) I want the normal API checks to pull the daily data at 18:00 TCT. Ensure
+// this does not overwhelm the API request allowance" -> a toggle "Within Your Range (Count of API calls)" / "All (Count of
+// API calls)" (All = every company of your type: "Your company type. Snapshot can deal with all other company types."),
+// an enable/disable on the Hub, Hub API key only ("not available solely through the script, to ensure data is pulled
+// every day and on time"), "Midnight snapshot can cover any data that was not pulled". Rankings start OFF; default
+// mode "range".
+// BAND READ: Torn v2 company/search, 100 companies a call, one star level at a time (filters type + rating) or the whole
+// type. Tested Dec 19 2026: rating filter and paging work; the figures are live (today's report after 18:00).
+// Schedule: every 5 minutes 18:05-18:40, plus 19:00 (RANK_READS = 9 reads at most), stopping as soon as every company
+// has updated. A company counts as UPDATED once any of its daily/weekly income or customers differs from its previous
+// report day in the snapshot (Torn processes companies one by one from 18:00); at the 19:00 try any company still
+// showing the day before's figures is kept as UNCONFIRMED. The midnight snapshot then verifies each row (band_day.snap_diff).
+// =====================================================================================================
+const RANK_READS = 9;                      // 18:05, 18:10, ... 18:40 and 19:00
+const rankCfgDefault = () => ({on: false, mode: "range"});
+async function rankCfg(env, cid) {
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind("rank:" + cid).first();
+  let c = null; try { c = r ? JSON.parse(r.v) : null; } catch (e) { c = null; }
+  return Object.assign(rankCfgDefault(), c || {});
+}
+// the latest report day the snapshot has saved for a type, and the company's stars on it
+async function rankLatest(env, type) {
+  const r = await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 ORDER BY day DESC LIMIT 1").bind(type).first();
+  return r ? r.day : null;
+}
+// what a read costs: the star levels in range (your stars +/- 1) and pages of 100 per level, or the whole type
+async function rankCost(env, type, cid) {
+  const day = await rankLatest(env, type);
+  if (!day) return null;
+  const me = cid ? await env.DB.prepare("SELECT rating FROM field_day WHERE type = ? AND day = ? AND company_id = ?").bind(type, day, cid).first() : null;
+  const per = {}; (((await env.DB.prepare("SELECT rating, COUNT(*) n FROM field_day WHERE type = ? AND day = ? GROUP BY rating").bind(type, day).all()).results) || []).forEach(r => { per[r.rating] = r.n; });
+  const stars = me ? me.rating : null, levels = stars == null ? [] : [stars - 1, stars, stars + 1].filter(x => x >= 0 && x <= 10);
+  const rc = levels.reduce((t, l) => t + (per[l] || 0), 0), rp = levels.reduce((t, l) => t + Math.max(1, Math.ceil((per[l] || 0) / 100)), 0);
+  const ac = Object.values(per).reduce((t, n) => t + n, 0), ap = Math.max(1, Math.ceil(ac / 100));
+  return {day, stars, levels, range: {companies: rc, calls: rp, max: rp * RANK_READS}, all: {companies: ac, calls: ap, max: ap * RANK_READS}};
+}
+// THE 18:00 BAND READ - one run (called by the timer at 18:05-18:40 every 5 minutes and at 19:00)
+async function runBand(env, final) {
+  const day = hubDay(), prevDay = addDays(day, -1);
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL AND company_id IS NOT NULL AND company_type IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
+  // per company type: the union of what its enabled directors asked for (any "all" = the whole type)
+  const byType = new Map();
+  for (const u of users) {
+    const c = await rankCfg(env, u.company_id); if (!c.on) continue;
+    const cost = await rankCost(env, u.company_type, u.company_id); if (!cost) continue;
+    const t = byType.get(u.company_type) || {u, all: false, levels: new Set()};
+    if (c.mode === "all") t.all = true; cost.levels.forEach(l => t.levels.add(l));
+    byType.set(u.company_type, t);
+  }
+  for (const [type, t] of byType) {
+    const sk = "band:" + type + ":" + day;
+    const sr = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(sk).first();
+    let st = null; try { st = sr ? JSON.parse(sr.v) : null; } catch (e) { st = null; }
+    st = st || {reads: 0, calls: 0, total: 0, updated: 0, unconfirmed: 0, done: false};
+    if (st.done) continue;
+    let key; try { key = await openKey(env, t.u.key_sealed); } catch (e) { continue; }
+    // the previous report day's figures (snapshot) to tell an updated company from one Torn hasn't processed yet
+    const prev = new Map((((await env.DB.prepare("SELECT company_id, weekly_income, daily_income, weekly_customers, daily_customers FROM field_day WHERE type = ? AND day = ?").bind(type, prevDay).all()).results) || []).map(r => [r.company_id, r]));
+    const have = new Set((((await env.DB.prepare("SELECT company_id FROM band_day WHERE type = ? AND day = ? AND status = 'updated'").bind(type, day).all()).results) || []).map(r => r.company_id));
+    const filters = t.all ? ["type:Equal:" + type] : [...t.levels].sort().map(l => "type:Equal:" + type + ",rating:Equal:" + l);
+    const seen = []; let calls = 0, err = null;
+    for (const f of filters) {
+      for (let off = 0; off < 5000; off += 100) {
+        let d;
+        // [Torn API call - TornCompanyDirector] v2 company/search - Rankings 18:00 band read (one page of 100)
+        try { d = await torn(`https://api.torn.com/v2/company/search?filters=${encodeURIComponent(f)}&limit=100&offset=${off}&key=${encodeURIComponent(key)}`); }
+        catch (e) { err = e.code ? "Torn " + e.code : e.message; if (await keyFailed(env, t.u, e)) err += " (key)"; break; }
+        calls++;
+        const list = Array.isArray(d && (d.search || d.companies || d.results)) ? (d.search || d.companies || d.results) : [];
+        list.forEach(c => seen.push(c));
+        await sleep(TORN_GAP_MS);
+        if (list.length < 100) break;
+      }
+      if (err) break;
+    }
+    const now = Date.now(), up = [], unc = [];
+    for (const c of seen) {
+      const id = num(c.id); if (!id || have.has(id)) continue;
+      const row = [id, String(c.name || ""), num(c.rating), num(c.income && c.income.weekly), num(c.income && c.income.daily),
+        num(c.customers && c.customers.weekly), num(c.customers && c.customers.daily), num(c.employees && c.employees.hired), num(c.employees && c.employees.capacity)];
+      const p = prev.get(id);
+      const changed = !p || p.daily_income !== row[4] || p.weekly_income !== row[3] || p.daily_customers !== row[6] || p.weekly_customers !== row[5];
+      if (changed) up.push(row); else if (final) unc.push(row);
+    }
+    const ins = `INSERT INTO band_day (type, day, company_id, name, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity, read_at, status)
+      SELECT ?, ?, json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'), json_extract(value, '$[4]'),
+        json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), ?, ? FROM json_each(?) WHERE true
+      ON CONFLICT(type, day, company_id) DO UPDATE SET name = excluded.name, rating = excluded.rating, weekly_income = excluded.weekly_income,
+        daily_income = excluded.daily_income, weekly_customers = excluded.weekly_customers, daily_customers = excluded.daily_customers,
+        hired = excluded.hired, capacity = excluded.capacity, read_at = excluded.read_at, status = excluded.status`;
+    const stm = [];
+    for (let i = 0; i < up.length; i += 500) stm.push(env.DB.prepare(ins).bind(type, day, now, "updated", JSON.stringify(up.slice(i, i + 500))));
+    for (let i = 0; i < unc.length; i += 500) stm.push(env.DB.prepare(ins).bind(type, day, now, "unconfirmed", JSON.stringify(unc.slice(i, i + 500))));
+    const total = new Set(seen.map(c => num(c.id))).size || st.total;
+    const updated = have.size + up.length;
+    st = {reads: st.reads + 1, calls: st.calls + calls, total, updated, unconfirmed: unc.length, last: now, mode: t.all ? "all" : "range",
+      levels: [...t.levels].sort(), done: !err && total > 0 && (updated >= total || final), error: err};
+    stm.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(sk, now, JSON.stringify(st)));
+    await env.DB.batch(stm);
+    await log(env, "band", !err, `type ${type} day ${day} | ${t.all ? "all" : "range " + st.levels.join(",") + "★"} | ${calls} calls | ${updated} of ${total} updated`
+      + (unc.length ? `, ${unc.length} unconfirmed` : "") + (err ? " | stopped: " + err : "") + (st.done ? " | done" : ""));
+  }
+}
+// MIDNIGHT-ONLY SNAPSHOT (Dec 19 2026) - the user: "Snapshot checks at midnight." + asked whether they need to recur
+// after a new snapshot is registered (answer given: no). Torn builds the file at 00:00 TCT with the 18:00 report just
+// gone (watched Dec 17-19). So: from 00:00, every 30 minutes until the file for report day hubDay() is saved, then
+// nothing until the next midnight. Before 18:00 only - after 18:00 hubDay() is the new report, whose file comes at 00:00.
+async function snapNeeded(env) {
+  const h = new Date(Date.now()).getUTCHours(); if (h >= 18) return false;
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'snap:day'").first();
+  let have = r ? r.v : null;
+  if (!have) { const f = await env.DB.prepare("SELECT MAX(day) d FROM field_run WHERE complete = 1").first(); have = f && f.d; }
+  return !have || have < hubDay();
+}
 // HOURLY COMPANY SNAPSHOT - user, Dec 17 2026: "Run this command hourly and always save the result. Even if there's
 // no change, an hourly call costs almost nothing and can keep the HUB relatively up to date for ranking/etc."
 // The user's choices (Dec 17 2026): save the companies only when the file has changed, but log every call; keep ALL
@@ -962,6 +1082,12 @@ async function pullSnapshot(env) {
         ON CONFLICT(type, day) DO UPDATE SET captured = excluded.captured, companies = excluded.companies, complete = 1, by_pid = excluded.by_pid`);
     Object.keys(perType).forEach(t => st.push(runSt.bind(Number(t), day, now, perType[t], u.pid)));
     st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('snap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
+    // Dec 19 2026: the report day this file was saved for - the midnight-only schedule stops once it has today's file
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('snap:day', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, day));
+    // Dec 19 2026: verify the day's 18:xx band reads against the snapshot (0 = same figures, 1 = the snapshot differed)
+    st.push(env.DB.prepare(`UPDATE band_day SET snap_diff = CASE WHEN EXISTS (SELECT 1 FROM field_day f WHERE f.type = band_day.type AND f.day = band_day.day
+        AND f.company_id = band_day.company_id AND f.daily_income IS band_day.daily_income AND f.weekly_income IS band_day.weekly_income
+        AND f.daily_customers IS band_day.daily_customers AND f.weekly_customers IS band_day.weekly_customers) THEN 0 ELSE 1 END WHERE day = ?`).bind(day));
     await env.DB.batch(st);
     // own check: the Hub's own stored days for this report day against the snapshot's daily income
     const mine = (await env.DB.prepare("SELECT company_id, daily_income FROM company_day WHERE day = ? AND daily_income IS NOT NULL").bind(day).all()).results || [];
@@ -1164,6 +1290,104 @@ async function doApi(env, ctx, req) {
         boughtKnown: bought.every(b => b.total != null)};
     });
     return json({ok: true, days: out});
+  }
+
+  // RANKINGS (Dec 19 2026) - everything the Rankings tab shows; only ever one report day per comparison.
+  //   settings + what a read costs; the latest snapshot report day (everyone of your type): your place overall and at
+  //   your stars, the companies around you; movement over the last month (one place per full report day); star
+  //   decisions (Sunday reports: final standing + companies that changed stars); rival history (the companies just above
+  //   and below you); today's 18:00 band read (only its own updated companies, never mixed with the report day).
+  if (op === "rankings") {
+    if (!u.company_type || !u.company_id) return fail("No company on record for you.", 404);
+    const type = u.company_type, cid = u.company_id, cfg = await rankCfg(env, cid), cost = await rankCost(env, type, cid);
+    const out = {ok: true, on: !!cfg.on, mode: cfg.mode, canEdit: !u.viewer, cost, hub_day: hubDay()};
+    // the company type's name for the "All <type>" toggle (Torn's public company list, cached on the Hub)
+    try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
+      const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
+      const tn = arr.find(c => Number(c.id) === Number(type)); out.typeName = tn ? tn.name : null; } catch (e) { out.typeName = null; }
+    const sd = await env.DB.prepare("SELECT v FROM kv WHERE k = 'snap:day'").first();
+    out.snap_day = sd ? sd.v : null;
+    const hNow = new Date(Date.now()).getUTCHours();
+    out.late = !!(out.snap_day && hNow >= 2 && hNow < 18 && out.snap_day < hubDay());
+    if (!cfg.on) return json(out);
+    const day = cost && cost.day; out.day = day;
+    if (!day) return json(out);
+    const rows = (((await env.DB.prepare(`SELECT company_id AS id, name, rating, weekly_income AS weekly, daily_income AS daily, weekly_customers AS wc,
+        daily_customers AS dc, hired, capacity FROM field_day WHERE type = ? AND day = ? ORDER BY weekly_income DESC, company_id`).bind(type, day).all()).results) || []);
+    rows.forEach((r, i) => { r.place = i + 1; });
+    const me = rows.find(r => r.id === cid) || null;
+    out.total = rows.length;
+    const prevRun = await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day < ? ORDER BY day DESC LIMIT 1").bind(type, day).first();
+    const placeOn = async d => { if (!d) return null; const r = await env.DB.prepare(`SELECT f.rating, f.weekly_income w,
+        (SELECT COUNT(*) FROM field_day g WHERE g.type = f.type AND g.day = f.day AND (g.weekly_income > f.weekly_income OR (g.weekly_income = f.weekly_income AND g.company_id < f.company_id))) + 1 AS place,
+        (SELECT COUNT(*) FROM field_day g WHERE g.type = f.type AND g.day = f.day AND g.rating = f.rating AND (g.weekly_income > f.weekly_income OR (g.weekly_income = f.weekly_income AND g.company_id < f.company_id))) + 1 AS splace
+        FROM field_day f WHERE f.type = ? AND f.day = ? AND f.company_id = ?`).bind(type, d, cid).first(); return r || null; };
+    if (me) {
+      const star = rows.filter(r => r.rating === me.rating), sp = star.findIndex(r => r.id === cid) + 1;
+      const prev = await placeOn(prevRun && prevRun.day);
+      // the last Sunday report before this day (stars are set at Sunday's report)
+      const sun = await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day <= ? AND CAST(strftime('%w', day) AS INTEGER) = 0 ORDER BY day DESC LIMIT 1").bind(type, day).first();
+      const atSun = sun && sun.day !== day ? await placeOn(sun.day) : null;
+      out.me = {place: me.place, rating: me.rating, starPlace: sp, starSize: star.length, weekly: me.weekly, daily: me.daily,
+        ahead: rows.length > 1 ? Math.round((rows.length - me.place) / (rows.length - 1) * 1000) / 10 : null,
+        prevPlace: prev ? prev.place : null, prevDay: prevRun ? prevRun.day : null, sunDay: atSun ? sun.day : null, sunStarPlace: atSun && atSun.rating === me.rating ? atSun.splace : null};
+      const i = me.place - 1;
+      out.near = rows.slice(Math.max(0, i - 5), i + 6).map(r => Object.assign({}, r, {mine: r.id === cid}));
+      out.gapAbove = i > 0 ? rows[i - 1].weekly - me.weekly : null;
+      out.gapBelow = rows[i + 1] ? me.weekly - rows[i + 1].weekly : null;
+      // movement: your place on every full report day in the last month, with the companies just above / below
+      const since = addDays(day, -30);
+      const runs = (((await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day >= ? AND day <= ? ORDER BY day DESC").bind(type, since, day).all()).results) || []).map(r => r.day);
+      out.movement = [];
+      for (const d of runs) {
+        const r = await env.DB.prepare(`SELECT f.weekly_income w, f.rating,
+            (SELECT COUNT(*) FROM field_day g WHERE g.type = f.type AND g.day = f.day AND (g.weekly_income > f.weekly_income OR (g.weekly_income = f.weekly_income AND g.company_id < f.company_id))) + 1 AS place,
+            (SELECT COUNT(*) FROM field_day g WHERE g.type = f.type AND g.day = f.day) AS total,
+            (SELECT MIN(weekly_income) FROM field_day g WHERE g.type = f.type AND g.day = f.day AND g.weekly_income > f.weekly_income) AS above,
+            (SELECT MAX(weekly_income) FROM field_day g WHERE g.type = f.type AND g.day = f.day AND g.weekly_income < f.weekly_income) AS below
+            FROM field_day f WHERE f.type = ? AND f.day = ? AND f.company_id = ?`).bind(type, d, cid).first();
+        if (r) out.movement.push({day: d, place: r.place, total: r.total, rating: r.rating, weekly: r.w, above: r.above == null ? null : r.above - r.w, below: r.below == null ? null : r.w - r.below});
+      }
+      // rival history: the companies just above and below you on this report day, weekly income over the month
+      const riv = [rows[i - 1], me, rows[i + 1]].filter(Boolean);
+      const hist = ((await env.DB.prepare(`SELECT day, company_id, weekly_income FROM field_day WHERE type = ? AND day >= ? AND company_id IN (${riv.map(() => "?").join(",")}) ORDER BY day`)
+        .bind(type, since, ...riv.map(r => r.id)).all()).results) || [];
+      out.rivals = riv.map(r => ({id: r.id, name: r.name, mine: r.id === cid, rel: r.place < me.place ? "above" : r.place > me.place ? "below" : "you",
+        days: hist.filter(h => h.company_id === r.id && runs.includes(h.day)).map(h => ({day: h.day, weekly: h.weekly_income}))}));
+    }
+    // star decisions: each Sunday report in the month - your final place/stars and how many companies changed stars
+    const sundays = (((await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day >= ? AND CAST(strftime('%w', day) AS INTEGER) = 0 ORDER BY day DESC").bind(type, addDays(day, -35)).all()).results) || []).map(r => r.day);
+    out.sundays = [];
+    for (const sday of sundays) {
+      const pv = addDays(sday, -1);
+      const mv = await env.DB.prepare(`SELECT SUM(CASE WHEN a.rating > b.rating THEN 1 ELSE 0 END) AS up, SUM(CASE WHEN a.rating < b.rating THEN 1 ELSE 0 END) AS down, COUNT(*) AS n
+          FROM field_day a JOIN field_day b ON b.type = a.type AND b.day = ? AND b.company_id = a.company_id WHERE a.type = ? AND a.day = ?`).bind(pv, type, sday).first();
+      const p = await placeOn(sday);
+      out.sundays.push({day: sday, up: mv && mv.n ? mv.up : null, down: mv && mv.n ? mv.down : null, place: p ? p.place : null, rating: p ? p.rating : null, starPlace: p ? p.splace : null});
+    }
+    // today's 18:00 band read (its own companies only)
+    const bs = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind("band:" + type + ":" + hubDay()).first();
+    let band = null; try { band = bs ? JSON.parse(bs.v) : null; } catch (e) { band = null; }
+    if (band) {
+      const br = (((await env.DB.prepare(`SELECT company_id AS id, name, rating, weekly_income AS weekly, daily_income AS daily, daily_customers AS dc, hired, capacity, status, snap_diff
+          FROM band_day WHERE type = ? AND day = ? ORDER BY weekly_income DESC, company_id`).bind(type, hubDay()).all()).results) || []);
+      br.forEach((r, k) => { r.place = k + 1; r.mine = r.id === cid; });
+      const bm = br.find(r => r.mine);
+      out.band = Object.assign({}, band, {day: hubDay(), rows: bm ? br.slice(Math.max(0, bm.place - 6), bm.place + 5) : br.slice(0, 11), mePlace: bm ? bm.place : null, size: br.length});
+    }
+    return json(out);
+  }
+  // Rankings on/off + "Within your range" / "All" - the director's own (a shared member can't change it)
+  if (op === "rank_set") {
+    const no = directorOnly(); if (no) return no;
+    if (u.viewer) return fail("Only the director can change this.", 403);
+    if (u.key_state !== "ok") return fail("Rankings need your API key stored on the Hub - sign in on the Hub first.", 409);
+    const c = await rankCfg(env, u.company_id);
+    if (typeof b.on === "boolean") c.on = b.on;
+    if (b.mode === "range" || b.mode === "all") c.mode = b.mode;
+    c.by = u.pid; c.at = Date.now();
+    await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind("rank:" + u.company_id, c.at, JSON.stringify(c)).run();
+    return json({ok: true, on: c.on, mode: c.mode});
   }
 
   if (op === "history") {
@@ -1738,7 +1962,7 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["days","Days"],["stock","Stock"],["employees","Employees"],["collection","Collection"],["account","Account"]];
+const TABS=[["overview","Overview"],["days","Days"],["stock","Stock"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
 let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
@@ -1746,7 +1970,7 @@ let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLO
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};BKOPEN={};SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};BKOPEN={};RK=null;STR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -1897,9 +2121,9 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,days:drawDays,stock:drawStock,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,days:drawDays,stock:drawStock,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
-function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview")draw()})}return c}
+function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview"||TAB==="rankings")draw()})}return c}
 if(!RR.ok||!RR.ready||!RR.me){c.append(el("p","dim",RR.error||RR.note||"Your company isn't in the Hub's company list yet."));return c}
 const M=RR.me,B=RR.band;const g=el("div","grid g3");
 g.append(tile("Projected weekly",ms(M.projected),"amber","at Sun "+md(RR.week)+" re-rank"),tile("Place",M.place+" of "+RR.total,"",(M.pct<=50?"top "+M.pct+"%":"bottom "+Math.round((100-M.pct+100/RR.total)*10)/10+"%")+" of your type"),
@@ -1958,6 +2182,81 @@ const L=days.map(d=>BK[d]);days.forEach((d,i)=>{const x=L[i]||{},tr=el("tr"),a=e
 const c=(v,cls,hide)=>{const td=bkMoney(ok?v:null);if(cls)td.classList.add(cls);if(hide)td.classList.add("hide-s");return td};
 tr.append(a,c(x.income,"amber"),c(x.wages),c(x.ads,null,true),c(x.boughtTotal,null,true),c(x.profit,ok&&x.profit>=0?"ok":"bad"));t.append(tr)});w.append(t);box.append(w);
 box.append(el("h2","","Week total"),bkCard(L));return box}
+/* star thresholds per Sunday report (op stars, the last 5 weeks): lowest and highest weekly income at each star level */
+let STR=null,STRLOAD=false;
+function starTable(){const box=el("div");if(!STR){box.append(el("p","dim","Loading…"));if(!STRLOAD){STRLOAD=true;api("stars",{weeks:5}).then(r=>{STR=r;STRLOAD=false;if(TAB==="rankings")draw()})}return box}
+const W=(STR.weeks||[]).filter(Boolean);if(!W.length){box.append(el("p","dim","No Sunday report stored yet."));return box}
+const a=W[0],b=W[1],mine=a.mine&&a.mine.rating,prev={};(b?b.ratings:[]).forEach(r=>{prev[r.rating]=r});
+box.append(el("p","s","Sun "+md(a.day)+" report"+(b?" · change vs Sun "+md(b.day):"")));
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Stars</th><th>Lowest weekly</th><th>Highest</th><th class='hide-s'>Lowest vs week before</th></tr>";
+a.ratings.forEach(r=>{const tr=el("tr"),me=r.rating===mine,p=prev[r.rating];tr.append(el("td","l"+(me?" amber":""),r.rating+"★"+(me?" (you)":"")),el("td",me?"amber":"",ms(r.low)),el("td","",ms(r.high)));
+const d=p?r.low-p.low:null;tr.append(el("td","hide-s "+(d==null?"dim":d>=0?"ok":"bad"),d==null?"—":(d>=0?"+":"−")+ms(Math.abs(d))));t.append(tr)});w.append(t);box.append(w);return box}
+/* ===== RANKINGS TAB (Dec 19 2026) - op rankings / rank_set. The user's decisions: its own tab; everyone of your type;
+   all six sections; one month; only the same report day is ever compared; 18:00 band reads with a toggle "Within your
+   range (calls)" / "All (calls)", on/off on the Hub with the Hub key (the script can't switch it on); the midnight
+   snapshot covers anything not read. Starts off. Today's band read is shown on its own, never mixed with the report day. */
+let RK=null,RKLOAD=false,RKALL=false;
+async function loadRK(){RKLOAD=true;try{RK=await api("rankings")}catch(e){RK={ok:false,error:"Couldn't load the rankings."}}RKLOAD=false;if(TAB==="rankings")draw()}
+async function rkSet(o,btn){if(btn)btn.disabled=true;const r=await api("rank_set",o);if(!r.ok)say(r.error||"Couldn't change it.",false);RK=null;RR=null;STR=null;draw()}
+const rkDelta=(now,was,lowerIsBetter)=>{if(now==null||was==null||now===was)return el("span","dim",now==null||was==null?"":" –");const up=lowerIsBetter?now<was:now>was;return el("span",up?"ok":"bad"," "+(up?"▲":"▼")+Math.abs(now-was))};
+function rkCard(){const R=RK,c=el("div","card");c.style.marginBottom="14px";const top=el("div");top.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap";
+const t=el("div");t.append(el("b","","Rankings"),el("span","tag "+(R.on?"ok":""),R.on?"On":"Off"));t.querySelector(".tag").style.marginLeft="6px";
+t.append(el("div","s",R.on?"Runs on the Hub with your stored API key every day, 18:05–19:00 TCT. Needs a Hub sign-in; the script can't switch it on.":"Turn on to rank your company against every company of your type. The Hub reads at 18:00 TCT with your stored API key and checks the midnight snapshot. Nothing is read while it's off."));top.append(t);
+if(R.canEdit){const b=el("button",R.on?"b3":"b1",R.on?"Turn off":"Turn on");b.type="button";b.onclick=()=>rkSet({on:!R.on},b);top.append(b)}c.append(top);
+const C=R.cost;c.append(el("h2","","18:00 reads"));
+if(!C||C.stars==null){c.append(el("p","dim","Waiting for the Hub's company list to include your company (the midnight snapshot)."));return c}
+const lv=C.levels.length?C.levels[0]+"–"+C.levels[C.levels.length-1]+"★":"";const sg=el("div","seg");
+[["range","Within your range · "+lv+" · ≤"+C.range.max+" calls"],["all","All "+(R.typeName||"of your type")+" · ≤"+C.all.max+" calls"]].forEach(x=>{const b=el("button",R.mode===x[0]?"on":"",x[1]);b.type="button";b.disabled=!R.canEdit;b.onclick=()=>{if(R.mode!==x[0])rkSet({mode:x[0]},b)};sg.append(b)});c.append(sg);
+c.append(el("p","s","One read every 5 minutes from 18:05, stopping as soon as every company has updated (last try 19:00). Within your range: "+fmt(C.range.companies)+" companies, "+C.range.calls+" call"+(C.range.calls===1?"":"s")+" a read. All: "+fmt(C.all.companies)+" companies, "+C.all.calls+" calls a read. Anything not read by 19:00 comes from the midnight snapshot (1 call)."+(R.canEdit?"":" Only the director can change this.")));
+return c}
+function drawRankings(){if(!RK){app.append(el("p","dim","Loading the rankings…"));if(!RKLOAD)loadRK();return}
+if(!RK.ok){app.append(el("p","bad",RK.error||"Couldn't load the rankings."));return}
+const R=RK;
+/* status line: which report day, and today's band read */
+if(R.on&&R.day){const s=el("div","strip");s.append(el("span","tag am",md(R.day)+" report"+(R.snap_day&&R.snap_day>=R.day?" · from the midnight snapshot":"")));
+const B=R.band;s.append(el("span","dim",(B?"Today's "+(B.mode==="all"?"read":"band")+": "+fmt(B.updated)+" of "+fmt(B.total)+" updated"+(B.last?" at "+T(B.last):"")+(B.unconfirmed?" · "+B.unconfirmed+" unconfirmed":"")+(B.error?" · stopped: "+B.error:"")+" · ":"")+(R.late?"The midnight snapshot is late - still on "+md(R.day)+".":"Everyone's next report day arrives ~00:00 TCT.")));app.append(s)}
+app.append(rkCard());if(!R.on)return;
+if(!R.day||!R.me){app.append(el("p","dim",R.day?"This company isn't in the "+md(R.day)+" report yet - it appears after the next midnight snapshot.":"The Hub has no company list for your type yet."));return}
+const M=R.me,g=el("div","grid g4");
+const sub=(t,txt)=>{let e=t.querySelector(".s");if(!e){e=el("div","s",txt||"");t.append(e)}return e};
+const t1=tile("Your place · everyone of your type",M.place+" of "+fmt(R.total),"amber","ahead of "+M.ahead+"%");if(M.prevPlace!=null)sub(t1).append(rkDelta(M.place,M.prevPlace,true),el("span","dim"," since "+md(M.prevDay)));
+const t2=tile("At "+M.rating+"★",M.starPlace+" of "+M.starSize,"");if(M.sunStarPlace!=null)sub(t2).append(rkDelta(M.starPlace,M.sunStarPlace,true),el("span","dim"," since Sun "+md(M.sunDay)));else sub(t2,"your star level");
+const S0=(R.sundays||[])[0];g.append(t1,t2,tile("Weekly income",ms(M.weekly),"","daily "+ms(M.daily)),tile("Last Sunday",S0&&S0.place?S0.place+" · "+S0.rating+"★":"—","",S0?"Sun "+md(S0.day)+" report":"no Sunday report yet"));app.append(g);
+const cols=el("div","cols c2"),L=el("div"),Rt=el("div");
+/* 1 standing */
+const h1=el("h2","","1 · Standing ");h1.append(el("span","dim",md(R.day)+" report · companies around you"));L.append(h1);
+let w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Cust/day</th><th class='hide-s'>$ / cust</th><th>Staff</th></tr>";
+R.near.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""));nm.append(r.mine?el("b","",r.name+" (you)"):document.createTextNode(r.name));
+tr.append(el("td","l"+(r.mine?" amber":""),String(r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.dc==null?"—":fmt(r.dc)),el("td","hide-s",r.dc?ms(Math.round(r.daily/r.dc)):"—"),el("td","",r.hired==null?"—":r.hired+"/"+r.capacity));t.append(tr)});w.append(t);L.append(w);
+L.append(el("p","s",(R.gapAbove!=null?"Gap: "+ms(R.gapAbove)+" to the company above":"Top of your type")+(R.gapBelow!=null?", "+ms(R.gapBelow)+" ahead of the one below":"")+". Staff counted around midnight."));
+/* today's band read, on its own */
+if(R.band&&R.band.rows&&R.band.rows.length){const hb=el("h2","","Today so far ");hb.append(el("span","dim",md(R.band.day)+" · "+(R.band.mode==="all"?"every company of your type":"your range only")+" · "+fmt(R.band.updated)+" of "+fmt(R.band.total)+" updated"));L.append(hb);
+w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Read</th></tr>";
+R.band.rows.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""),r.name+(r.mine?" (you)":""));if(r.status==="unconfirmed")nm.append(el("span","tag","unconfirmed"));if(r.snap_diff===1)nm.append(el("span","tag am","snapshot differed"));
+tr.append(el("td","l",String(r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.snap_diff===0?"verified":"18:xx"));t.append(tr)});w.append(t);L.append(w);
+L.append(el("p","s","Ranked only among the companies the 18:00 read has seen updated today"+(R.band.mePlace?" (you: "+R.band.mePlace+" of "+R.band.size+")":"")+". Not mixed with the report day above."))}
+/* 2 movement */
+const h2=el("h2","","2 · Movement ");h2.append(el("span","dim","same report days only"));L.append(h2);
+w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>Report day</th><th>Place</th><th>Weekly</th><th class='hide-s'>Above you</th><th class='hide-s'>Below you</th></tr>";
+const MV=R.movement||[];MV.slice(0,RKALL?MV.length:10).forEach((m,i)=>{const tr=el("tr"),pl=el("td","",String(m.place)),nx=MV[i+1];if(nx)pl.append(rkDelta(m.place,nx.place,true));tr.append(el("td","l",wd(m.day)+" "+md(m.day)),pl,el("td","",ms(m.weekly)),el("td","hide-s",m.above==null?"—":"+"+ms(m.above)),el("td","hide-s",m.below==null?"—":"−"+ms(m.below)));t.append(tr)});
+w.append(t);L.append(w);if(MV.length>10){const mb=el("button","b5",RKALL?"Show the last 10 days":"Show the month ("+MV.length+" days)");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{RKALL=!RKALL;draw()};L.append(mb)}
+/* 5 rival history */
+const h5=el("h2","","5 · Rival history ");h5.append(el("span","dim","just above and below you on "+md(R.day)+" · weekly income"));L.append(h5);
+const days=[...new Set((R.rivals||[]).flatMap(r=>r.days.map(d=>d.day)))].sort().slice(-7);w=el("div","tw");t=el("table");
+const hr=el("tr");hr.append(el("th","l","Company"));days.forEach((d,i)=>hr.append(el("th",i<days.length-3?"hide-s":"",md(d))));hr.append(el("th","","Trend"));t.append(hr);
+(R.rivals||[]).forEach(rv=>{const tr=el("tr"),by={};rv.days.forEach(d=>{by[d.day]=d.weekly});tr.append(el("td","l"+(rv.mine?" amber":""),(rv.mine?"You":rv.name)+(rv.rel==="above"?" ▲":rv.rel==="below"?" ▼":"")));
+days.forEach((d,i)=>tr.append(el("td",i<days.length-3?"hide-s":"",by[d]==null?"—":ms(by[d]))));const f=by[days[0]],l=by[days[days.length-1]],pc=f&&l!=null?Math.round((l-f)/f*1000)/10:null;tr.append(el("td",pc==null?"dim":pc>=0?"ok":"bad",pc==null?"—":(pc>=0?"+":"")+pc+"%"));t.append(tr)});
+w.append(t);L.append(w);
+/* 3 star decisions */
+const h3=el("h2","","3 · Star decisions ");h3.append(el("span","dim","Sunday reports"));Rt.append(h3);Rt.append(starTable());
+if((R.sundays||[]).length){w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>Sunday</th><th>Your place</th><th>Stars</th><th class='hide-s'>Moved up</th><th class='hide-s'>Moved down</th></tr>";
+R.sundays.forEach(x=>{const tr=el("tr");tr.append(el("td","l",md(x.day)),el("td","",x.place==null?"—":String(x.place)),el("td","",x.rating==null?"—":x.rating+"★"),el("td","hide-s ok",x.up==null?"—":String(x.up)),el("td","hide-s bad",x.down==null?"—":String(x.down)));t.append(tr)});w.append(t);Rt.append(w)}
+/* 4 re-rank forecast */
+const h4=el("h2","","4 · Re-rank forecast ");h4.append(el("span","dim","same known days for every company"));Rt.append(h4,rerankCard());
+if(new Date().getUTCDay()===0&&new Date().getUTCHours()>=18)Rt.append(el("p","s amber","Sunday evening: the final standing for this week arrives with Monday's 00:00 snapshot."));
+/* 6 role composition */
+const h6=el("h2","","6 · Role composition ");h6.append(el("span","dim","6 companies just above you on "+md(R.day)));Rt.append(h6,benchCard());
+cols.append(L,Rt);app.append(cols)}
 function drawOverview(){app.append(scriptStrip());app.append(todayTiles(),staffStrip());const cols=el("div","cols c2");cols.style.marginTop="14px";
 const L=el("div"),R=el("div");L.append(el("h2","","Income and profit"),chart());
 /* Dec 18 2026: the latest day's income / expenses breakdown */
@@ -2087,7 +2386,7 @@ const out={at:Date.now(),rosters,prevTargets:pt,prevAt:prev?prev.at:null,sampled
 if(after&&before){after.rows.forEach(r=>{const w=pt[r.pos];if(w===undefined&&r.target>0)ch.push({pos:r.pos,from:0,to:r.target});else if(w!==undefined&&w!==r.target)ch.push({pos:r.pos,from:w,to:r.target})});
 Object.keys(pt).forEach(p=>{if(!after.rows.some(r=>r.pos===p)&&pt[p]>0)ch.push({pos:p,from:pt[p],to:0})})}
 out.changes=ch;out.firstRun=!before;try{localStorage.setItem(benchKey(),JSON.stringify(out))}catch(e){}}
-catch(e){say(e.message,false)}if(TAB==="employees")draw()}
+catch(e){say(e.message,false)}if(TAB==="employees"||TAB==="rankings")draw()}
 function benchCard(){const box=el("div","card"),b=benchCalc(benchGet());
 const fb=el("button","b2",b?"Refresh compositions":"Fetch rival compositions");fb.type="button";fb.onclick=()=>benchFetch(fb);
 if(!b){box.append(el("p","dim","Compare your role mix with the companies ranked above you (from the Hub's company list)."));const r=el("div","asbtns");r.append(fb);box.append(r);return box}
@@ -2380,42 +2679,6 @@ async function runSnapshotNow(env, req) {
   return json({ok: !String(result).startsWith("fail"), result, log: last ? last.note : null});
 }
 
-// TEMPORARY (Dec 19 2026) - one-off test of the star-level company search before the Rankings 18:00 reads are built.
-// User: "4. Yes" to "may I start with the one test read of the star-level search". POST /diag/bandtest, bearer
-// TCD_SECRET (only the "Band test" GitHub Action sends it). One Torn call per star level asked (default: one level), with
-// a stored director key; answers counts and comparisons only - never a key. Remove once the Rankings build lands.
-async function diagBandTest(env, req) {
-  const want = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("Bearer " + env.TCD_SECRET)));
-  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(req.headers.get("Authorization") || "")));
-  let diff = 0; for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i];
-  if (diff) return fail("Not found.", 404);
-  const u = await env.DB.prepare("SELECT * FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC LIMIT 1").first();
-  if (!u) return fail("No usable director key.", 503);
-  const key = await openKey(env, u.key_sealed), type = u.company_type, url = new URL(req.url);
-  const stars = (url.searchParams.get("stars") || "7").split(",").map(Number).filter(n => n >= 0 && n <= 10).slice(0, 3);
-  const snapDay = (await env.DB.prepare("SELECT MAX(day) d FROM field_run WHERE type = ? AND complete = 1").bind(type).first() || {}).d;
-  const out = {type, snapDay, hubDay: hubDay(), levels: []};
-  for (const st of stars) {
-    // [Torn API call - TornCompanyDirector] v2 company/search - one star level of the director's company type (test)
-    const d = await torn(`https://api.torn.com/v2/company/search?filters=${encodeURIComponent("type:Equal:" + type + ",rating:Equal:" + st)}&limit=100&offset=0&key=${encodeURIComponent(key)}`).catch(e => ({error: e.code || e.message}));
-    if (d.error) { out.levels.push({stars: st, error: d.error}); continue; }
-    const list = d.search || d.companies || d.results || [];
-    const ids = list.map(c => c.id);
-    // the whole type's saved day (D1 allows 100 bound values, so no IN list of 100 ids)
-    const snap = ((await env.DB.prepare("SELECT company_id, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity FROM field_day WHERE type = ? AND day = ?").bind(type, snapDay).all()).results || []);
-    const sm = new Map(snap.map(r => [r.company_id, r])); let same = 0, diffIncome = 0, missing = 0, diffStaff = 0;
-    list.forEach(c => { const r = sm.get(c.id); if (!r) { missing++; return; }
-      const inc = num(c.income && c.income.weekly) === r.weekly_income && num(c.income && c.income.daily) === r.daily_income
-        && num(c.customers && c.customers.weekly) === r.weekly_customers && num(c.customers && c.customers.daily) === r.daily_customers;
-      const emp = c.employees || {}; const staff = num(emp.hired) === r.hired && num(emp.capacity) === r.capacity;
-      if (inc) same++; else diffIncome++; if (!staff) diffStaff++; });
-    out.levels.push({stars: st, returned: list.length, allThisStar: list.every(c => num(c.rating) === st), keys: Object.keys(list[0] || {}).join(","),
-      meta: d._metadata ? JSON.stringify(d._metadata).slice(0, 200) : null, matchSnapshot: same, incomeDiffers: diffIncome, staffDiffers: diffStaff, notInSnapshot: missing});
-    await sleep(TORN_GAP_MS);
-  }
-  return json({ok: true, ...out});
-}
-
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -2426,7 +2689,6 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
-      if (url.pathname === "/diag/bandtest" && req.method === "POST") return await diagBandTest(env, req);   // TEMPORARY - see diagBandTest
       if (url.pathname === "/run/snapshot" && req.method === "POST") return await runSnapshotNow(env, req);   // manual hourly run (Snapshot now action)
       if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       if (url.pathname === "/" && req.method === "GET") {
@@ -2459,7 +2721,10 @@ export default {
       // user: "Watch the logs and report back to me when a determination exists on if data stops updating, and if that
       // time changes at all each day, and why. Until then, request every 30 minutes, not hourly." -> every :00 and :30.
       // (Back to hourly = drop "|| m === 30" once that is settled.)
-      if (m === 0 || m === 30) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
+      // Dec 19 2026: midnight-only (see snapNeeded) - was every :00 and :30 all day while its timing was being watched
+      if ((m === 0 || m === 30) && await snapNeeded(env)) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
+      // Dec 19 2026: Rankings 18:00 band reads - every 5 minutes 18:05-18:40 and a last try at 19:00 (runBand)
+      if ((h === 18 && m >= 5 && m <= 40) || (h === 19 && m === 0)) await runBand(env, h === 19).catch(e => log(env, "band", false, "crashed: " + (e && e.message)));
     })());
   },
 };

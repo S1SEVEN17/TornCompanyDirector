@@ -160,3 +160,23 @@ CREATE TABLE IF NOT EXISTS emp_event (
   to_pos      TEXT
 );
 CREATE INDEX IF NOT EXISTS emp_event_co ON emp_event (company_id, at);
+
+-- Dec 19 2026: RANKINGS 18:00 BAND READS (user: "For companies within your band, (+/- 1star) I want the normal API
+-- checks to pull the daily data at 18:00 TCT", then a toggle "Within Your Range" / "All" (all of your company type),
+-- on/off per company on the Hub, Hub API key only, "Midnight snapshot can cover any data that was not pulled").
+-- One row per company per report day read by the 18:xx company search; the midnight snapshot then verifies it
+-- (snap_diff 0 = same as the snapshot, 1 = the snapshot differed and wins). Kept apart from field_day so a part-read
+-- day can never be mixed into a full report day.
+CREATE TABLE IF NOT EXISTS band_day (
+  type        INTEGER NOT NULL,
+  day         TEXT NOT NULL,
+  company_id  INTEGER NOT NULL,
+  name        TEXT,
+  rating      INTEGER,
+  weekly_income INTEGER, daily_income INTEGER, weekly_customers INTEGER, daily_customers INTEGER,
+  hired       INTEGER, capacity INTEGER,
+  read_at     INTEGER,                     -- ms, the read that showed it updated (or the 19:00 last try)
+  status      TEXT,                        -- 'updated' | 'unconfirmed' (still the day before's figures at 19:00)
+  snap_diff   INTEGER,                     -- NULL until the midnight snapshot for the day is saved
+  PRIMARY KEY (type, day, company_id)
+);

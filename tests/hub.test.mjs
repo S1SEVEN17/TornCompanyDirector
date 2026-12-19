@@ -42,6 +42,8 @@ const KEYS = {
   EEEEEEEEEEEEEEEE: {pid: 555, name: "Director5", job: {job: "Director", company_id: 800, company_name: "Late Co", company_type: 37}, level: 3},
 };
 let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce = false, failSnapOnce = false;
+// Dec 19 2026: Rankings band reads - companies Torn has "processed" today show a changed daily income in the search
+const bandDone = new Set();
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
 let stale = false, trainsLeft = 9;
 // Dec 18 2026: the employee value watch's v2 company/employees (director view: stats, effectiveness breakdown, wage, value)
@@ -93,10 +95,14 @@ globalThis.fetch = async url => {
   if (u.pathname === "/v2/company/search") {
     if (failSearchOnce) { failSearchOnce = false; return J({error: {code: 5, error: "Too many requests"}}); }
     const off = Number(u.searchParams.get("offset")), lim = Number(u.searchParams.get("limit"));
-    const out = [];
-    for (let i = off; i < Math.min(off + lim, fieldSize); i++) out.push({id: 1000 + i, name: "Co " + i, rating: 10 - Math.floor(i / 25),
-      income: {weekly: 900000000 - i * 3000000, daily: 100000000}, customers: {weekly: 500, daily: 70}, employees: {hired: 8, capacity: 8}});
-    return J({search: out});
+    const rf = /rating:Equal:(\d+)/.exec(u.searchParams.get("filters") || ""), want = rf ? Number(rf[1]) : null;
+    const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5), v = (dn % 100) * 1000, all = [];
+    for (let i = 0; i < fieldSize; i++) all.push({id: 1000 + i, name: "Co " + i, rating: 10 - Math.floor(i / 25),
+      income: {weekly: 900000000 - i * 3000000, daily: 100000000 + (bandDone.has(1000 + i) ? 1000 : 0)}, customers: {weekly: 500, daily: 70}, employees: {hired: 8, capacity: 8}});
+    all.push({id: 105904, name: "FAFO LLC", rating: 7, income: {weekly: 512000000 + v, daily: 78300000 + v}, customers: {weekly: 480, daily: 73}, employees: {hired: 6, capacity: 10}});
+    all.push({id: 700, name: "Sentinel Group", rating: 7, income: {weekly: 512000000 + v, daily: 78300000 + v}, customers: {weekly: 480, daily: 73}, employees: {hired: 6, capacity: 10}});
+    const hits = all.filter(c => want === null || c.rating === want);
+    return J({search: hits.slice(off, off + lim)});
   }
   return J({error: {code: 4, error: "Wrong fields"}});
 };
@@ -122,9 +128,12 @@ ok(q("SELECT COUNT(*) c FROM company_day")[0].c === 1, "sign-in collects the com
 ok(q("SELECT source FROM company_day")[0].source === "signin", "sign-in day tagged source signin");
 // Dec 17 2026: the field comes from the hourly company snapshot, not from sign-in
 ok(q("SELECT COUNT(*) c FROM field_run")[0].c === 0 && !calls.some(x => x.startsWith("/v2/company/search")), "sign-in no longer reads the field (no paged search)");
-const at19 = T0 + 20 * 60000;   // 19:00 - an hourly (:00) run
-calls = []; callKeys = []; await worker.scheduled({scheduledTime: at19}, env, ctx); await settle();
-ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1 && callKeys[calls.findIndex(x => x.startsWith("/v2/company/snapshot"))] === "AAAAAAAAAAAAAAAA", "hourly run: ONE snapshot call, with a stored key");
+// Dec 19 2026: midnight-only - Torn builds the file at 00:00 TCT; the Hub checks from 00:00 until it has today's file
+calls = []; callKeys = []; await worker.scheduled({scheduledTime: T0 + 20 * 60000}, env, ctx); await settle();
+ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot check in the evening (19:00) - the file comes at midnight");
+const at00 = T0 + 320 * 60000;   // 00:00 the next calendar day (report day = T0's day)
+Date.now = () => at00; calls = []; callKeys = []; await worker.scheduled({scheduledTime: at00}, env, ctx); await settle();
+ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1 && callKeys[calls.findIndex(x => x.startsWith("/v2/company/snapshot"))] === "AAAAAAAAAAAAAAAA", "00:00 run: ONE snapshot call, with a stored key");
 ok(q("SELECT companies, complete FROM field_run WHERE type = 37")[0].companies === 232 && q("SELECT companies FROM field_run WHERE type = 38")[0].companies === 3, "snapshot saves every type (37: 232, 38: 3), marked complete");
 ok(q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "field rows written for all types");
 const rp = q("SELECT name, rating, weekly_income, daily_income, hired, capacity, director_id, created_at, applications_allowed FROM field_day WHERE company_id = 2001")[0];
@@ -132,16 +141,13 @@ ok(rp.name === 'Rock, Paper "Mines"' && rp.rating === 5 && rp.weekly_income === 
    && rp.director_id === 9001 && rp.created_at === 1650000000 && rp.applications_allowed === 1, "CSV parsed: quoted name with a comma, every column stored");
 const snapLog = () => q("SELECT ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id");
 ok(snapLog().length === 1 && snapLog()[0].ok === 1 && /new file -> day .* 235 companies, 2 types/.test(snapLog()[0].note) && /own check: 1 of 1 Hub companies match/.test(snapLog()[0].note), "snapshot logged: new file, own check matches");
-calls = []; await worker.scheduled({scheduledTime: at19}, env, ctx); await settle();
-ok(snapLog().length === 2 && /^unchanged/.test(snapLog()[1].note) && q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "same file an hour later: logged as unchanged, nothing rewritten");
+Date.now = () => at00 + 30 * 60000; calls = []; await worker.scheduled({scheduledTime: at00 + 30 * 60000}, env, ctx); await settle();
+ok(snapLog().length === 1 && !calls.some(x => x.startsWith("/v2/company/snapshot")), "00:30: today's file is saved - no more checks until the next midnight");
 const runNow = auth => worker.fetch(new Request("https://hub.test/run/snapshot", {method: "POST", headers: auth ? {Authorization: auth} : {}}), env, ctx);
 ok((await runNow()).status === 404 && (await runNow("Bearer wrong")).status === 404, "manual run: refused without the secret");
 const rn = await (await runNow("Bearer " + env.TCD_SECRET)).json();
-ok(rn.ok && rn.result === "unchanged" && /^unchanged/.test(rn.log) && !JSON.stringify(rn).includes("AAAAAAAA"), "manual run with the secret: runs the snapshot, answers the outcome only");
-calls = []; await worker.scheduled({scheduledTime: T0 + 5 * 60000}, env, ctx); await settle();
-ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot call off the hour (18:45)");
-calls = []; await worker.scheduled({scheduledTime: T0 - 10 * 60000}, env, ctx); await settle();
-ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1, "snapshot also checked at :30 (every 30 minutes)");
+ok(rn.ok && rn.result === "unchanged" && /^unchanged/.test(rn.log) && !JSON.stringify(rn).includes("AAAAAAAA") && q("SELECT COUNT(*) c FROM field_day")[0].c === 235, "manual run with the secret: same file -> unchanged, nothing rewritten");
+Date.now = () => T0;
 ok(/newest company created 2023-11-14 22:13 TCT/.test(snapLog()[0].note), "new-file line gives the newest company's creation time");
 
 // 2. sessions
@@ -212,10 +218,12 @@ await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
 ok(q("SELECT key_state FROM users WHERE pid = 974757")[0].key_state === "bad", "refused key marked bad");
 ok(q("SELECT COUNT(*) c FROM company_day WHERE company_id = 700")[0].c === 2, "other company still collected next day");
 ok(["timer", "retry"].includes(q("SELECT source FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0].source), "timed run tags its day timer/retry");
-await worker.scheduled({scheduledTime: Date.now() + 20 * 60000}, env, ctx); await settle();   // 19:00 next day, Torn answers 429
-ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 1 && /fail: Torn 5/.test(snapLog().pop().note), "snapshot not saved after a 429 (logged as failed)");
-await worker.scheduled({scheduledTime: Date.now() + 80 * 60000}, env, ctx); await settle();   // 20:00
-ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 2 && /new file/.test(snapLog().pop().note), "next hour saves the new day's file");
+{ const n6 = Date.now;
+  Date.now = () => n6() + 320 * 60000; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();   // 00:00, Torn answers 429
+  ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 1 && /fail: Torn 5/.test(snapLog().pop().note), "snapshot not saved after a 429 (logged as failed)");
+  Date.now = () => n6() + 350 * 60000; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();   // 00:30
+  ok(q("SELECT COUNT(*) c FROM field_run WHERE type = 37 AND complete = 1")[0].c === 2 && /new file/.test(snapLog().pop().note), "the 00:30 check saves the new day's file");
+  Date.now = n6; }
 const me2 = await post("/api", {s: a.session, op: "me"});
 ok(me2.me.key.state === "bad", "player is told their key stopped working");
 ok(me2.warning && me2.warning.kind === "key", "collection warning: key refused");
@@ -606,6 +614,50 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   ok(homeT.includes("function bkCard(") && homeT.includes("Breakdown by week") && homeT.includes("Profit after stock bought"), "page: breakdown on Overview and Days");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
   Date.now = () => T0; }
+
+// Dec 19 2026: RANKINGS - settings (off by default, director only), cost per read, 18:00 band reads (one star level a
+// call, updated vs unconfirmed, stops when done), the midnight snapshot verifying them, and the rankings answer
+{ const d2 = T0 + 2 * 86400000 - 35 * 60000;   // 18:05, two days after T0
+  // fresh type-37 company lists for report days T0 and T0+1 (an earlier test replaced them): two midnight snapshots
+  env.DB._db.prepare("DELETE FROM field_day WHERE type = 37").run(); env.DB._db.prepare("DELETE FROM field_run WHERE type = 37").run();
+  env.DB._db.prepare("DELETE FROM kv WHERE k = 'snap:hash'").run(); env.DB._db.prepare("INSERT OR REPLACE INTO kv (k, at, v) VALUES ('snap:day', 0, '2000-01-01')").run();
+  for (const t of [T0 + 320 * 60000, T0 + 86400000 + 320 * 60000]) { Date.now = () => t; await worker.scheduled({scheduledTime: t}, env, ctx); await settle(); }
+  Date.now = () => d2;
+  const rs = (await post("/login", {key: "BBBBBBBBBBBBBBBB"})).session; await settle();
+  const r0 = await post("/api", {s: rs, op: "rankings"});
+  ok(r0.ok && r0.on === false && r0.mode === "range" && r0.canEdit && r0.cost.stars === 7 && r0.cost.levels.join() === "6,7,8"
+     && r0.cost.range.companies === 77 && r0.cost.range.calls === 3 && r0.cost.range.max === 27 && r0.cost.all.companies === 232 && r0.cost.all.calls === 3,
+     "rankings start off; cost: range 6-8★ = 77 companies, 3 calls a read (27 max), all = 232, 3 calls");
+  calls = []; await worker.scheduled({scheduledTime: d2}, env, ctx); await settle();
+  ok(!calls.some(c => c.startsWith("/v2/company/search")), "off: no band read at 18:05");
+  ok((await post("/api", {s: rs, op: "rank_set", on: true})).on === true, "director turns rankings on");
+  const vw = (await post("/login", {key: "CCCCCCCCCCCCCCCC"})).session;
+  ok((await post("/api", {s: vw, op: "rank_set", on: false})).ok !== true, "someone else can't change it");
+  // 18:05: only 105904 and 700 (whose figures moved with the day) count as updated
+  calls = []; await worker.scheduled({scheduledTime: d2}, env, ctx); await settle();
+  const sc = calls.filter(c => c.startsWith("/v2/company/search"));
+  ok(sc.length === 3, "18:05 band read: one search call per star level (6, 7, 8 - 25-27 companies each)");
+  let rk = await post("/api", {s: rs, op: "rankings"});
+  ok(rk.band && rk.band.updated === 2 && rk.band.total === 77 && !rk.band.done && rk.band.rows.some(r => r.mine), "band: 2 of 77 updated, not done; your row is in it");
+  // 18:10: 30 more processed; 19:00 last try keeps the rest as unconfirmed
+  for (let i = 75; i < 105; i++) bandDone.add(1000 + i);
+  Date.now = () => d2 + 5 * 60000; calls = []; await worker.scheduled({scheduledTime: d2 + 5 * 60000}, env, ctx); await settle();
+  Date.now = () => d2 + 55 * 60000; calls = []; await worker.scheduled({scheduledTime: d2 + 55 * 60000}, env, ctx); await settle();
+  rk = await post("/api", {s: rs, op: "rankings"});
+  ok(rk.band.updated === 32 && rk.band.unconfirmed === 45 && rk.band.done && q("SELECT COUNT(*) c FROM band_day WHERE status = 'unconfirmed'")[0].c === 45, "19:00 last try: 32 updated, 45 kept as unconfirmed, done");
+  calls = []; Date.now = () => d2 + 10 * 60000; await worker.scheduled({scheduledTime: d2 + 10 * 60000}, env, ctx); await settle();
+  ok(!calls.some(c => c.startsWith("/v2/company/search")), "done: no more band reads that day");
+  ok(rk.day && rk.band.day > rk.day && rk.me && rk.me.place >= 1 && rk.near.some(r => r.mine), "report day and today's band are kept apart");
+  // midnight: the snapshot for that report day verifies the band rows
+  Date.now = () => d2 + 355 * 60000; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
+  const vd = q("SELECT snap_diff, COUNT(*) c FROM band_day GROUP BY snap_diff ORDER BY snap_diff");
+  ok(vd.length === 2 && vd[0].snap_diff === 0 && vd[0].c === 47 && vd[1].snap_diff === 1 && vd[1].c === 30, "midnight snapshot verifies the band: 47 same, 30 differed (flagged)");
+  rk = await post("/api", {s: rs, op: "rankings"});
+  ok(rk.day === q("SELECT MAX(day) d FROM field_run WHERE complete = 1")[0].d && rk.movement.length >= 2 && rk.movement.every(m => m.total > 0)
+     && rk.rivals.length >= 2 && rk.rivals.some(r => r.mine) && Array.isArray(rk.sundays) && rk.typeName !== undefined, "rankings: newest full report day, movement per day, rivals, Sundays");
+  ok((await post("/api", {s: rs, op: "rank_set", mode: "all"})).mode === "all", "toggle: All of your type");
+  ok(homeT.includes('["rankings","Rankings"]') && homeT.includes("function drawRankings(") && homeT.includes("Within your range"), "page: Rankings tab");
+  bandDone.clear(); Date.now = () => T0; }
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
