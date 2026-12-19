@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.10.0
+// @version      0.11.0
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance and history, from the Hub's daily records (read from 18:05 TCT). For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -223,7 +223,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.10.0';
+        return '0.11.0';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -379,6 +379,7 @@
         _fieldMem = null; _setData = null; _reqAutoTried = false;
         _stockMem = null; _stockErr = '';   // 0.9.0
         _rrMem = null; _rrErr = '';         // 0.10.0
+        _rkMem = null; _rkErr = '';         // 0.11.0
         clearTimeout(_syncTimer);
         Object.keys(settings).forEach(k => delete settings[k]);
         Object.assign(settings, { historyDays: 120, positions: JSON.parse(JSON.stringify(DEFAULT_POSITIONS)) }, store.get('settings', {}));
@@ -2309,15 +2310,16 @@
     }
     let panelEl = null, launcherEl = null;
     let ui = { tab: store.get('tab', 'advisor'), collapsed: store.get('collapsed', false), sort: { key: 'total', dir: -1 } };
-    const TAB_LABELS = { advisor: 'Advisor', roster: 'Roster', employee: 'Employee', training: 'Training', wages: 'Wages', applications: 'Hiring', finance: 'Finance', stock: 'Stock', history: 'History', settings: 'Settings' };
+    const TAB_LABELS = { advisor: 'Advisor', roster: 'Roster', employee: 'Employee', training: 'Training', wages: 'Wages', applications: 'Hiring', finance: 'Finance', rankings: 'Rankings', stock: 'Stock', history: 'History', settings: 'Settings' };
     // 0.9.0: 'stock' added after Finance (a saved tab order gets it at the end - Edit tabs moves it)
-    const TAB_DEFAULT_ORDER = ['advisor', 'roster', 'employee', 'training', 'wages', 'applications', 'finance', 'stock', 'history', 'settings'];
+    // 0.11.0: 'rankings' after Finance (its ranking section moved there; a saved tab order gets it at the end - Edit tabs moves it)
+    const TAB_DEFAULT_ORDER = ['advisor', 'roster', 'employee', 'training', 'wages', 'applications', 'finance', 'rankings', 'stock', 'history', 'settings'];
     // TCD 0.4.0 SUITE LOOK (user, Dec 7 2026: "Create a new professional, compact, PDA/Desktop friendly UI. Utilize
     // collapsable areas where necessary, but something that follows closely to the UI of the Suite."). Tabs sit in a
     // bottom bar with an icon over a short label, as in Heart Breakers Suite. A wide panel shows all nine; a compact
     // panel shows the first four of the (drag-reorderable) tab order plus "More", which opens a grid of the rest -
     // the Suite's own pattern.
-    const TAB_ICONS = { advisor: '🧭', roster: '👥', employee: '👤', training: '🏋', wages: '💵', applications: '🤝', finance: '💰', stock: '📦', history: '📜', settings: '⚙', more: '•••' };
+    const TAB_ICONS = { advisor: '🧭', roster: '👥', employee: '👤', training: '🏋', wages: '💵', applications: '🤝', finance: '💰', rankings: '🏆', stock: '📦', history: '📜', settings: '⚙', more: '•••' };
     const COMPACT_MAIN_TABS = 4;
     function barTabs() {
         const order = tabOrder();
@@ -2781,6 +2783,7 @@
         else if (ui.tab === 'wages') renderWages(body);
         else if (ui.tab === 'applications') renderHiring(body);
         else if (ui.tab === 'history') renderHistory(body);
+        else if (ui.tab === 'rankings') renderRankings(body);   // 0.11.0
         else if (ui.tab === 'stock') renderStock(body);
         else if (ui.tab === 'settings') renderSettings(body);
         paintTabSummary(body);       // TCD 0.6.0 one-line summary at the top of the tab
@@ -3343,9 +3346,15 @@
     async function fetchCompositions(force, onProgress) {
         const cached = store.get('compositions', null);
         if (!force && cached && (Date.now() - cached.at) < RIVALCOMP_TTL) return cached;
-        const rec = store.get('rankings', null);
+        // 0.11.0: the companies above you come from the Hub's company list (the midnight snapshot, latest full report
+        // day) - loaded here on demand now that Finance's "Load rankings" button has moved to the Rankings tab
+        let rec = store.get('rankings', null);
+        if (!rec || !rec.above || !rec.above.length || (Date.now() - (rec.at || 0)) > RIVALCOMP_TTL) {
+            try { await fetchRankings(true); } catch (e) { /* fall through to the message below */ }
+            rec = store.get('rankings', null);
+        }
         if (!rec || !rec.above || !rec.above.length) {
-            throw new Error('Load rankings first — they provide the companies to compare against.');
+            throw new Error('The Hub has no companies ranked above you yet.');
         }
         // Closest above us first; a handful is plenty to find the common pattern.
         const targets = rec.above.slice(0, 8);
@@ -3918,7 +3927,7 @@
     function rerankHTML() {
         const R = rerankData();
         if (!R) {
-            if (!_rrBusy && !_rrErr) loadRerank().then(() => { if (ui.tab === 'advisor') render(); });
+            if (!_rrBusy && !_rrErr) loadRerank().then(() => { if (ui.tab === 'advisor' || ui.tab === 'rankings') render(); });
             return `<div class="tcd-h">Re-rank forecast</div><div class="tcd-note">${_rrErr ? escapeHTML(_rrErr) : '<span class="tcd-spin"></span>Loading…'}</div>`;
         }
         if (!R.ready || !R.me) return `<div class="tcd-h">Re-rank forecast</div><div class="tcd-note">${escapeHTML(R.note || 'Your company isn\'t in the Hub\'s company list yet.')}</div>`;
@@ -5761,200 +5770,11 @@
             </div>
             <div class="tcd-note" style="margin-top:6px;">Sorted by <b>$ / efficiency</b> — the better value measure, since efficiency rises only logarithmically above a role's requirement while pay tends to track raw stats. Rate = daily wage ÷ their highest working stat. Sorted most expensive first; <span style="color:#f87171;">red</span> is more than 15% above the company blended rate, <span style="color:#4ade80;">green</span> more than 15% below.</div>
             <div class="tcd-note" style="margin-top:8px;">Advertising is Torn's configured daily ad spend from the company API; it's subtracted from net alongside wages.</div>
-            <div class="tcd-h">Company ranking — weekly income</div>
-            <div id="tcd-rank-filters"></div>
-            <div id="tcd-rank-out"></div>
-            <div class="tcd-row" style="margin-top:8px;gap:8px;">
-                <button class="tcd-btn ghost" id="tcd-rank-load">Load rankings</button>
-            </div>`;
+            <!-- TCD 0.11.0 (Dec 19 2026): the company ranking moved to its own Rankings tab, fed by the Hub (user: "Rebuild the Rankings on its own tab. instead of within Finance.") -->
+            `;
 
-        (function renderFilters(){
-            const box = box0(); if (!box) return;
-            const cfg = rankFilterCfg();
-            box.innerHTML = `
-                <div class="tcd-row" style="gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
-                    <label class="tcd-note" style="color:#e8e8ea;"><input type="checkbox" id="rf-rating-on" ${cfg.ratingOn?'checked':''}> Rating</label>
-                    <select class="tcd-select" id="rf-rating-cond" ${cfg.ratingOn?'':'disabled'} style="width:160px;">
-                        ${RANK_COND.map(c=>`<option value="${c}" ${cfg.ratingCond===c?'selected':''}>${c.replace(/([A-Z])/g,' $1').trim()}</option>`).join('')}
-                    </select>
-                    <input class="tcd-input" id="rf-rating-val" type="number" min="0" max="10" value="${cfg.ratingValue}" ${cfg.ratingOn?'':'disabled'} style="width:90px;" placeholder="stars">
-                    <label class="tcd-note" style="color:#e8e8ea;margin-left:8px;"><input type="checkbox" id="rf-dormant" ${cfg.hideDormant?'checked':''}> Hide dormant companies</label>
-                </div>`;
-            const save = mut => { const c = rankFilterCfg(); mut(c); saveRankFilters(c); render(); };
-            box.querySelector('#rf-rating-on').addEventListener('change', e => save(c => { c.ratingOn = e.target.checked; }));
-            box.querySelector('#rf-rating-cond').addEventListener('change', e => save(c => { c.ratingCond = e.target.value; }));
-            box.querySelector('#rf-rating-val').addEventListener('change', e => save(c => { c.ratingValue = e.target.value; }));
-            box.querySelector('#rf-dormant').addEventListener('change', e => save(c => { c.hideDormant = e.target.checked; }));
-            function box0(){ return body.querySelector('#tcd-rank-filters'); }
-        })();
 
-        (function renderRank(){
-            const box = body.querySelector('#tcd-rank-out'); if (!box) return;
-            const v = rankingView();
-            if (!v) { box.innerHTML = `<div class="tcd-note">Not loaded yet — press <b>Load rankings</b> to compare against the companies rated above you.</div>`; return; }
-            // Compact money so the table stays readable: $274.0m
-            const cm = n => {
-                n = Number(n) || 0; const a = Math.abs(n), sg = n < 0 ? '-' : '';
-                if (a >= 1e9) return sg + '$' + (a/1e9).toFixed(2) + 'b';
-                if (a >= 1e6) return sg + '$' + (a/1e6).toFixed(1) + 'm';
-                if (a >= 1e3) return sg + '$' + (a/1e3).toFixed(0) + 'k';
-                return sg + '$' + a;
-            };
-            // Volatility: how far a company's reported daily figure, scaled to a week,
-            // diverges from its actual weekly total. A big divergence means the daily
-            // snapshot is atypical, so their weekly figure may not reflect a normal week.
-            const volOf = o => {
-                const w = Number(o.weekly) || 0, d = (Number(o.daily) || 0) * 7;
-                if (!w) return null;
-                return (d - w) / w;
-            };
-            const volColor = x => x === null ? '#e8e8ea'
-                : Math.abs(x) > 0.40 ? '#f87171'
-                : Math.abs(x) > 0.20 ? '#f0c060'
-                : '#4ade80';
-            // Direction: a daily rate running above the weekly average means they're
-            // trending up (and likely to climb), below means they're fading.
-            const volDir = x => x === null ? null : x > 0.10 ? 'up' : x < -0.10 ? 'down' : 'flat';
-            const dirMark = x => {
-                const d = volDir(x);
-                if (d === null) return '';
-                if (d === 'up') return `<span title="Trending up — recent daily pace above their weekly average" style="color:#4ade80;">▲</span>`;
-                if (d === 'down') return `<span title="Trending down — recent daily pace below their weekly average" style="color:#f87171;">▼</span>`;
-                return `<span title="Steady — daily pace matches their weekly average" style="color:#8a8a94;">■</span>`;
-            };
-            const volLabel = x => x === null ? 'no volatility data'
-                : Math.abs(x) > 0.40 ? `highly volatile (${x>0?'+':''}${(x*100).toFixed(0)}%) — this week may not be typical`
-                : Math.abs(x) > 0.20 ? `somewhat volatile (${x>0?'+':''}${(x*100).toFixed(0)}%)`
-                : `steady (${x>0?'+':''}${(x*100).toFixed(0)}%)`;
-            const gapUp = v.nextUp ? v.nextUp.weekly - v.me.weekly : null;
-            const leadDown = v.nextDown ? v.me.weekly - v.nextDown.weekly : null;
-            box.innerHTML = `
-                <div class="tcd-note" style="margin-bottom:8px;">Rank is your true position among <b>${escapeHTML(v.band)}</b> companies of your type; filters shape the comparison list only. Comparing against — the field you're competing to climb into. Position is by weekly income.</div>
-                <div class="tcd-cards" style="grid-template-columns:repeat(3,1fr);margin-bottom:10px;">
-                    <div class="tcd-card"><div class="k">Position in that field</div>
-                        <div class="v amber">#${fmt(v.rank)}${v.truncated?'+':''}</div>
-                        <div class="k" style="margin-top:2px;">${fmt(v.aboveCount)} ahead of you</div></div>
-                    <div class="tcd-card"><div class="k">To overtake next</div>
-                        <div class="v ${gapUp===null?'good':'bad'}">${gapUp===null?'top of field':cm(gapUp)}</div>
-                        <div class="k" style="margin-top:2px;">${gapUp===null?(v.nextUp?escapeHTML(v.nextUp.name):''):`${cm(gapUp/7)} more per day${v.nextUp?' · '+(v.nextUp.id?`<a href="https://www.torn.com/joblist.php#/p=corpinfo&ID=${encodeURIComponent(v.nextUp.id)}" target="_blank" rel="noopener" style="color:#f0c060;">${escapeHTML(v.nextUp.name)}</a>`:escapeHTML(v.nextUp.name)):''}`}</div></div>
-                    <div class="tcd-card"><div class="k">Your weekly income</div>
-                        <div class="v">${cm(v.me.weekly)}</div>
-                        <div class="k" style="margin-top:2px;">${leadDown===null?'':'+'+cm(leadDown)+' over next down'}</div></div>
-                </div>
-                <table class="tcd-tbl"><thead><tr>
-                    <th class="num" style="width:44px;padding-right:16px;">#</th><th style="padding-left:4px;">Company</th>
-                    <th class="num" style="width:60px;">Rating</th>
-                    <th class="num" style="width:110px;">Weekly</th>
-                    <th class="num" style="width:70px;">Staff</th>
-                    <th class="num" style="width:96px;">Gap / week</th>
-                    <th class="num" style="width:96px;">Gap / day</th>
-                </tr></thead>
-                <tbody>${v.rows.map(({c, rank}) => {
-                    const diff = c._me ? null : c.weekly - v.me.weekly;
-                    const hi = (c.rating||0) > (v.myRating||0);
-                    const selCls = (!c._me && String(ui.rankSel) === String(c.id)) ? ' tcd-sel' : (c._me ? ' tcd-sel' : '');
-                    return `<tr class="tcd-rank-row${selCls}" data-cid="${c._me ? '' : (c.id || '')}" style="${c._me ? '' : 'cursor:pointer;'}">
-                        <td class="num" style="color:#8a8a94;padding-right:16px;">${fmt(rank)}</td>
-                        <td style="padding-left:4px;">${(() => {
-                            const vv = c._me ? volOf({ weekly: c.weekly, daily: ((state.data && state.data.profile)||{}).daily_income }) : volOf(c);
-                            const col = volColor(vv), ttl = volLabel(vv);
-                            const nm = escapeHTML((c.name || '—').trim());
-                            return c.id
-                                ? `<a href="https://www.torn.com/joblist.php#/p=corpinfo&ID=${encodeURIComponent(c.id)}" target="_blank" rel="noopener" title="${ttl}" style="color:${col};text-decoration:underline;text-underline-offset:2px;">${nm}</a>`
-                                : `<span title="${ttl}" style="color:${col};">${nm}</span>`;
-                        })()}${(() => {
-                            const vv = c._me ? volOf({ weekly: c.weekly, daily: ((state.data && state.data.profile)||{}).daily_income }) : volOf(c);
-                            return vv === null ? '' : ` ${dirMark(vv)}<span style="color:#8a8a94;font-size:10px;">${vv>0?'+':''}${(vv*100).toFixed(0)}%</span>`;
-                        })()}${c._me ? ' <span class="tcd-flag ok">you</span>' : ''}</td>
-                        <td class="num"><span style="color:${hi?'#f0a020':'#a6a6b0'};">${c.rating ?? '—'}★</span></td>
-                        <td class="num">${cm(c.weekly)}</td>
-                        <td class="num" style="color:${(c.hired&&c.capacity&&c.hired<c.capacity)?'#f0c060':'#a6a6b0'};">${c.hired ?? '—'}${c.capacity ? '/' + c.capacity : ''}</td>
-                        <td class="num" style="color:${diff===null?'#a6a6b0':diff>0?'#f87171':'#4ade80'} !important;">${diff===null?'—':(diff>0?'+':'')+cm(diff)}</td>
-                        <td class="num" style="color:${diff===null?'#a6a6b0':diff>0?'#f87171':'#4ade80'} !important;">${diff===null?'—':(diff>0?'+':'')+cm(diff/7)}</td>
-                    </tr>`;
-                }).join('')}</tbody></table>
-                <div class="tcd-note" style="margin-top:6px;">Company names are coloured by volatility — <span style="color:#4ade80;">steady</span>, <span style="color:#f0c060;">somewhat volatile</span>, <span style="color:#f87171;">highly volatile</span> (their reported daily income differs sharply from their weekly average, so that week may not reflect normal performance). The arrow shows direction: <span style="color:#4ade80;">▲</span> rising, <span style="color:#f87171;">▼</span> falling, <span style="color:#8a8a94;">■</span> steady — based on whether their recent daily pace runs above or below their own weekly average. Hover for details. Click a company to compare directly. ${v.truncated?'<b>Hit the lookup cap</b> — your true position is at least this. ':''}<b>Gap / day</b> is the weekly gap spread over 7 days. Cached ${ago(Math.floor(v.at/1000))} ago · Torn re-ranks Sundays 18:00 TCT.</div>
-                <div id="tcd-vs-out"></div>`;
 
-            // ---- head-to-head comparison ----
-            (function renderVs(){
-                const out = box.querySelector('#tcd-vs-out'); if (!out) return;
-                if (!ui.rankSel) return;
-                const row = v.rows.find(r => !r.c._me && String(r.c.id) === String(ui.rankSel));
-                if (!row) return;
-                const c = row.c, me = v.me;
-                const myDaily = Number(((state.data && state.data.profile)||{}).daily_income) || 0;
-                const myCust = Number(((state.data && state.data.profile)||{}).weekly_customers) || 0;
-                const gap = c.weekly - me.weekly;
-
-                // Days to overtake at current pace (only meaningful if we out-earn them daily)
-                const paceDiff = myDaily - (c.daily || 0);
-                let paceTxt, paceCls;
-                if (gap <= 0) { paceTxt = 'already ahead'; paceCls = 'good'; }
-                else if (paceDiff <= 0) { paceTxt = 'not at current pace'; paceCls = 'bad'; }
-                else { const d = Math.ceil(gap / paceDiff); paceTxt = `${fmt(d)} day${d===1?'':'s'}`; paceCls = d <= 14 ? 'good' : 'amber'; }
-
-                // Volatility: does daily x7 line up with the reported weekly figure?
-                const vMe = volOf({weekly: me.weekly, daily: myDaily}), vThem = volOf(c);
-                const volTxt = x => x === null ? '—' : `${x>0?'+':''}${(x*100).toFixed(0)}%`;
-                const volCls = x => x === null ? '' : Math.abs(x) > 0.40 ? 'bad' : Math.abs(x) > 0.20 ? 'warn' : 'ok';
-
-                const avgSale = (w, cu) => (cu > 0 ? w / cu : null);
-                const myAvg = avgSale(me.weekly, myCust), thAvg = avgSale(c.weekly, c.customers);
-                const tr = rivalTrend(c.id);
-                const trendTxt = (tr && tr.first && tr.days > 1)
-                    ? (() => { const d = (tr.last.weekly||0) - (tr.first.weekly||0);
-                        return `${d>0?'+':''}${cm(d)} over ${tr.days} day${tr.days===1?'':'s'} tracked`; })()
-                    : 'tracking started — trend after another day';
-
-                // Colour each side by which is better: winner green, loser red.
-                // `dir` is +1 when higher is better, -1 when lower is better, 0 = neutral.
-                const GRN = '#4ade80', RED = '#f87171', NEU = '#e8e8ea';
-                const cell = (label, mine, theirs, myVal, thVal, dir) => {
-                    let mc = NEU, tc = NEU;
-                    if (dir && myVal !== null && thVal !== null && !isNaN(myVal) && !isNaN(thVal) && myVal !== thVal) {
-                        const mineBetter = dir > 0 ? myVal > thVal : myVal < thVal;
-                        mc = mineBetter ? GRN : RED;
-                        tc = mineBetter ? RED : GRN;
-                    }
-                    return `<tr>
-                        <td>${label}</td>
-                        <td class="num" style="color:${mc} !important;font-weight:${mc===NEU?'400':'700'};">${mine}</td>
-                        <td class="num" style="color:${tc} !important;font-weight:${tc===NEU?'400':'700'};">${theirs}</td></tr>`;
-                };
-                out.innerHTML = `
-                    <div class="tcd-h">You vs ${escapeHTML((c.name||'').trim())} <span class="tcd-note">${c.rating??'—'}★</span> ${dirMark(vThem)}</div>
-                    <div class="tcd-cards" style="grid-template-columns:repeat(3,1fr);margin-bottom:8px;">
-                        <div class="tcd-card"><div class="k">Weekly gap</div>
-                            <div class="v ${gap>0?'bad':'good'}">${gap>0?'+':''}${cm(gap)}</div>
-                            <div class="k" style="margin-top:2px;">${cm(Math.abs(gap)/7)} per day</div></div>
-                        <div class="tcd-card"><div class="k">Days to overtake</div>
-                            <div class="v ${paceCls}">${paceTxt}</div>
-                            <div class="k" style="margin-top:2px;">${paceDiff>0?`+${cm(paceDiff)}/day faster`:paceDiff<0?`${cm(paceDiff)}/day slower`:'same daily pace'}</div></div>
-                        <div class="tcd-card"><div class="k">Their trend</div>
-                            <div class="v" style="font-size:13px;">${trendTxt}</div></div>
-                    </div>
-                    <table class="tcd-tbl"><thead><tr><th>Metric</th><th class="num">You</th><th class="num">${escapeHTML((c.name||'').trim())}</th></tr></thead><tbody>
-                        ${cell('Weekly income', cm(me.weekly), cm(c.weekly), me.weekly, c.weekly, 1)}
-                        ${cell('Daily income', cm(myDaily), cm(c.daily||0), myDaily, c.daily||0, 1)}
-                        ${cell('Weekly customers', fmt(myCust), fmt(c.customers||0), myCust, c.customers||0, 1)}
-                        ${cell('Avg per customer', myAvg?cm(myAvg):'—', thAvg?cm(thAvg):'—', myAvg, thAvg, 1)}
-                        ${cell('Staff', `${me.hired??'—'}${me.capacity?'/'+me.capacity:''}`, `${c.hired??'—'}${c.capacity?'/'+c.capacity:''}`, null, null, 0)}
-                        ${cell('Income per employee', me.hired?cm(me.weekly/me.hired):'—', c.hired?cm(c.weekly/c.hired):'—',
-                               me.hired?me.weekly/me.hired:null, c.hired?c.weekly/c.hired:null, 1)}
-                        <tr><td>Volatility <span style="color:#8a8a94;font-size:10px;">(daily×7 vs weekly)</span></td>
-                            <td class="num"><span class="tcd-flag ${volCls(vMe)}">${volTxt(vMe)}</span></td>
-                            <td class="num"><span class="tcd-flag ${volCls(vThem)}">${volTxt(vThem)}</span></td></tr>
-                    </tbody></table>
-                    <div class="tcd-note" style="margin-top:6px;">Volatility compares the reported daily figure scaled to a week against the actual weekly total — a large value means that day was atypical, so treat its daily-based numbers with caution. Popularity, efficiency, pricing and staff effectiveness are private to each company, so they can't be compared. Green marks the stronger side of each metric.</div>`;
-            })();
-        })();
-
-        body.querySelectorAll('.tcd-rank-row').forEach(tr => tr.addEventListener('click', () => {
-            const id = tr.dataset.cid; if (!id) return;
-            ui.rankSel = (String(ui.rankSel) === String(id)) ? null : id;
-            render();
-        }));
         (function renderSalary(){
             const box = body.querySelector('#tcd-salary-out'); if (!box) return;
             const plan = salaryPlan();
@@ -6059,14 +5879,6 @@
         if (bws) bws.addEventListener('click', () => { store.set('wageEffBasis', 'ws'); render(); });
         const btot = body.querySelector('#wg-basis-total');
         if (btot) btot.addEventListener('click', () => { store.set('wageEffBasis', 'total'); render(); });
-        const rl = body.querySelector('#tcd-rank-load');
-        if (rl) rl.addEventListener('click', async () => {
-            rl.textContent = 'Loading…'; rl.disabled = true;
-            try {
-                await fetchRankings(true, n => { rl.textContent = `Loading… ${n}`; });
-            } catch (e) { alert('Ranking lookup failed: ' + e.message); }
-            render();
-        });
     }
 
     // ---------- Stock (TCD 0.9.0) ----------
@@ -6088,6 +5900,109 @@
         return { level: lv >= 1 && lv <= 100 ? lv : 90, storage: c.storage !== false, soldOut: c.soldOut !== false };
     }
     function hasStock() { const st = state.data && state.data.stock; return !!(st && typeof st === 'object' && Object.keys(st).length); }
+    // =================================================================================================
+    // RANKINGS TAB (0.11.0, Dec 19 2026). The user: "Rebuild the Rankings on its own tab. instead of within Finance." and
+    // "Yes" to: the script's Rankings tab shows the Hub's rankings READ-ONLY. Everything comes from the Hub (op rankings +
+    // op stars + op rerank): the midnight company snapshot for every company of your type, and the Hub's own 18:00
+    // band reads, which only the Hub can switch on ("This should require a HUB API key, not available solely through
+    // the script, to ensure data is pulled every day and on time"). Only the same report day is ever compared; today's
+    // band read is shown on its own. No Torn calls from the device.
+    // =================================================================================================
+    let _rkMem = null, _rkBusy = null, _rkErr = '';
+    function rkKey() { return HUB_VIEW + '|' + (state.day || ''); }
+    function rkData() { return _rkMem && _rkMem.key === rkKey() && (Date.now() - _rkMem.at) < 10 * 60 * 1000 ? _rkMem : null; }
+    function loadRankings() {
+        if (_rkBusy) return _rkBusy;
+        const gen = _viewGen, key = rkKey();
+        _rkBusy = (async () => {
+            // [Hub API call - TornCompanyDirector] the Hub's rankings (snapshot + 18:00 band read)
+            const r = await hubApi('rankings', {});
+            // [Hub API call - TornCompanyDirector] star thresholds per Sunday report
+            const st = r && r.ok && r.on ? await hubApi('stars', { weeks: 5 }) : null;
+            if (gen !== _viewGen) return null;
+            if (!r || !r.ok) throw new Error((r && r.error) || 'The Hub refused the request.');
+            _rkMem = { key, at: Date.now(), r, st: st && st.ok ? st : null }; _rkErr = '';
+            return _rkMem;
+        })().catch(e => { _rkErr = e.message || String(e); return null; }).finally(() => { _rkBusy = null; });
+        return _rkBusy;
+    }
+    function rkArrow(now, was) {
+        if (now == null || was == null) return '';
+        if (now === was) return ' <span style="color:#a6a6b0;">–</span>';
+        const up = now < was;
+        return ` <span style="color:${up ? '#4ade80' : '#f87171'};">${up ? '▲' : '▼'}${Math.abs(now - was)}</span>`;
+    }
+    function renderRankings(body) {
+        const D = rkData();
+        if (!D) {
+            if (_rkErr && !_rkBusy) {
+                body.innerHTML = `<div class="tcd-empty">⚠ ${escapeHTML(_rkErr)}<br><br><button class="tcd-btn ghost" id="rk-retry">Try again</button></div>`;
+                body.querySelector('#rk-retry').addEventListener('click', () => { _rkErr = ''; render(); }); return;
+            }
+            body.innerHTML = '<div class="tcd-empty"><span class="tcd-spin"></span>Loading rankings…</div>';
+            loadRankings().then(() => { if (ui.tab === 'rankings') render(); });
+            return;
+        }
+        const R = D.r, C = R.cost;
+        const lv = C && C.levels && C.levels.length ? C.levels[0] + '–' + C.levels[C.levels.length - 1] + '★' : '';
+        const setLine = `<div class="tcd-note" style="margin-bottom:8px;">Rankings on the Hub: <b style="color:${R.on ? '#4ade80' : '#a6a6b0'};">${R.on ? 'On' : 'Off'}</b>`
+            + (R.on && C ? ` · 18:00 reads: ${R.mode === 'all' ? 'all ' + escapeHTML(R.typeName || 'of your type') + ' (≤' + C.all.max + ' calls)' : 'within your range ' + lv + ' (≤' + C.range.max + ' calls)'}` : '')
+            + ` · <a href="${HUB_URL}/#rankings" target="_blank" rel="noopener" style="color:#f0a020;">change on the Hub</a></div>`;
+        if (!R.on) {
+            body.innerHTML = setLine + `<div class="tcd-empty">Rankings are off for this company.<div class="tcd-note" style="max-width:440px;margin:8px auto;">The director turns them on in the Hub's Rankings tab (it needs the Hub sign-in, so the Hub reads every day at 18:00 TCT with the stored key). Then every company of your type is ranked from Torn's midnight snapshot, plus the 18:00 read of the companies around you.</div></div>`;
+            return;
+        }
+        if (!R.day || !R.me) { body.innerHTML = setLine + `<div class="tcd-empty">${R.day ? 'This company isn\'t in the ' + histDM(R.day) + ' report yet - it appears after the next midnight snapshot.' : 'The Hub has no company list for your type yet.'}</div>`; return; }
+        const M = R.me, B = R.band, S0 = (R.sundays || [])[0];
+        const status = `<div class="tcd-note" style="margin-bottom:8px;"><span class="tcd-flag warn" style="margin-left:0;">${histDM(R.day)} report</span> `
+            + (B ? `Today's ${B.mode === 'all' ? 'read' : 'band'}: ${fmt(B.updated)} of ${fmt(B.total)} updated${B.unconfirmed ? ' · ' + B.unconfirmed + ' unconfirmed' : ''} · ` : '')
+            + (R.late ? 'the midnight snapshot is late.' : 'everyone\'s next report day arrives ~00:00 TCT.') + '</div>';
+        const tiles = `<div class="tcd-cards">
+            <div class="tcd-card"><div class="k">Your place · your type</div><div class="v amber">${M.place} <span style="font-size:12px;color:#a6a6b0;">of ${fmt(R.total)}</span></div><div class="k" style="margin-top:2px;">ahead of ${M.ahead}%${M.prevPlace != null ? rkArrow(M.place, M.prevPlace) + ' since ' + histDM(M.prevDay) : ''}</div></div>
+            <div class="tcd-card"><div class="k">At ${M.rating}★</div><div class="v">${M.starPlace} <span style="font-size:12px;color:#a6a6b0;">of ${M.starSize}</span></div><div class="k" style="margin-top:2px;">${M.sunStarPlace != null ? rkArrow(M.starPlace, M.sunStarPlace) + ' since Sun ' + histDM(M.sunDay) : 'your star level'}</div></div>
+            <div class="tcd-card"><div class="k">Weekly income</div><div class="v">${moneyShort(M.weekly)}</div><div class="k" style="margin-top:2px;">daily ${moneyShort(M.daily)}</div></div>
+            <div class="tcd-card"><div class="k">Last Sunday</div><div class="v">${S0 && S0.place ? S0.place + ' · ' + S0.rating + '★' : '—'}</div><div class="k" style="margin-top:2px;">${S0 ? 'Sun ' + histDM(S0.day) + ' report' : 'no Sunday report yet'}</div></div>
+        </div>`;
+        const me = ' style="background:#1c1a12;color:#f0a020 !important;"';
+        const standing = `<div class="tcd-h">1 · Standing <span class="tcd-note">${histDM(R.day)} report · companies around you</span></div>
+            <table class="tcd-tbl"><thead><tr><th class="num">#</th><th>Company</th><th class="num">★</th><th class="num">Weekly</th><th class="num">Daily</th><th class="num">Staff</th></tr></thead><tbody>
+            ${R.near.map(r => `<tr${r.mine ? me : ''}><td class="num">${r.place}</td><td>${escapeHTML(r.name)}${r.mine ? ' (you)' : ''}</td><td class="num">${r.rating}</td><td class="num">${moneyShort(r.weekly)}</td><td class="num">${moneyShort(r.daily)}</td><td class="num">${r.hired == null ? '—' : r.hired + '/' + r.capacity}</td></tr>`).join('')}
+            </tbody></table>
+            <div class="tcd-note" style="margin-top:4px;">${R.gapAbove != null ? 'Gap: ' + moneyShort(R.gapAbove) + ' to the company above' : 'Top of your type'}${R.gapBelow != null ? ', ' + moneyShort(R.gapBelow) + ' ahead of the one below' : ''}. Staff counted around midnight.</div>`;
+        const today = B && B.rows && B.rows.length ? `<div class="tcd-h">Today so far <span class="tcd-note">${histDM(B.day)} · ${B.mode === 'all' ? 'every company of your type' : 'your range only'} · ${fmt(B.updated)} of ${fmt(B.total)} updated</span></div>
+            <table class="tcd-tbl"><thead><tr><th class="num">#</th><th>Company</th><th class="num">★</th><th class="num">Weekly</th><th class="num">Daily</th></tr></thead><tbody>
+            ${B.rows.map(r => `<tr${r.mine ? me : ''}><td class="num">${r.place}</td><td>${escapeHTML(r.name)}${r.mine ? ' (you)' : ''}${r.status === 'unconfirmed' ? '<span class="tcd-flag">unconfirmed</span>' : ''}${r.snap_diff === 1 ? '<span class="tcd-flag warn">snapshot differed</span>' : ''}</td><td class="num">${r.rating}</td><td class="num">${moneyShort(r.weekly)}</td><td class="num">${moneyShort(r.daily)}</td></tr>`).join('')}
+            </tbody></table><div class="tcd-note" style="margin-top:4px;">Ranked only among the companies the 18:00 read has seen updated today${B.mePlace ? ' (you: ' + B.mePlace + ' of ' + B.size + ')' : ''}. Not mixed with the report day above.</div>` : '';
+        const MV = R.movement || [];
+        const move = `<div class="tcd-h">2 · Movement <span class="tcd-note">same report days only</span></div>
+            <table class="tcd-tbl"><thead><tr><th>Report day</th><th class="num">Place</th><th class="num">Weekly</th><th class="num">Above you</th><th class="num">Below you</th></tr></thead><tbody>
+            ${MV.slice(0, ui.rkAll ? MV.length : 10).map((m, i) => `<tr><td>${weekdayOf(m.day)} ${histDM(m.day)}</td><td class="num">${m.place}${MV[i + 1] ? rkArrow(m.place, MV[i + 1].place) : ''}</td><td class="num">${moneyShort(m.weekly)}</td><td class="num">${m.above == null ? '—' : '+' + moneyShort(m.above)}</td><td class="num">${m.below == null ? '—' : '−' + moneyShort(m.below)}</td></tr>`).join('')}
+            </tbody></table>${MV.length > 10 ? `<button class="tcd-btn ghost" id="rk-all" style="margin-top:6px;">${ui.rkAll ? 'Show the last 10 days' : 'Show the month (' + MV.length + ' days)'}</button>` : ''}`;
+        const W = D.st && D.st.weeks ? D.st.weeks.filter(Boolean) : [], w0 = W[0], w1 = W[1], prevR = {};
+        (w1 ? w1.ratings : []).forEach(r => { prevR[r.rating] = r; });
+        const stars = `<div class="tcd-h">3 · Star decisions <span class="tcd-note">${w0 ? 'Sun ' + histDM(w0.day) + ' report' : 'Sunday reports'}</span></div>`
+            + (w0 ? `<table class="tcd-tbl"><thead><tr><th>Stars</th><th class="num">Lowest weekly</th><th class="num">Highest</th><th class="num">Lowest vs week before</th></tr></thead><tbody>
+            ${w0.ratings.map(r => { const mine = w0.mine && w0.mine.rating === r.rating, p = prevR[r.rating], d = p ? r.low - p.low : null;
+                return `<tr${mine ? me : ''}><td>${r.rating}★${mine ? ' (you)' : ''}</td><td class="num">${moneyShort(r.low)}</td><td class="num">${moneyShort(r.high)}</td><td class="num" style="color:${d == null ? '#a6a6b0' : d >= 0 ? '#4ade80' : '#f87171'};">${d == null ? '—' : (d >= 0 ? '+' : '−') + moneyShort(Math.abs(d))}</td></tr>`; }).join('')}
+            </tbody></table>` : '<div class="tcd-note">No Sunday report stored yet.</div>')
+            + ((R.sundays || []).length ? `<table class="tcd-tbl" style="margin-top:6px;"><thead><tr><th>Sunday</th><th class="num">Your place</th><th class="num">Stars</th><th class="num">Moved up</th><th class="num">Moved down</th></tr></thead><tbody>
+            ${R.sundays.map(x => `<tr><td>${histDM(x.day)}</td><td class="num">${x.place == null ? '—' : x.place}</td><td class="num">${x.rating == null ? '—' : x.rating + '★'}</td><td class="num" style="color:#4ade80;">${x.up == null ? '—' : x.up}</td><td class="num" style="color:#f87171;">${x.down == null ? '—' : x.down}</td></tr>`).join('')}
+            </tbody></table>` : '');
+        const rr = rerankHTML().replace('>Re-rank forecast<', '>4 · Re-rank forecast <span class="tcd-note">same known days for every company</span><');
+        const days = [...new Set((R.rivals || []).flatMap(r => r.days.map(d => d.day)))].sort().slice(-5);
+        const rivals = `<div class="tcd-h">5 · Rival history <span class="tcd-note">just above and below you on ${histDM(R.day)} · weekly income</span></div>
+            <table class="tcd-tbl"><thead><tr><th>Company</th>${days.map(d => `<th class="num">${histDM(d)}</th>`).join('')}<th class="num">Trend</th></tr></thead><tbody>
+            ${(R.rivals || []).map(rv => { const by = {}; rv.days.forEach(d => { by[d.day] = d.weekly; }); const f = by[days[0]], l = by[days[days.length - 1]], pc = f && l != null ? Math.round((l - f) / f * 1000) / 10 : null;
+                return `<tr${rv.mine ? me : ''}><td>${rv.mine ? 'You' : escapeHTML(rv.name)}${rv.rel === 'above' ? ' ▲' : rv.rel === 'below' ? ' ▼' : ''}</td>${days.map(d => `<td class="num">${by[d] == null ? '—' : moneyShort(by[d])}</td>`).join('')}<td class="num" style="color:${pc == null ? '#a6a6b0' : pc >= 0 ? '#4ade80' : '#f87171'};">${pc == null ? '—' : (pc >= 0 ? '+' : '') + pc + '%'}</td></tr>`; }).join('')}
+            </tbody></table>`;
+        const comp = `<div class="tcd-h">6 · Role composition <span class="tcd-note">6 companies just above you on ${histDM(R.day)}</span></div>
+            <div class="tcd-note">Compare your role mix with the companies ranked above you in <b>Roster › Suggested roster</b> (Benchmark vs higher-rated companies).</div>
+            <button class="tcd-btn ghost" id="rk-comp" style="margin-top:6px;">Open the benchmark</button>`;
+        body.innerHTML = setLine + status + tiles + standing + today + move + stars + rr + rivals + comp;
+        const ab = body.querySelector('#rk-all'); if (ab) ab.addEventListener('click', () => { ui.rkAll = !ui.rkAll; render(); });
+        const cb = body.querySelector('#rk-comp'); if (cb) cb.addEventListener('click', () => { ui.tab = 'roster'; ui.rosterView = 'suggested'; store.set('tab', 'roster'); store.set('rosterView', 'suggested'); render(); });
+    }
+
     let _stockMem = null, _stockBusy = null, _stockErr = '';   // { key, at, d } - one answer per company, record day and alert settings
     function stockKey() { const c = stockAlertCfg(); return HUB_VIEW + '|' + (state.day || '') + '|' + c.level + c.storage + c.soldOut; }
     function stockData() { return _stockMem && _stockMem.key === stockKey() ? _stockMem.d : null; }
