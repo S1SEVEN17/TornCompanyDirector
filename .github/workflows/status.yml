@@ -47,6 +47,8 @@ jobs:
           # Dec 19 2026: how many companies sit at each star level per type the Hub's directors use (latest saved day) -
           # sizes a rival watchlist (same stars + one above). Counts only.
           echo "STATUS stars per type:";     q "SELECT f.type, f.rating, COUNT(*) AS companies FROM field_day f WHERE f.day = (SELECT MAX(day) FROM field_run WHERE complete = 1) AND f.type IN (SELECT DISTINCT company_type FROM users WHERE director = 1 AND company_type IS NOT NULL) GROUP BY f.type, f.rating ORDER BY f.type, f.rating DESC"
+          # Dec 19 2026: companies per type, with 100-per-page search calls (whole type / one call per star level)
+          echo "STATUS types:"; q "SELECT type, COUNT(*) AS companies, (COUNT(*) + 99) / 100 AS pages_whole, (SELECT SUM((c + 99) / 100) FROM (SELECT COUNT(*) c FROM field_day g WHERE g.type = f.type AND g.day = f.day GROUP BY g.rating)) AS pages_by_star FROM field_day f WHERE f.day = (SELECT MAX(day) FROM field_run WHERE complete = 1) GROUP BY type ORDER BY type"
           echo "STATUS director companies:"; q "SELECT u.company_type AS type, f.rating FROM users u LEFT JOIN field_day f ON f.company_id = u.company_id AND f.day = (SELECT MAX(day) FROM field_run WHERE complete = 1) WHERE u.director = 1"
           echo "STATUS snapshot new files:";  q "SELECT datetime(at/1000,'unixepoch') AS seen_tct, note FROM run_log WHERE kind = 'snapshot' AND note LIKE 'new file%' ORDER BY id DESC LIMIT 21"
           echo "STATUS snapshot failures:";   q "SELECT datetime(at/1000,'unixepoch') AS at_tct, note FROM run_log WHERE kind = 'snapshot' AND ok = 0 ORDER BY id DESC LIMIT 10"
