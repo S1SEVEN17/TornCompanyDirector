@@ -44,6 +44,10 @@ jobs:
           echo "STATUS snapshot checks:"; q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id DESC LIMIT 8"
           # Dec 17 2026, the build-time watch: every NEW snapshot file (when first seen + newest company inside it),
           # the failed checks, and the daily reads (when Torn had processed the Hub's companies) to compare against
+          # Dec 19 2026: how many companies sit at each star level per type the Hub's directors use (latest saved day) -
+          # sizes a rival watchlist (same stars + one above). Counts only.
+          echo "STATUS stars per type:";     q "SELECT f.type, f.rating, COUNT(*) AS companies FROM field_day f WHERE f.day = (SELECT MAX(day) FROM field_run WHERE complete = 1) AND f.type IN (SELECT DISTINCT company_type FROM users WHERE director = 1 AND company_type IS NOT NULL) GROUP BY f.type, f.rating ORDER BY f.type, f.rating DESC"
+          echo "STATUS director companies:"; q "SELECT u.company_type AS type, f.rating FROM users u LEFT JOIN field_day f ON f.company_id = u.company_id AND f.day = (SELECT MAX(day) FROM field_run WHERE complete = 1) WHERE u.director = 1"
           echo "STATUS snapshot new files:";  q "SELECT datetime(at/1000,'unixepoch') AS seen_tct, note FROM run_log WHERE kind = 'snapshot' AND note LIKE 'new file%' ORDER BY id DESC LIMIT 21"
           echo "STATUS snapshot failures:";   q "SELECT datetime(at/1000,'unixepoch') AS at_tct, note FROM run_log WHERE kind = 'snapshot' AND ok = 0 ORDER BY id DESC LIMIT 10"
           echo "STATUS snapshot checks/day:"; q "SELECT date(at/1000,'unixepoch') AS day, COUNT(*) AS checks, SUM(note LIKE 'new file%') AS new_files, SUM(ok = 0) AS failed FROM run_log WHERE kind = 'snapshot' GROUP BY 1 ORDER BY 1 DESC LIMIT 21"
