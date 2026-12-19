@@ -2380,6 +2380,40 @@ async function runSnapshotNow(env, req) {
   return json({ok: !String(result).startsWith("fail"), result, log: last ? last.note : null});
 }
 
+// TEMPORARY (Dec 19 2026) - one-off test of the star-level company search before the Rankings 18:00 reads are built.
+// User: "4. Yes" to "may I start with the one test read of the star-level search". POST /diag/bandtest, bearer
+// TCD_SECRET (only the "Band test" GitHub Action sends it). One Torn call per star level asked (default: one level), with
+// a stored director key; answers counts and comparisons only - never a key. Remove once the Rankings build lands.
+async function diagBandTest(env, req) {
+  const want = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("Bearer " + env.TCD_SECRET)));
+  const got = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(req.headers.get("Authorization") || "")));
+  let diff = 0; for (let i = 0; i < want.length; i++) diff |= want[i] ^ got[i];
+  if (diff) return fail("Not found.", 404);
+  const u = await env.DB.prepare("SELECT * FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC LIMIT 1").first();
+  if (!u) return fail("No usable director key.", 503);
+  const key = await openKey(env, u.key_sealed), type = u.company_type, url = new URL(req.url);
+  const stars = (url.searchParams.get("stars") || "7").split(",").map(Number).filter(n => n >= 0 && n <= 10).slice(0, 3);
+  const snapDay = (await env.DB.prepare("SELECT MAX(day) d FROM field_run WHERE type = ? AND complete = 1").bind(type).first() || {}).d;
+  const out = {type, snapDay, hubDay: hubDay(), levels: []};
+  for (const st of stars) {
+    // [Torn API call - TornCompanyDirector] v2 company/search - one star level of the director's company type (test)
+    const d = await torn(`https://api.torn.com/v2/company/search?filters=${encodeURIComponent("type:Equal:" + type + ",rating:Equal:" + st)}&limit=100&offset=0&key=${encodeURIComponent(key)}`).catch(e => ({error: e.code || e.message}));
+    if (d.error) { out.levels.push({stars: st, error: d.error}); continue; }
+    const list = d.companies || d.company || [];
+    const ids = list.map(c => c.id);
+    const snap = ids.length ? ((await env.DB.prepare(`SELECT company_id, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity FROM field_day WHERE type = ? AND day = ? AND company_id IN (${ids.map(() => "?").join(",")})`).bind(type, snapDay, ...ids).all()).results || []) : [];
+    const sm = new Map(snap.map(r => [r.company_id, r])); let same = 0, diffIncome = 0, missing = 0, diffStaff = 0;
+    list.forEach(c => { const r = sm.get(c.id); if (!r) { missing++; return; }
+      const inc = num(c.weekly_income) === r.weekly_income && num(c.daily_income) === r.daily_income && num(c.weekly_customers) === r.weekly_customers && num(c.daily_customers) === r.daily_customers;
+      const emp = c.employees || {}; const staff = num(emp.hired ?? c.employees_hired) === r.hired && num(emp.capacity ?? c.employees_capacity) === r.capacity;
+      if (inc) same++; else diffIncome++; if (!staff) diffStaff++; });
+    out.levels.push({stars: st, returned: list.length, allThisStar: list.every(c => num(c.rating) === st), keys: Object.keys(list[0] || {}).join(","),
+      meta: d._metadata ? JSON.stringify(d._metadata).slice(0, 200) : null, matchSnapshot: same, incomeDiffers: diffIncome, staffDiffers: diffStaff, notInSnapshot: missing});
+    await sleep(TORN_GAP_MS);
+  }
+  return json({ok: true, ...out});
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -2390,6 +2424,7 @@ export default {
       if (url.pathname === "/api" && req.method === "POST") return await doApi(env, ctx, req);
       if (url.pathname === "/signin" && req.method === "GET") return new Response(SIGNIN_PAGE, {headers: {"Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store", "X-Robots-Tag": "noindex", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"}});
+      if (url.pathname === "/diag/bandtest" && req.method === "POST") return await diagBandTest(env, req);   // TEMPORARY - see diagBandTest
       if (url.pathname === "/run/snapshot" && req.method === "POST") return await runSnapshotNow(env, req);   // manual hourly run (Snapshot now action)
       if (url.pathname === "/ping" && req.method === "GET") return new Response("Torn Company Director Hub is running.", {headers: {"Content-Type": "text/plain; charset=utf-8", "X-Robots-Tag": "noindex"}});
       if (url.pathname === "/" && req.method === "GET") {
