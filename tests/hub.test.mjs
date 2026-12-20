@@ -406,6 +406,16 @@ ok(ov.log.some(x => x.kind === "daily" && x.ok === 1) && ov.log.some(x => x.kind
 env.DB._db.prepare("UPDATE company_day SET summary = NULL WHERE company_id = 900").run();
 const ov2 = await post("/api", {s: f1.session, op: "overview"});
 ok(ov2.ok && ov2.more === 0 && ov2.days.every(d => d.income != null), "overview: days without a summary are summarised on request");
+// Dec 19 2026: a newly created company's start date - from the stored record's days_old, then (exact) from Torn's company list
+{ const lr = env.DB._db.prepare("SELECT day, data FROM company_day WHERE company_id = 900 AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").get();
+  const d = JSON.parse(lr.data); d.company.days_old = 3; env.DB._db.prepare("UPDATE company_day SET data = ? WHERE company_id = 900 AND day = ?").run(JSON.stringify(d), lr.day);
+  const c1 = await post("/api", {s: f1.session, op: "overview"});
+  const want = new Date(Date.parse(lr.day + "T12:00:00Z") - 3 * 864e5).toISOString().slice(0, 10);
+  ok(c1.created === want, "overview: company start date = newest record's day - days_old (" + c1.created + ")");
+  env.DB._db.prepare("INSERT OR REPLACE INTO field_day (type, day, company_id, name, rating, weekly_income, daily_income, weekly_customers, daily_customers, hired, capacity, created_at) VALUES (37, '2026-12-18', 900, 'X', 0, 0, 0, 0, 0, 1, 10, ?)").run(Date.parse("2026-12-14T09:30:00Z") / 1000);
+  const c2 = await post("/api", {s: f1.session, op: "overview"});
+  ok(c2.created === "2026-12-14", "overview: company start date from Torn's company list (created_at) when known");
+  env.DB._db.prepare("DELETE FROM field_day WHERE company_id = 900 AND day = '2026-12-18'").run(); }
 // 7i. Dec 14 2026: sharing a company with a named player (read-only, key not stored, until revoked)
 env.DB._db.prepare("UPDATE users SET key_state = 'ok' WHERE pid = 666").run();
 const j0 = await post("/login", {key: "DDDDDDDDDDDDDDDD"});
@@ -619,7 +629,7 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   // Dec 19 2026: the Days tab is gone; its day picking, delete, Weeks table, popularity and total effectiveness are on the Overview
   ok(!homeT.includes('["days","Days"]') && !homeT.includes("function drawDays(") && !homeT.includes("function bkCard(") && !homeT.includes("Stored size")
     && homeT.includes("function dayPicker(") && homeT.includes("function calendar(") && homeT.includes("Delete this day") && homeT.includes('"Weeks "')
-    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side"), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
+    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side") && homeT.includes("OV.created&&k<OV.created"), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
   ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
     && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");

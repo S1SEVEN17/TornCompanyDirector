@@ -1692,10 +1692,18 @@ async function doApi(env, ctx, req) {
           ws: num(ef.working_stats)}; });   // ws (Dec 17 2026): the Employees tab's Suggested roster needs it (effInPos)
       latest = {day: lr.day, captured: lr.captured, staff_at: lr.staff_at || null, trains_left: lr.trains_left, staff_from: st ? "staff" : "record"};
     }
+    // created (Dec 19 2026, user: "This still isnt working for a newly created company."): the company's start date (TCT),
+    // so the Overview counts the days before it as nothing (the company didn't exist - no wages, no ads) instead of
+    // missing. From Torn's company list (snapshot created_at, exact), else the newest record's days_old.
+    let created = null;
+    const fc = await env.DB.prepare("SELECT created_at FROM field_day WHERE company_id = ? AND created_at IS NOT NULL ORDER BY day DESC LIMIT 1").bind(cid).first();
+    if (fc && fc.created_at > 0) created = new Date(fc.created_at * 1000).toISOString().slice(0, 10);
+    if (!created && lr) { let d2 = null; try { d2 = JSON.parse(lr.data); } catch (e) { d2 = null; }
+      const old = d2 && d2.company ? num(d2.company.days_old) : null; if (old != null && old >= 0) created = addDays(lr.day, -old); }
     const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
     // type (Dec 17 2026): the company type, so the Hub page's Suggested roster finds its position requirements
     return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0,
-      type: u.company_type || null});
+      type: u.company_type || null, created});
   }
 
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
@@ -2281,6 +2289,8 @@ cols.append(L,Rt);app.append(cols)}
    director changes them, so identical records on both sides mean the missing day paid the same. If the two sides
    differ (someone joined / left, a wage or the budget changed) the day still can't be totalled and the tile says why.
    Filled days are named on the tile; they are used for the weekly totals only (daily markers compare recorded days).
+   NEW COMPANY (Dec 19 2026): days before the company's start date (op overview "created") count as $0 - it didn't
+   exist, so there was nothing to pay. A day between the start and the first record still can't be totalled.
    Markers: the change against the day before and the same weekday a week earlier (daily), and against the 7 days
    ending 1 / 2 / 3 weeks earlier (weekly). Green = better for the company (income up, expenses down). */
 const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
@@ -2289,8 +2299,9 @@ const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s
 return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,pop:s.pop,totEff:s.totEff,avgEff:s.avgEff,staff:s.staff,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
 /* a missing day's expenses from the stored records either side (see MISSING DAY above): {day, filled, exp, wages, ads,
    from: [before, after]} | {day, unfillable: reason} | {day, loading} */
-function ovFill(k){const bf=OV.days.find(x=>x.day<k),af=OV.days.slice().reverse().find(x=>x.day>k);
-if(!bf||!af)return {day:k,unfillable:"no record "+(bf?"after":"before")+" it"};
+function ovFill(k){if(OV.created&&k<OV.created)return {day:k,filled:true,before:true,wages:0,ads:0,exp:0};
+const bf=OV.days.find(x=>x.day<k),af=OV.days.slice().reverse().find(x=>x.day>k);
+if(!bf||!af)return {day:k,unfillable:!bf&&OV.created?"the company started "+md(OV.created)+" and its first record is "+md(af?af.day:OV.days[0].day):"no record "+(bf?"after":"before")+" it"};
 const A=BK[bf.day],B=BK[af.day];if(!A||!B)loadBK([bf.day,af.day]);if(!A||A.loading||!B||B.loading)return {day:k,loading:true};if(A.missing||B.missing)return {day:k,unfillable:"no record either side"};
 if((B.products||[]).some(p=>p.bought)||(A.products||[]).some(p=>p.bought))return {day:k,unfillable:"stock bought can't be worked out across a missing day"};
 const sig=x=>(x.staff||[]).map(e=>e.name+"|"+e.wage).sort().join(";");
@@ -2318,7 +2329,9 @@ const g1b=el("div","ovk two"),num1=(k,v,sub)=>{const t=el("div","tile ovt sm");t
 g1b.append(num1("Popularity",d0.pop,"Torn's figure on the report"),num1("Total effectiveness",d0.totEff,d0.avgEff!=null?"all employees added up · average "+d0.avgEff+(d0.staff!=null?" across "+d0.staff:""):"all employees added up"));
 const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
 const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
-const fillTxt=w0.filled.length?w0.filled.map(x=>md(x.day)).join(", ")+" not recorded - "+(w0.filled.length>1?"their":"its")+" wages and ads are the same on the records either side, so those are used":"";
+const fB=w0.filled.filter(x=>x.before),fN=w0.filled.filter(x=>!x.before);
+const fillTxt=[fB.length?"The company started "+md(OV.created)+" - the "+(fB.length===1?"day":fB.length+" days")+" before count"+(fB.length===1?"s":"")+" as $0":"",
+fN.length?fN.map(x=>md(x.day)).join(", ")+" not recorded - "+(fN.length>1?"their":"its")+" wages and ads are the same on the records either side, so those are used":""].filter(Boolean).join(" · ");
 const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?w0.why.join(" · ")+" - can't be totalled":fillTxt;
 g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
 ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days added up"),
