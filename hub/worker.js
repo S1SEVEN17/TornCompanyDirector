@@ -2142,22 +2142,38 @@ box.append(el("p","dim","Price = what it actually sold at on average that day (s
 function storageCard(){const S=STK.storage,c=el("div","card");const g=el("div","grid g3");
 g.append(tile("Storage",S.size||"—","",S.next?"next: "+S.next:""),tile("Next upgrade",S.cost!=null?ms(S.cost):"—","amber",S.degree?"needs a Bachelor of Commerce":S.next?"from Torn's start-up cost":""),
 tile("Pays back in",S.payback!=null?fmt(S.payback)+" days":"—",S.payback!=null&&S.payback<=60?"ok":"",S.fullDays+" full of the last "+S.window+" days"));c.append(g,el("p","dim",S.note));return c}
-/* the 30-day chart: made / received (amber) and sold (green) bars in the products' unit; storage % as a blue line on its own 0-100% scale */
-function stockChart(){const ds=STK.days.slice(0,30).reverse(),names=STK.products.map(p=>p.name);const wrap=el("div","card");
+/* STOCK CHART (Dec 19 2026 - user: "Bar graph for stock page needs to be better defined for stock levels." Chose layout A
+   (one chart) and made / sold as lines ("#2")). Last 30 recorded days on one scale in the products' unit, 0 up to the
+   storage max (or the highest level): closing stock as a blue filled area with a line and points (the newest level
+   labelled with its % of storage), the storage max as a red dashed line, made / received (amber) and sold (green, red
+   point on a sold-out day) as lines. Hover any point for that day's exact figure. */
+function svgOf(W,H,s,label){const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label",label);sv.innerHTML=s;return sv}
+function stockChart(){const ds=STK.days.slice(0,30).reverse(),names=STK.products.map(p=>p.name),wrap=el("div","card");
 const sum=(d,f)=>{let t=0,any=false;names.forEach(n=>{const it=d.items[n];if(it&&it[f]!=null){t+=it[f];any=true}});return any?t:null};
-const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?190:210,pl=52,pr=34,pb=24,top=10;const mx=Math.max(1,...ds.map(d=>Math.max(sum(d,"made")||0,sum(d,"sold")||0)));
-const y=v=>(H-pb)-v/mx*(H-pb-top),yp=v=>(H-pb)-Math.min(100,v)/100*(H-pb-top),bw=(W-pl-pr)/Math.max(1,ds.length);let s="";
-[0,mx/2,mx].forEach(v=>{s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/><text x='"+(pl-6)+"' y='"+(y(v)+4)+"' fill='#a6a6b0' font-size='10' text-anchor='end'>"+qty(Math.round(v))+"</text>"});
-[0,50,100].forEach(v=>{s+="<text x='"+(W-pr+4)+"' y='"+(yp(v)+4)+"' fill='#8ab4f8' font-size='10'>"+v+"%</text>"});
-let line="";ds.forEach((d,i)=>{const x=pl+i*bw+1,w=Math.max(2,bw-3),m=sum(d,"made"),so=sum(d,"sold");
-if(m!=null)s+="<rect x='"+x+"' y='"+y(m)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(m))+"' rx='1.5' fill='#f0a020'><title>"+md(d.day)+": "+ML().toLowerCase()+" "+qty(m)+"</title></rect>";
-if(so!=null)s+="<rect x='"+(x+w/2)+"' y='"+y(so)+"' width='"+(w/2)+"' height='"+Math.max(0,y(0)-y(so))+"' rx='1.5' fill='"+(d.out.length?"#f87171":"#4ade80")+"'><title>"+md(d.day)+": sold "+qty(so)+(d.out.length?" (sold out)":"")+"</title></rect>";
-if(d.fill!=null)line+=(line?" L":"M")+(x+w/2)+" "+yp(d.fill);
-if(i%7===0)s+="<text x='"+(x+w/2)+"' y='"+(H-7)+"' fill='#a6a6b0' font-size='10' text-anchor='middle'>"+md(d.day)+"</text>"});
-if(line)s+="<path d='"+line+"' fill='none' stroke='#8ab4f8' stroke-width='2'/>";
-const sv=document.createElementNS("http://www.w3.org/2000/svg","svg");sv.setAttribute("viewBox","0 0 "+W+" "+H);sv.setAttribute("width","100%");sv.setAttribute("role","img");sv.setAttribute("aria-label","Amount "+ML().toLowerCase()+" and sold per day, and storage used, last "+ds.length+" recorded days");sv.innerHTML=s;
-const lg=el("div","legend");lg.innerHTML="<span><i style='background:#f0a020'></i>"+ML()+"</span><span><i style='background:#4ade80'></i>Sold</span><span><i style='background:#f87171'></i>Sold out</span><span><i style='background:#8ab4f8'></i>Storage used</span>";
-wrap.append(sv,lg);if(!ds.some(d=>sum(d,"made")!=null))wrap.append(el("p","dim",ML()+" needs two days in a row on record: stock now, minus stock the day before, plus what sold."));return wrap}
+const W=Math.max(300,Math.min(640,(app.clientWidth||640)-26)),H=W<500?220:240,pl=56,pr=12,top=14,h=H-14-24,bw=(W-pl-pr)/Math.max(1,ds.length);
+const cap=Math.max(0,...ds.map(d=>d.space||0)),mx=Math.max(1,cap,...ds.map(d=>Math.max(sum(d,"in")||0,sum(d,"made")||0,sum(d,"sold")||0)));
+const X=i=>pl+i*bw+bw/2,y=v=>top+h-(v/(mx*1.08))*h,txt=(x,yy,t,c,a)=>"<text x='"+x+"' y='"+yy+"' fill='"+(c||"#a6a6b0")+"' font-size='10'"+(a?" text-anchor='"+a+"'":"")+">"+t+"</text>";
+let s="";[0,mx/2,mx].forEach(v=>{s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(v)+"' y2='"+y(v)+"' stroke='#2a2a31'/>"+txt(pl-6,y(v)+4,qty(Math.round(v)),"#a6a6b0","end")});
+/* stock level: area + line + points */
+let line="";ds.forEach((d,i)=>{const v=sum(d,"in");if(v!=null)line+=(line?" L":"M")+X(i)+" "+y(v)});
+if(line){const f=ds.findIndex(d=>sum(d,"in")!=null);let l=ds.length-1;while(l>0&&sum(ds[l],"in")==null)l--;
+s+="<path d='"+line+" L"+X(l)+" "+y(0)+" L"+X(f)+" "+y(0)+" Z' fill='#8ab4f8' opacity='.22'/><path d='"+line+"' fill='none' stroke='#8ab4f8' stroke-width='2.2'/>"}
+ds.forEach((d,i)=>{const v=sum(d,"in");if(v!=null)s+="<circle cx='"+X(i)+"' cy='"+y(v)+"' r='2.4' fill='#8ab4f8'><title>"+md(d.day)+": "+qty(v)+" in stock"+(d.space?" ("+Math.round(v/d.space*100)+"% of storage)":"")+"</title></circle>"});
+/* storage max */
+if(cap)s+="<line x1='"+pl+"' x2='"+(W-pr)+"' y1='"+y(cap)+"' y2='"+y(cap)+"' stroke='#f87171' stroke-dasharray='5 4' stroke-width='1.5'/>"+txt(W-pr-4,y(cap)-4,"Max "+qty(cap),"#f87171","end");
+/* made / received and sold as lines with points */
+const ln=(f,c)=>{let l="";ds.forEach((d,i)=>{const v=sum(d,f);if(v!=null)l+=(l?" L":"M")+X(i)+" "+y(v)});return l?"<path d='"+l+"' fill='none' stroke='"+c+"' stroke-width='2'/>":""};
+s+=ln("made","#f0a020")+ln("sold","#4ade80");
+ds.forEach((d,i)=>{const m=sum(d,"made"),so=sum(d,"sold");
+if(m!=null)s+="<circle cx='"+X(i)+"' cy='"+y(m)+"' r='2.2' fill='#f0a020'><title>"+md(d.day)+": "+ML().toLowerCase()+" "+qty(m)+"</title></circle>";
+if(so!=null)s+="<circle cx='"+X(i)+"' cy='"+y(so)+"' r='2.2' fill='"+(d.out.length?"#f87171":"#4ade80")+"'><title>"+md(d.day)+": sold "+qty(so)+(d.out.length?" (sold out)":"")+"</title></circle>"});
+/* newest level label, then the dates (every 7th, and the last when it doesn't collide) */
+let li=ds.length-1;while(li>0&&sum(ds[li],"in")==null)li--;const lv=ds.length?sum(ds[li],"in"):null;
+if(lv!=null)s+=txt(X(li)-6,y(lv)-8,qty(lv)+(ds[li].space?" ("+Math.round(lv/ds[li].space*100)+"%)":""),"#c8dcff","end");
+ds.forEach((d,i)=>{if(i%7===0||(i===ds.length-1&&i%7>=4))s+=txt(X(i),H-7,md(d.day),"#a6a6b0","middle")});
+const lg=el("div","legend");lg.innerHTML="<span><i style='background:#8ab4f8'></i>In stock</span><span><i style='background:#f87171'></i>Storage max</span><span><i style='background:#f0a020'></i>"+ML()+"</span><span><i style='background:#4ade80'></i>Sold</span>";
+wrap.append(svgOf(W,H,s,"Stock level, "+ML().toLowerCase()+" and sold, last "+ds.length+" recorded days"),lg);
+if(!ds.some(d=>sum(d,"made")!=null))wrap.append(el("p","dim",ML()+" needs two days in a row on record: stock now, minus stock the day before, plus what sold."));return wrap}
 function alertCfg(){const c=stkCfg(),card=el("div","card stack stkcfg");
 const row=(lab,inp)=>{const l=el("label","");l.append(inp,el("span","",lab));return l};
 const cb1=el("input");cb1.type="checkbox";cb1.checked=c.storageAlert;const lv=el("input");lv.type="number";lv.min="1";lv.max="100";lv.value=String(c.level);lv.style.width="70px";lv.setAttribute("aria-label","Storage alert level, percent");
