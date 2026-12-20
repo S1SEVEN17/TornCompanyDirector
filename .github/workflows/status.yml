@@ -57,4 +57,7 @@ jobs:
           # Dec 20 2026 (user asked whether a company can go up 2 stars in one weekend): every star change between two
           # consecutive saved days, all company types, by size of the change. Counts only - no names, ids or figures.
           echo "STATUS star changes day to day:"; q "SELECT b.day AS day, b.rating - a.rating AS change, COUNT(*) AS companies FROM field_day a JOIN field_day b ON b.company_id = a.company_id AND b.type = a.type AND b.day = date(a.day, '+1 day') WHERE b.rating <> a.rating AND b.day >= date('now', '-21 day') GROUP BY b.day, change ORDER BY b.day DESC, change"
+          # Dec 20 2026 (Break even): the field names of one company type in Torn's public company list (game data, not
+          # anyone's company) - to confirm which field holds a type's starting size
+          echo "STATUS company list fields:"; q "SELECT j.key AS field, CASE WHEN j.type IN ('object','array') THEN j.type ELSE j.value END AS value FROM kv, json_each(kv.v, '$.companies') c, json_each(c.value) j WHERE kv.k = 'ref:all' AND c.id = (SELECT MIN(c2.id) FROM kv k2, json_each(k2.v, '$.companies') c2 WHERE k2.k = 'ref:all')"
           echo "STATUS days compared:"; q "SELECT b.day AS day, COUNT(*) AS companies_on_both_days FROM field_day a JOIN field_day b ON b.company_id = a.company_id AND b.type = a.type AND b.day = date(a.day, '+1 day') WHERE b.day >= date('now', '-21 day') GROUP BY b.day ORDER BY b.day DESC"
