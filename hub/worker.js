@@ -1281,7 +1281,11 @@ async function doApi(env, ctx, req) {
       const products = st ? st.items.map(i => { const p = pv ? pv.items.find(x => x.name === i.name) : null;
         let made = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
         if (made != null && made < 0) made = null;
-        return {name: i.name, sold: i.sold, worth: i.worth, price: i.price, made, in: i.in, ord: i.ord, bought: i.cost > 0, unit: unitOf(i.name)}; }) : [];
+        // prev (Dec 19 2026, user: "Stock needs to show an indicator of stock that existed before that daily inventory,
+        // and then the final count." e.g. 800 previous, 1500 made, 2100 sold, 200 current): the day before's in stock;
+        // without that record, Torn's own made figure (created_amount) gives it as in stock - made + sold
+        const prev = p && p.in != null ? p.in : (i.made != null && i.in != null && i.sold != null && i.in - i.made + i.sold >= 0 ? i.in - i.made + i.sold : null);
+        return {name: i.name, sold: i.sold, worth: i.worth, price: i.price, made, prev, in: i.in, ord: i.ord, bought: i.cost > 0, unit: unitOf(i.name)}; }) : [];
       // received = in stock - the day before's in stock + sold (the same sum as the Stock tab's "made / received");
       // needs the day before's record; a negative result (a manual change the sum can't explain) counts as unknown
       const bought = [];
@@ -1933,8 +1937,9 @@ main{max-width:1080px}
 .grp .gh .k{font-size:12px;font-weight:700;color:#e8e8ea;text-transform:uppercase;letter-spacing:.04em}.grp .gh .v{font-size:16px}
 .grp .en{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:6px 0;border-top:1px solid #222229;font-size:13px}
 .grp .en .n{min-width:0;overflow-wrap:anywhere}.grp .en small{font-size:11.5px;color:#a6a6b0;margin-left:7px}
-.grp .st3{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px;margin-top:6px}.grp .st3 .c{background:#17171b;border-radius:7px;padding:6px 8px}.grp .st3 .k{font-size:11px;color:#a6a6b0}.grp .st3 .v{font-size:14px;font-weight:700}.grp .sn{font-size:12px;font-weight:600;margin-top:8px}.grp .en>span:last-child{white-space:nowrap;font-weight:600}
-.grp .en.tot{border-top:1px solid #3a3a44;font-weight:700}.grp .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
+.grp .st3{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px;margin-top:6px}.grp .st3 .c{background:#17171b;border-radius:7px;padding:6px 8px}.grp .st3 .k{font-size:11px;color:#a6a6b0}.grp .st3 .v{font-size:14px;font-weight:700}.grp .sn{font-size:12px;font-weight:600;margin-top:8px}
+.grp .st4{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-top:6px}.grp .st4 .c{background:#17171b;border-radius:7px;padding:6px 8px;border:1px solid transparent}.grp .st4 .k{font-size:11px;color:#a6a6b0}.grp .st4 .v{font-size:15px;font-weight:700}.grp .st4 .c.now{border-color:#f0a020}.grp .st4 .c.now .v{color:#f0a020}.grp .en>span:last-child{white-space:nowrap;font-weight:600}
+.grp .en.tot{border-top:1px solid #3a3a44;font-weight:700}.grp .en.est{border-top:1px dashed #3a3a44}.grp .st4+.en.est{margin-top:8px}.grp .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
 .grp .bar{height:6px;background:#222229;border-radius:4px;margin-top:8px;overflow:hidden}.grp .bar i{display:block;height:100%;background:#f0a020}
 @media(max-width:600px){.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr))}.ovt.sm{display:block}}
 /* Overview day picker + calendar (Dec 19 2026) */
@@ -2357,17 +2362,30 @@ box.append(h1,g1,g1b,h2,g2);return box}
 function ovGroup(title,total,cls,rows,note){const t=el("div","tile grp"),h=el("div","gh");h.append(el("span","k",title),el("span","v"+(cls?" "+cls:""),total));t.append(h);
 rows.forEach(r=>{const e=el("div","en"),a=el("span","n",r[0]);if(r[2])a.append(el("small","",r[2]));e.append(a,el("span",r[3]||"",r[1]));t.append(e)});
 if(note)t.append(el("div","s",note));return t}
+/* the average price a product actually sold at: the picked day's sold worth / amount sold, else the most recent earlier
+   stored (and loaded) day with sales of it -> {price, day} | null */
+function soldPrice(k,name){const ds=OV.days.filter(x=>x.day<=k).map(x=>x.day);for(const d of ds){const b=BK[d];if(!b||b.loading||b.missing)continue;
+const p=(b.products||[]).find(x=>x.name===name);if(p&&p.sold>0&&p.worth!=null)return {price:Math.round(p.worth/p.sold),day:d}}return null}
 function ovBreakdown(k){const b=BK[k],box=el("div"),top=el("div","bkt"),ca=top,cc=top;if(!b||b.loading){box.append(el("p","dim","Loading…"));return box}if(b.missing){box.append(el("p","dim","No stored record."));return box}
 const s=OV.days.find(x=>x.day===k)||{},P=b.products||[];
 /* sales: each product's amount sold and what it brought in (Torn's sold worth) */
 const sales=P.map(p=>[p.name,p.worth==null?"—":money(p.worth),qty(p.sold,p.unit||"")+" sold"]);if(s.customers!=null)sales.push(["Customers",fmt(s.customers)]);
 ca.append(ovGroup("Sales",money(b.income),"amber",sales,P.length?null:"No products on this record."));
-/* stock: made / received, sold, left in stock as one row of three per product (on order too when the stock is
-   bought), then the storage bar */
+/* stock: previous / made (received) / sold / now per product (on order too when the stock is bought), the estimated
+   value of what is left, then the storage bar */
 if(P.length){const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",[]);
-P.forEach(p=>{const u=p.unit||"";if(P.length>1)g.append(el("div","sn",p.name));const r=el("div","st3");
-const cell=(k2,v,tip)=>{const c=el("div","c");c.append(el("div","k",k2),el("div","v",v));if(tip)c.title=tip;r.append(c)};
-cell(p.bought?"Received":"Made",qty(p.made,u),p.made==null?"Needs the day before's record":"");cell("Sold",qty(p.sold,u));cell("In stock",qty(p.in,u));if(p.bought||p.ord)cell("On order",qty(p.ord,u));g.append(r)});
+P.forEach(p=>{const u=p.unit||"";if(P.length>1)g.append(el("div","sn",p.name));const mk=p.bought?"Received":"Made";
+/* Dec 19 2026 (user chose layout B of the examples): previous stock -> + made / received -> - sold -> = now, as a 2x2
+   grid with "now" outlined; a box shows "—" (hover: why) when the day before isn't stored */
+const r=el("div","st4");const cell=(k2,v,cls,tip)=>{const c=el("div","c"+(cls?" "+cls:""));c.append(el("div","k",k2),el("div","v",v));if(tip)c.title=tip;r.append(c)};
+cell("Previous",qty(p.prev,u),"",p.prev==null?"No record the day before":"");cell("+ "+mk,qty(p.made,u),"",p.made==null?"No record the day before":"");cell("− Sold",qty(p.sold,u));cell("= Now",qty(p.in,u),"now");g.append(r);
+if(p.bought||p.ord){const e=el("div","en"),a=el("span","n","On order");e.append(a,el("span","",qty(p.ord,u)));g.append(e)}
+/* estimated value (Dec 19 2026, user: "Also add an estimated value based on the recently sold price."): stock left x
+   the average price it actually sold at (Torn's sold worth / amount sold) on the picked day, else on the most recent
+   earlier stored day with sales of it. An estimate - labelled as one, with the price and the day it comes from. */
+const sp=soldPrice(k,p.name),ev=el("div","en est"),ea=el("span","n","Estimated value");
+ea.append(el("small","",sp?qty(p.in,u)+" × "+money(sp.price)+(u?"/"+u:"")+" · avg sold "+md(sp.day):"no recent sales to price it"));
+ev.append(ea,el("span","amber",sp&&p.in!=null?money(p.in*sp.price):"—"));g.append(ev)});
 if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);g.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}ca.append(g)}
 /* wages: each employee's wage on that day's record (position beside the name) */
 const wg=ovGroup("Wages",money(b.wages),"bad",[],null),wl=el("div","wl");(b.staff||[]).forEach(e=>{const r=el("div","en"),a=el("span","n",e.name);a.append(el("small","",e.position));r.append(a,el("span","",money(e.wage)));wl.append(r)});
