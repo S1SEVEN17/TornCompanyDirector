@@ -72,7 +72,7 @@ const SESSION_DAYS = 30;
 const PAGE = 100;                 // Torn's company search page size
 const MAX_PAGES = 40;             // safety cap: 4,000 companies of one type
 const TORN_GAP_MS = 350;          // pause between Torn calls made with the same key
-const MANUAL_GAP_MS = 10 * 60 * 1000;   // "pull now" from the script: once per 10 minutes per player
+const MANUAL_GAP_MS = 60 * 1000;   // Update HUB ("pull now"): once per minute per player (user, Dec 19 2026: "Update Hub cooldown should be once per minute."; was 10 minutes)
 const REPORT_HOUR = 18;           // Torn's daily company report (TCT = UTC)
 // DAILY READ WINDOW (user, Dec 7 2026: "move the hub read to 18:05 with reads every 5 minutes until a new record is
 // captured. Once captured, no more polls. Sometimes Torn takes 15-30 minutes to fully process all company updates,
@@ -1232,7 +1232,7 @@ async function doApi(env, ctx, req) {
 
   if (op === "pull") {
     if (u.key_state !== "ok") return keyGone();
-    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Update HUB can be used once every 10 minutes.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
+    if (u.last_manual && Date.now() - u.last_manual < MANUAL_GAP_MS) return fail("Update HUB can be used once a minute.", 429, {retry_in: MANUAL_GAP_MS - (Date.now() - u.last_manual)});
     await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // a viewer's Update HUB counts as the director's
     // UPDATE HUB (Dec 7 2026): today missing -> the daily read now (with the rollover check); today stored -> a staff
     // update (employees + trains) - a stored day's figures never change.
@@ -1862,7 +1862,7 @@ async function doApi(env, ctx, req) {
 //   Logout - Stop Collection & Delete Data  -> op logout_delete  key + every stored day gone; asks to type DELETE
 //   The four buttons are stacked together at the bottom of the page, with "Download my data" (op export) above them.
 //   Also (Dec 6 2026): the collection warning line at the top (op me -> warning), a Pull Data button under Hub
-//   collection (op pull force:true, once per 10 minutes), each day's source + an "Imported" tag, and - directors
+//   collection (op pull force:true, once per minute since Dec 19 2026), each day's source + an "Imported" tag, and - directors
 //   only - stored days are listed only for the company's director.
 // The shared public company list is never deleted by these - it isn't tied to a player.
 // =====================================================================================================
@@ -2737,12 +2737,13 @@ tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
 app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left. The list of all companies (Rankings) is checked every 30 minutes."));
 if((V||m.director)&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
-pn.textContent=wait>0?"Available again in "+mins(wait)+" min.":(ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once every 10 minutes.":"Reads today's report from Torn now. Once every 10 minutes.");if(wait>0)pb.disabled=true;
+const idle=ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once a minute.":"Reads today's report from Torn now. Once a minute.";
+pn.textContent=wait>0?"Available again in "+Math.max(1,Math.ceil(wait/1000))+" s.":idle;if(wait>0){pb.disabled=true;setTimeout(()=>{pb.disabled=false;pn.textContent=idle},wait+300)}   /* Dec 19 2026: 1-minute cooldown, the button comes back by itself */
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
 app.append(el("h2","","Collection log"),logRows(60))}
 async function pull(pb){pb.disabled=true;const old=pb.textContent;pb.textContent="Updating…";const r=await api("pull",{});
 if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
-else{say(r.retry_in?"Update HUB can be used again in "+mins(r.retry_in)+" min.":(r.error||"Could not update."),false);pb.textContent=old;pb.disabled=false}}
+else{say(r.retry_in?"Update HUB can be used again in "+Math.max(1,Math.ceil(r.retry_in/1000))+" s.":(r.error||"Could not update."),false);pb.textContent=old;pb.disabled=false}}
 function drawAccount(){const m=ME.me,c=m.company,d=DATA;const col=el("div","narrowcol");app.append(col);
 // a shared viewer (no company of their own): who they are, what is shared with them, log out
 if(m.key.state==="viewer"||!m.director){col.append(el("h2","","Logged in as"));const card=el("div","card"),who=el("div","who"),nm=el("div");const b=el("b","",m.name+" ");b.append(el("span","id","["+m.id+"]"));

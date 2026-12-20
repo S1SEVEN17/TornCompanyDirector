@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.11.0
+// @version      0.11.1
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance and history, from the Hub's daily records (read from 18:05 TCT). For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -39,7 +39,8 @@
  *     checks (10 players per request, one request per 10 s), the company field for rankings (daily, 19:00 TCT).
  *   - "A 'Refresh HUB' button could be provided to refresh the hub data manually, but this needs a cooldown to
  *     prevent users spamming cached API requests." -> Refresh Hub, 2-minute cooldown ("2 minutes is fine").
- *   - "Update HUB" (was "Pull Data") asks the Hub to read Torn now (the Hub allows it once per 10 minutes).
+ *   - "Update HUB" (was "Pull Data") asks the Hub to read Torn now (the Hub allows it once a minute since Dec 19 2026;
+ *     it was once per 10 minutes - 0.11.1 only changes this wording, the limit itself is the Hub's).
  *   - 0.7.0 (user, Dec 7 2026): the Hub reads from 18:05 TCT every 5 minutes until Torn has processed the day (by
  *     19:00, else a warning + Update HUB), then employees + trains every 15 minutes until 0 trains. The script asks
  *     the Hub only when a new record is due (hubAskDue) and reads trains / stats from Torn's Employees tab
@@ -223,7 +224,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.11.0';
+        return '0.11.1';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -3103,7 +3104,7 @@
                     : 'Nothing new.';
                 store.del('hubLastOk');
                 await loadData(true);
-            } else msg = r.retry_in ? 'Update HUB can be used again in ' + Math.max(1, Math.ceil(r.retry_in / 60000)) + ' min.' : (r.error || 'Could not update.');
+            } else msg = r.retry_in ? 'Update HUB can be used again in ' + Math.max(1, Math.ceil(r.retry_in / 1000)) + ' s.' /* 0.11.1: the Hub's wait is at most a minute now, so seconds */ : (r.error || 'Could not update.');
         } catch (e) { msg = e.message === 'NO_SESSION' ? 'Signed out of the Hub.' : 'The Hub couldn\'t be reached (' + e.message + ').'; }
         state.pullMsg = msg;
         render();
@@ -7001,7 +7002,7 @@
             </div>
             <div class="tcd-row" style="margin-top:8px;gap:10px;align-items:center;flex-wrap:wrap;">
                 <button class="tcd-btn ghost" id="set-pull" ${on ? '' : 'disabled'}>Update HUB</button>
-                <div class="tcd-note" style="flex:1;min-width:180px;">${escapeHTML(state.pullMsg || (m && m.today_captured ? 'Today\'s record is stored; this updates ' + (V ? 'the' : 'your') + ' employees and trains from Torn now. Once every 10 minutes.' : 'Asks the Hub to read today\'s report from Torn now. Once every 10 minutes.') + (V ? ' Uses the director\'s stored key on the Hub.' : ''))}</div>
+                <div class="tcd-note" style="flex:1;min-width:180px;">${escapeHTML(state.pullMsg || (m && m.today_captured ? 'Today\'s record is stored; this updates ' + (V ? 'the' : 'your') + ' employees and trains from Torn now. Once a minute.' : 'Asks the Hub to read today\'s report from Torn now. Once a minute.') + (V ? ' Uses the director\'s stored key on the Hub.' : ''))}</div>
             </div>
 
             <div class="tcd-h" data-meta="${escapeAttr(d ? d.days.length + ' day' + (d.days.length === 1 ? '' : 's') + ' · ' + fmtSize(d.bytes) : '')}">${V ? escapeHTML(c.name) + '\'s data on the Hub' : 'Your company\'s data on the Hub'}</div>

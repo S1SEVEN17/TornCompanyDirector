@@ -231,7 +231,7 @@ ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refuse
 
 // 7. pull limit + forget
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
-ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0, "Update HUB on a stored day: staff update, then rate limited");
+ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0 && p2.retry_in <= 60000, "Update HUB on a stored day: staff update, then rate limited (once a minute)");
 ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Update HUB is available again");
 const kept700 = q("SELECT data, source, staff_at, trains_left FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
 ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the staff update sits beside it");
