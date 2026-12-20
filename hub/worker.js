@@ -1931,7 +1931,8 @@ main{max-width:1080px}
 .chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
 .chip{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#1b1b21;color:#a6a6b0;white-space:nowrap}
 .chip.ok{background:#12301c;color:#4ade80}.chip.bad{background:#3a1616;color:#f87171}
-.bkt{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:start;margin:6px 0 8px}
+.bkt{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:stretch;margin:6px 0 8px}
+.grp.stockw{margin-bottom:8px}.grp.stockw .sbody{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);gap:18px;align-items:center}.grp.stockw .st4{grid-template-columns:repeat(4,minmax(0,1fr))}.grp.stockw .sr .en.est{border-top:0;padding-top:0}.grp.stockw .sr .bar{margin-top:6px}
 .grp.wages .wl{column-count:3;column-gap:22px}.grp.wages .wl .en{break-inside:avoid}
 .grp{padding:10px 12px}.grp .gh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px}
 .grp .gh .k{font-size:12px;font-weight:700;color:#e8e8ea;text-transform:uppercase;letter-spacing:.04em}.grp .gh .v{font-size:16px}
@@ -1958,8 +1959,8 @@ button.cd{border:1px solid transparent;font-weight:600}button.cd.rec{background:
 button.cd.on{background:#f0a020;color:#141418;border-color:#f0a020}button.cd:hover{border-color:#f0a020}
 .cal .s{font-size:11.5px;color:#a6a6b0;margin-top:8px}
 @media(max-width:600px){.cal{max-width:none}.dbtn{flex:1;justify-content:space-between;font-size:15px}}
-@media(max-width:900px){.bkt{grid-template-columns:repeat(2,minmax(0,1fr))}.grp.wages .wl{column-count:2}}
-@media(max-width:600px){.bkt{grid-template-columns:minmax(0,1fr)}.grp.wages .wl{column-count:1}.ovk{grid-template-columns:minmax(0,1fr)}.ovt{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px}.ovt .chips{margin-top:0;flex-direction:column;align-items:flex-end;grid-row:1/3;grid-column:2}.ovt .s{grid-column:1}}
+@media(max-width:900px){.grp.stockw .sbody{grid-template-columns:minmax(0,1fr);gap:8px}.grp.wages .wl{column-count:2}}
+@media(max-width:600px){.bkt{grid-template-columns:minmax(0,1fr)}.grp.stockw .st4{grid-template-columns:repeat(2,minmax(0,1fr))}.grp.wages .wl{column-count:1}.ovk{grid-template-columns:minmax(0,1fr)}.ovt{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px}.ovt .chips{margin-top:0;flex-direction:column;align-items:flex-end;grid-row:1/3;grid-column:2}.ovt .s{grid-column:1}}
 .cols{display:grid;gap:14px}
 @media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}.cols.c2r{grid-template-columns:minmax(0,1fr) minmax(0,1.6fr)}}
 .cols h2:first-child{margin-top:0}
@@ -2356,8 +2357,8 @@ box.append(h1,g1,g1b,h2,g2);return box}
    Dec 19 2026 clean-up (user: "Clean up the Income and Profit section, there's a lot of unused dead space."): notes sit
    on the entry's own line (not under it), the stock figures are one row of three, the net income tile's total is its
    header (no repeated total line). Layout (user: "There can be up to 30 employees in some companies, will this hold
-   up?" - a wages column beside the others left big gaps): sales, stock, running costs and net income in one row (4
-   desktop / 2 tablet / 1 phone), then wages full width with its employee list in columns (3 desktop / 2 tablet / 1
+   up?" - a wages column beside the others left big gaps): sales, running costs and net income in one row of equal
+   heights (3 desktop + tablet / 1 phone), the stock strip full width under them, then wages full width with its employee list in columns (3 desktop / 2 tablet / 1
    phone), so 6 or 30 employees both fill the width without gaps. */
 function ovGroup(title,total,cls,rows,note){const t=el("div","tile grp"),h=el("div","gh");h.append(el("span","k",title),el("span","v"+(cls?" "+cls:""),total));t.append(h);
 rows.forEach(r=>{const e=el("div","en"),a=el("span","n",r[0]);if(r[2])a.append(el("small","",r[2]));e.append(a,el("span",r[3]||"",r[1]));t.append(e)});
@@ -2373,20 +2374,25 @@ const sales=P.map(p=>[p.name,p.worth==null?"—":money(p.worth),qty(p.sold,p.uni
 ca.append(ovGroup("Sales",money(b.income),"amber",sales,P.length?null:"No products on this record."));
 /* stock: previous / made (received) / sold / now per product (on order too when the stock is bought), the estimated
    value of what is left, then the storage bar */
-if(P.length){const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",[]);
-P.forEach(p=>{const u=p.unit||"";if(P.length>1)g.append(el("div","sn",p.name));const mk=p.bought?"Received":"Made";
+/* Dec 19 2026 (user: "Is there a better way to display this so that the stock tab isnt throwing off the layout"): the
+   stock tile is a full-width strip under the sales / running costs / net income row - left: each product's four boxes
+   in one line; right: estimated value and storage. Tablet: the right part goes under the boxes; phone: boxes 2x2. */
+let stockW=null;
+if(P.length){const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",[]);g.classList.add("stockw");
+const sb=el("div","sbody"),L=el("div","sl"),Rt=el("div","sr");sb.append(L,Rt);g.append(sb);
+P.forEach(p=>{const u=p.unit||"";if(P.length>1)L.append(el("div","sn",p.name));const mk=p.bought?"Received":"Made";
 /* Dec 19 2026 (user chose layout B of the examples): previous stock -> + made / received -> - sold -> = now, as a 2x2
    grid with "now" outlined; a box shows "—" (hover: why) when the day before isn't stored */
 const r=el("div","st4");const cell=(k2,v,cls,tip)=>{const c=el("div","c"+(cls?" "+cls:""));c.append(el("div","k",k2),el("div","v",v));if(tip)c.title=tip;r.append(c)};
-cell("Previous",qty(p.prev,u),"",p.prev==null?"No record the day before":"");cell("+ "+mk,qty(p.made,u),"",p.made==null?"No record the day before":"");cell("− Sold",qty(p.sold,u));cell("= Now",qty(p.in,u),"now");g.append(r);
-if(p.bought||p.ord){const e=el("div","en"),a=el("span","n","On order");e.append(a,el("span","",qty(p.ord,u)));g.append(e)}
+cell("Previous",qty(p.prev,u),"",p.prev==null?"No record the day before":"");cell("+ "+mk,qty(p.made,u),"",p.made==null?"No record the day before":"");cell("− Sold",qty(p.sold,u));cell("= Now",qty(p.in,u),"now");L.append(r);
+if(p.bought||p.ord){const e=el("div","en"),a=el("span","n",(P.length>1?p.name+" · ":"")+"On order");e.append(a,el("span","",qty(p.ord,u)));Rt.append(e)}
 /* estimated value (Dec 19 2026, user: "Also add an estimated value based on the recently sold price."): stock left x
    the average price it actually sold at (Torn's sold worth / amount sold) on the picked day, else on the most recent
    earlier stored day with sales of it. An estimate - labelled as one, with the price and the day it comes from. */
-const sp=soldPrice(k,p.name),ev=el("div","en est"),ea=el("span","n","Estimated value");
+const sp=soldPrice(k,p.name),ev=el("div","en est"),ea=el("span","n",(P.length>1?p.name+" · ":"")+"Estimated value");
 ea.append(el("small","",sp?qty(p.in,u)+" × "+money(sp.price)+(u?"/"+u:"")+" · avg sold "+md(sp.day):"no recent sales to price it"));
-ev.append(ea,el("span","amber",sp&&p.in!=null?money(p.in*sp.price):"—"));g.append(ev)});
-if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);g.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}ca.append(g)}
+ev.append(ea,el("span","amber",sp&&p.in!=null?money(p.in*sp.price):"—"));Rt.append(ev)});
+if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);Rt.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}stockW=g}
 /* wages: each employee's wage on that day's record (position beside the name) */
 const wg=ovGroup("Wages",money(b.wages),"bad",[],null),wl=el("div","wl");(b.staff||[]).forEach(e=>{const r=el("div","en"),a=el("span","n",e.name);a.append(el("small","",e.position));r.append(a,el("span","",money(e.wage)));wl.append(r)});
 wg.append(wl,el("div","s",(b.staff||[]).length+" employees · highest wage first"));wg.classList.add("wages");
@@ -2397,7 +2403,7 @@ cc.append(ovGroup("Running costs",money((b.ads||0)+(b.boughtTotal||0)),"bad",rc)
 /* net income: the day's sum (the header is the total) */
 const net=b.boughtTotal==null?null:b.income-(b.wages||0)-(b.ads||0)-b.boughtTotal,nr=[["Income",money(b.income),"","amber"],["Wages","−"+money(b.wages),"","bad"],["Advertising","−"+money(b.ads),"","bad"]];
 if(P.some(p=>p.bought))nr.push(["Stock bought",b.boughtTotal==null?"unknown":"−"+money(b.boughtTotal),"","bad"]);
-cc.append(ovGroup("Net income",money(net),net==null?"":net>=0?"ok":"bad",nr,b.boughtTotal==null?"Stock bought isn't known (no stock record the day before), so this can't be totalled.":null));box.append(top,wg);return box}
+cc.append(ovGroup("Net income",money(net),net==null?"":net>=0?"ok":"bad",nr,b.boughtTotal==null?"Stock bought isn't known (no stock record the day before), so this can't be totalled.":null));box.append(top);if(stockW)box.append(stockW);box.append(wg);return box}
 /* DAY PICKER (Dec 19 2026 - user: "Remove Days tab. This can be incorporated into the Overview tab. On the Overview
    tab, add an option to select recorded daily entries. Use a calendar style selection, or arrows next to the selected
    date."). ◀ ▶ step through the recorded days only (a day the Hub has no record of is skipped); tapping the date opens
