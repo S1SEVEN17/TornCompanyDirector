@@ -45,7 +45,7 @@ let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce
 // Dec 19 2026: Rankings band reads - companies Torn has "processed" today show a changed daily income in the search
 const bandDone = new Set();
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
-let stale = false, trainsLeft = 9;
+let stale = false, trainsLeft = 9, mockRating = 7;   // mockRating (Dec 20 2026): the star rating /company/ answers
 // Dec 18 2026: the employee value watch's v2 company/employees (director view: stats, effectiveness breakdown, wage, value)
 let vwSecretary = false;
 const vwEmps = [
@@ -73,7 +73,7 @@ globalThis.fetch = async url => {
     if (who.job.job !== "Director") return J({error: {code: 7, error: "Incorrect ID-entity relation"}});
     // the day's figures change every report day (so the rollover check sees a new day), unless `stale`
     const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5) - (stale ? 1 : 0), v = (dn % 100) * 1000;
-    return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: 7, weekly_income: 512000000 + v, daily_income: 78300000 + v,
+    return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: mockRating, weekly_income: 512000000 + v, daily_income: 78300000 + v,
       weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1, trains_available: trainsLeft},
       company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50}}, company_stock: {}});
   }
@@ -132,6 +132,9 @@ ok(q("SELECT COUNT(*) c FROM field_run")[0].c === 0 && !calls.some(x => x.starts
 calls = []; callKeys = []; await worker.scheduled({scheduledTime: T0 + 20 * 60000}, env, ctx); await settle();
 ok(!calls.some(x => x.startsWith("/v2/company/snapshot")), "no snapshot check in the evening (19:00) - the file comes at midnight");
 const at00 = T0 + 320 * 60000;   // 00:00 the next calendar day (report day = T0's day)
+// Dec 20 2026: the stored record still holds the rating from before Torn changed it (6); the midnight file says 7
+env.DB._db.prepare("UPDATE company_day SET rating = 6, data = json_set(data, '$.company.rating', 6), summary = json_set(summary, '$.rating', 6) WHERE company_id = 105904").run();
+mockRating = 6;   // (Torn's company read still says 6 here, so only the snapshot can correct it in this test)
 Date.now = () => at00; calls = []; callKeys = []; await worker.scheduled({scheduledTime: at00}, env, ctx); await settle();
 ok(calls.filter(x => x.startsWith("/v2/company/snapshot")).length === 1 && callKeys[calls.findIndex(x => x.startsWith("/v2/company/snapshot"))] === "AAAAAAAAAAAAAAAA", "00:00 run: ONE snapshot call, with a stored key");
 ok(q("SELECT companies, complete FROM field_run WHERE type = 37")[0].companies === 232 && q("SELECT companies FROM field_run WHERE type = 38")[0].companies === 3, "snapshot saves every type (37: 232, 38: 3), marked complete");
@@ -141,6 +144,11 @@ ok(rp.name === 'Rock, Paper "Mines"' && rp.rating === 5 && rp.weekly_income === 
    && rp.director_id === 9001 && rp.created_at === 1650000000 && rp.applications_allowed === 1, "CSV parsed: quoted name with a comma, every column stored");
 const snapLog = () => q("SELECT ok, note FROM run_log WHERE kind = 'snapshot' ORDER BY id");
 ok(snapLog().length === 1 && snapLog()[0].ok === 1 && /new file -> day .* 235 companies, 2 types/.test(snapLog()[0].note) && /own check: 1 of 1 Hub companies match/.test(snapLog()[0].note), "snapshot logged: new file, own check matches");
+mockRating = 7;
+{ const fr = q("SELECT rating, data, summary FROM company_day WHERE company_id = 105904")[0];
+  ok(fr.rating === 7 && JSON.parse(fr.data).company.rating === 7 && JSON.parse(fr.data).company.rating_before === 6 && JSON.parse(fr.summary).rating === 7
+     && /1 star rating corrected/.test(snapLog()[0].note) && q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 105904 AND kind = 'rating' AND note LIKE '%6★ → 7★%midnight%'")[0].c === 1,
+     "midnight snapshot corrects a star rating Torn changed after the report (6★ → 7★), keeps the old one as rating_before (" + JSON.stringify({r: fr.rating, d: JSON.parse(fr.data).company, s: JSON.parse(fr.summary || "null"), log: snapLog()[0].note, cl: q("SELECT kind, note FROM collect_log WHERE company_id = 105904 ORDER BY id DESC LIMIT 2")}) + ")"); }
 Date.now = () => at00 + 30 * 60000; calls = []; await worker.scheduled({scheduledTime: at00 + 30 * 60000}, env, ctx); await settle();
 ok(snapLog().length === 1 && !calls.some(x => x.startsWith("/v2/company/snapshot")), "00:30: today's file is saved - no more checks until the next midnight");
 const runNow = auth => worker.fetch(new Request("https://hub.test/run/snapshot", {method: "POST", headers: auth ? {Authorization: auth} : {}}), env, ctx);
@@ -233,6 +241,14 @@ ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refuse
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
 ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0 && p2.retry_in <= 60000, "Update HUB on a stored day: staff update, then rate limited (once a minute)");
 ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Update HUB is available again");
+// Dec 20 2026: a staff update reads the star rating in the same request and corrects the day's record (no extra call)
+{ mockRating = 8; env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE company_id = 700").run(); calls = [];
+  const pr = await post("/api", {s: b.session, op: "pull"});
+  const rr = q("SELECT rating, data, summary FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
+  ok(pr.ok && pr.result.staff === "done" && calls.filter(c => c.startsWith("/company/")).length === 1 && rr.rating === 8 && JSON.parse(rr.data).company.rating_before === 7 && JSON.parse(rr.summary).rating === 8
+     && q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 700 AND kind = 'rating' AND note LIKE '%7★ → 8★%staff update%'")[0].c === 1,
+     "staff update: the star rating changed after the report (7★ → 8★) is put on the day's record, one Torn call");
+  mockRating = 7; }
 const kept700 = q("SELECT data, source, staff_at, trains_left FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
 ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the staff update sits beside it");
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
@@ -369,7 +385,7 @@ await tick("18", "20");
 ok(calls.filter(c => c.startsWith("/company/")).length === 0, "18:20: day stored, no staff update due yet -> no Torn call");
 trainsLeft = 4;
 await tick("18", "30");
-ok(calls.filter(c => c === "/company/?detailed,employees").length === 1 && rows900()[1].trains_left === 4, "18:30: staff update (one call: detailed+employees), 4 trains left");
+ok(calls.filter(c => c === "/company/?profile,detailed,employees").length === 1 && rows900()[1].trains_left === 4, "18:30: staff update (one call: profile+detailed+employees), 4 trains left");
 const lat = await post("/api", {s: f1.session, op: "latest"});
 ok(lat.ok && lat.staff && lat.staff.trains_left === 4 && lat.staff.company_employees[101].manual_labor === 1250 && lat.data.company_detailed.trains_available === 9, "latest: the day's record unchanged + the newest staff update beside it");
 await tick("18", "35");

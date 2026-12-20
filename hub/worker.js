@@ -716,6 +716,27 @@ function fieldReady(now) {
 // Stored next to the day's record (company_day.staff / staff_at / trains_left); the record itself - Torn's answer at
 // the daily read - is never changed. The script shows the newest staff over the record. Returns "done" | "skip" |
 // "fail: …". Used by the 15-minute runs (runStaff) and by Update HUB on a day that is already stored.
+// RATING AFTER THE REPORT (Dec 20 2026 - user: "Companies rank up a bit after their sales. How can we account for this to
+// make sure rankings and data is correctly reported each day?" Seen: "Sunday report ..." 18:09:51, "The company has
+// increased to rating 1." 18:11:10). The daily record is stored as soon as Torn's figures change, so a read in that gap
+// holds last week's stars. Two fixes (user: "Build #1 and 2."), neither costs an extra Torn call:
+//   1. every staff update (already a Torn call every 15 minutes after the record) also asks for the company profile in
+//      the same request and puts a newer rating on the day's record;
+//   2. the midnight company snapshot (built after every change) checks each Hub company's rating for that report day.
+// fixRating writes the rating column, the summary and the record's company.rating (what the pages and the script read),
+// keeps the rating it replaced as rating_before, and notes it in the collection log.
+async function fixRating(env, cid, day, rating, from) {
+  if (rating == null) return false;
+  const r = await env.DB.prepare("SELECT rating, data, summary FROM company_day WHERE company_id = ? AND day = ? AND (source IS NULL OR source <> 'import')").bind(cid, day).first();
+  if (!r || r.rating === rating) return false;
+  let d = null, s = null; try { d = JSON.parse(r.data); } catch (e) { d = null; } try { s = r.summary ? JSON.parse(r.summary) : null; } catch (e) { s = null; }
+  if (d && d.company) { if (d.company.rating_before == null) d.company.rating_before = d.company.rating; d.company.rating = rating; }
+  if (s) { if (s.rating_before == null) s.rating_before = s.rating; s.rating = rating; }
+  await env.DB.prepare("UPDATE company_day SET rating = ?, data = ?, summary = ? WHERE company_id = ? AND day = ?")
+    .bind(rating, d ? JSON.stringify(d) : r.data, s ? JSON.stringify(s) : r.summary, cid, day).run();
+  await clog(env, cid, "rating", 1, "Star rating updated after the report: " + (r.rating == null ? "?" : r.rating) + "★ → " + rating + "★ (" + from + ")");
+  return true;
+}
 async function pullStaff(env, u) {
   if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
   const day = hubDay();
@@ -723,7 +744,9 @@ async function pullStaff(env, u) {
   if (!row) return "skip";
   let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return "fail: stored key unreadable"; }
   let d;
-  try { d = await torn(`https://api.torn.com/company/?selections=detailed,employees&key=${encodeURIComponent(key)}`); }
+  // Dec 20 2026: + profile in the same request (no extra call) - the company's star rating, which Torn changes a minute or
+  // two after the Sunday report (fixRating, above)
+  try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees&key=${encodeURIComponent(key)}`); }
   catch (e) {
     if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
     await keyFailed(env, u, e);
@@ -736,6 +759,7 @@ async function pullStaff(env, u) {
   await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?")
     .bind(JSON.stringify(staff), at, trains, u.company_id, day).run();
   await clog(env, u.company_id, "staff", 1, "Employees and trains updated · " + (trains ?? "?") + " trains left" + (trains === 0 ? " - updates stop until the next daily read" : ""));
+  await fixRating(env, u.company_id, day, num(d.company && d.company.rating), "staff update").catch(() => {});
   return "done";
 }
 // =====================================================================================================
@@ -925,7 +949,7 @@ async function rankCost(env, type, cid) {
 }
 // THE 18:00 BAND READ - one run (called by the timer at 18:05-18:40 every 5 minutes and at 19:00)
 async function runBand(env, final) {
-  const day = hubDay(), prevDay = addDays(day, -1);
+  const day = hubDay(), prevDay = addDays(day, -1), sunday = new Date(day + "T12:00:00Z").getUTCDay() === 0;
   const users = (await env.DB.prepare("SELECT * FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL AND company_id IS NOT NULL AND company_type IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
   // per company type: the union of what its enabled directors asked for (any "all" = the whole type)
   const byType = new Map();
@@ -942,6 +966,10 @@ async function runBand(env, final) {
     let st = null; try { st = sr ? JSON.parse(sr.v) : null; } catch (e) { st = null; }
     st = st || {reads: 0, calls: 0, total: 0, updated: 0, unconfirmed: 0, done: false};
     if (st.done) continue;
+    // Dec 20 2026 (user chose "1-3" for rivals' star ratings): on a SUNDAY report day Torn changes a company's stars a
+    // minute or two after its report, so the evening doesn't end when every company has updated - it waits for the 19:00
+    // read (sundayWait), which re-reads them all once every star change has landed
+    if (st.sundayWait && !final) continue;
     let key; try { key = await openKey(env, t.u.key_sealed); } catch (e) { continue; }
     // the previous report day's figures (snapshot) to tell an updated company from one Torn hasn't processed yet
     const prev = new Map((((await env.DB.prepare("SELECT company_id, weekly_income, daily_income, weekly_customers, daily_customers FROM field_day WHERE type = ? AND day = ?").bind(type, prevDay).all()).results) || []).map(r => [r.company_id, r]));
@@ -962,9 +990,15 @@ async function runBand(env, final) {
       }
       if (err) break;
     }
-    const now = Date.now(), up = [], unc = [];
-    for (const c of seen) {
-      const id = num(c.id); if (!id || have.has(id)) continue;
+    const now = Date.now(), up = [], unc = [], again = [];
+    // Dec 20 2026: one row per company - a company that changed stars between two star-level searches can come back
+    // twice; the later search (read later) wins
+    const once = new Map(); seen.forEach(c => { const id = num(c.id); if (id) once.set(id, c); });
+    for (const c of once.values()) {
+      const id = num(c.id); if (!id) continue;
+      // already updated earlier this evening: its figures are final, but its STAR RATING is refreshed from every later
+      // read (Torn changes stars just after the report - the latest reading wins)
+      if (have.has(id)) { if (num(c.rating) != null) again.push([id, num(c.rating)]); continue; }
       const row = [id, String(c.name || ""), num(c.rating), num(c.income && c.income.weekly), num(c.income && c.income.daily),
         num(c.customers && c.customers.weekly), num(c.customers && c.customers.daily), num(c.employees && c.employees.hired), num(c.employees && c.employees.capacity)];
       const p = prev.get(id);
@@ -980,10 +1014,13 @@ async function runBand(env, final) {
     const stm = [];
     for (let i = 0; i < up.length; i += 500) stm.push(env.DB.prepare(ins).bind(type, day, now, "updated", JSON.stringify(up.slice(i, i + 500))));
     for (let i = 0; i < unc.length; i += 500) stm.push(env.DB.prepare(ins).bind(type, day, now, "unconfirmed", JSON.stringify(unc.slice(i, i + 500))));
-    const total = new Set(seen.map(c => num(c.id))).size || st.total;
+    for (let i = 0; i < again.length; i += 500) stm.push(env.DB.prepare(`UPDATE band_day SET rating = (SELECT json_extract(j.value, '$[1]') FROM json_each(?1) j WHERE json_extract(j.value, '$[0]') = band_day.company_id)
+      WHERE type = ?2 AND day = ?3 AND company_id IN (SELECT json_extract(value, '$[0]') FROM json_each(?1))`).bind(JSON.stringify(again.slice(i, i + 500)), type, day));
+    const total = once.size || st.total;
     const updated = have.size + up.length;
     st = {reads: st.reads + 1, calls: st.calls + calls, total, updated, unconfirmed: unc.length, last: now, mode: t.all ? "all" : "range",
-      levels: [...t.levels].sort(), done: !err && total > 0 && (updated >= total || final), error: err};
+      levels: [...t.levels].sort(), done: !err && total > 0 && (final || (updated >= total && !sunday)), error: err};
+    if (!err && total > 0 && updated >= total && sunday && !final) st.sundayWait = true;
     stm.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(sk, now, JSON.stringify(st)));
     await env.DB.batch(stm);
     await log(env, "band", !err, `type ${type} day ${day} | ${t.all ? "all" : "range " + st.levels.join(",") + "★"} | ${calls} calls | ${updated} of ${total} updated`
@@ -1094,18 +1131,25 @@ async function pullSnapshot(env) {
     // Dec 19 2026: verify the day's 18:xx band reads against the snapshot (0 = same figures, 1 = the snapshot differed)
     st.push(env.DB.prepare(`UPDATE band_day SET snap_diff = CASE WHEN EXISTS (SELECT 1 FROM field_day f WHERE f.type = band_day.type AND f.day = band_day.day
         AND f.company_id = band_day.company_id AND f.daily_income IS band_day.daily_income AND f.weekly_income IS band_day.weekly_income
-        AND f.daily_customers IS band_day.daily_customers AND f.weekly_customers IS band_day.weekly_customers) THEN 0 ELSE 1 END WHERE day = ?`).bind(day));
+        AND f.daily_customers IS band_day.daily_customers AND f.weekly_customers IS band_day.weekly_customers AND f.rating IS band_day.rating) THEN 0 ELSE 1 END WHERE day = ?`).bind(day));
+    // Dec 20 2026: rivals' star ratings too - the midnight file is built after every change, so its rating is the one kept
+    st.push(env.DB.prepare(`UPDATE band_day SET rating = (SELECT f.rating FROM field_day f WHERE f.type = band_day.type AND f.day = band_day.day AND f.company_id = band_day.company_id)
+      WHERE day = ? AND EXISTS (SELECT 1 FROM field_day f WHERE f.type = band_day.type AND f.day = band_day.day AND f.company_id = band_day.company_id AND f.rating IS NOT NULL AND f.rating IS NOT band_day.rating)`).bind(day));
     await env.DB.batch(st);
     // own check: the Hub's own stored days for this report day against the snapshot's daily income
     const mine = (await env.DB.prepare("SELECT company_id, daily_income FROM company_day WHERE day = ? AND daily_income IS NOT NULL").bind(day).all()).results || [];
     const byId = new Map(list.map(c => [c[1], c[5]]));
     const inFile = mine.filter(m => byId.has(m.company_id)), same = inFile.filter(m => byId.get(m.company_id) === m.daily_income).length;
+    // Dec 20 2026: and each Hub company's star rating for that report day (Torn changes it just after the report; the
+    // file is built later, so it has the new one) - corrected on the stored record (fixRating)
+    const rateById = new Map(list.map(c => [c[1], c[3]]));
+    let fixed = 0; for (const m of inFile) { if (await fixRating(env, m.company_id, day, rateById.get(m.company_id), "Torn's midnight company list").catch(() => false)) fixed++; }
     // the newest company's created_at: the file was built after that moment - with the time this new file was first
     // seen (the log line's own time) it brackets when Torn built it (Dec 17 2026, for the build-time watch)
     const newest = list.reduce((m, c) => Math.max(m, c[11] || 0), 0);
     const newestAt = newest ? new Date(newest * 1000).toISOString().slice(0, 16).replace("T", " ") + " TCT" : "unknown";
     await log(env, "snapshot", true, `new file -> day ${day} | ${list.length.toLocaleString("en-US")} companies, ${Object.keys(perType).length} types, newest company created ${newestAt}, `
-      + `${text.length.toLocaleString("en-US")} bytes | own check: ${inFile.length ? same + " of " + inFile.length + " Hub companies match their stored daily income" : "no Hub company stored for this day yet"}`);
+      + `${text.length.toLocaleString("en-US")} bytes | own check: ${inFile.length ? same + " of " + inFile.length + " Hub companies match their stored daily income" + (fixed ? ", " + fixed + " star rating" + (fixed === 1 ? "" : "s") + " corrected" : "") : "no Hub company stored for this day yet"}`);
     return "saved " + list.length;
   }
   await log(env, "snapshot", false, "fail: " + lastErr);
