@@ -206,7 +206,7 @@ const publicUser = u => ({
 // and reads the company on the Hub and in the script, read-only. Table shares (company_id, viewer_pid).
 const SHARES_MAX = 20;            // players one company can be shared with
 // what a viewer may ask for, with `company` = the shared company (everything else is refused as read-only)
-const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "data", "settings_get", "reference", "compositions",
+const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "breakeven", "data", "settings_get", "reference", "compositions",
   "field", "field_days", "stars",   // read-only; the type's company list is Hub data too (Rankings)
   // Dec 15 2026 (user: "Allow actions that are restricted to directors to shared members. None of these actions actually
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
@@ -443,6 +443,13 @@ function productionMeasure(days, names) {
 // the last step needs a Bachelor of Commerce.
 const STORAGE_STEPS = ["Small room", "Standard room", "Large room", "Huge room", "Warehouse", "Large warehouse", "Huge warehouse"];
 const STORAGE_PCT = [0, 5, 10, 15, 20, 25, 30];
+// Dec 20 2026 (Break even): the other upgrades, as a % of the start-up cost (Torn wiki, Company page). Company size steps
+// are 125% / 150% / ... / 250% of the starting size (the last two need BUS3130); staff rooms in order.
+const BE_SIZE_PCT = [0, 10, 20, 30, 40, 50, 60];
+const BE_STAFF = ["No staff room", "Small staff room", "Standard staff room", "Large staff room", "Very large staff room", "Huge staff room", "Colossal staff room"];
+const BE_STAFF_PCT = [0, 2.5, 5, 7.5, 10, 12.5, 15];
+// the break-even factors and their defaults: everything counted except the sell-back value; 7-day average
+function beDefaults() { return {on: {startup: true, size: true, staff: true, storage: true, items: true, net: true, prehub: true, resale: false}, bought: null, prehub: 0, items: [], avg: 7}; }
 function storagePayback(days, products, names, now, o, allMade) {
   const size = now && now.size, i = size ? STORAGE_STEPS.findIndex(x => x.toLowerCase() === String(size).toLowerCase()) : -1;
   const next = i >= 0 && i < STORAGE_STEPS.length - 1 ? STORAGE_STEPS[i + 1] : null;
@@ -1734,6 +1741,95 @@ async function doApi(env, ctx, req) {
       type: u.company_type || null, created, created_at, first_report});
   }
 
+  // BREAK EVEN (Dec 20 2026 - user: "I want directors to be able to set a "Break Even" point ... company purchase price
+  // and any upgrade costs, along with net income changes ... a manual entry field for directors to set their own
+  // factors." Decisions: profit based; every factor has a check box; estimate from the 7-day average with a 30-day
+  // toggle; a sell-back value line; its own tab.)
+  //   invested  = start-up cost (Torn's company list; or what the director paid another player) + size, staff room and
+  //               storage upgrades from a new company up to the current level (Torn wiki: % of the start-up cost)
+  //               + the director's own cost items
+  //   recovered = net income on record (income - wages - ads - stock bought, as the Overview) + net income before
+  //               the Hub (entered) + the director's own income items [+ sell-back value if sold today]
+  //   estimate  = (invested - recovered) / average daily net income of the last 7 (or 30) recorded days
+  // op breakeven returns the figures and the saved settings (kv be:<company>); the page adds up what is ticked.
+  // op breakeven_set saves the settings - the director only (shared viewers can look, not change).
+  if (op === "breakeven") {
+    const no = directorOnly(); if (no) return no;
+    const cid = u.company_id;
+    await backfillSummaries(env, cid);
+    const rows = (await env.DB.prepare("SELECT day, source, summary FROM company_day WHERE company_id = ? ORDER BY day ASC LIMIT 800").bind(cid).all()).results || [];
+    const days = rows.map(r => { let x = {}; try { x = JSON.parse(r.summary || "{}") || {}; } catch (e) { x = {}; } return Object.assign({day: r.day, source: r.source}, x); });
+    // per-day net income, the same sums as the Overview's total (stock bought = received x cost, needs the day before)
+    const byDay = {}; days.forEach(d => { byDay[d.day] = d; });
+    const nets = []; let revenue = 0, unknown = 0;
+    days.forEach(d => { if (d.income == null) return; revenue += d.income; let bought = 0, ok = true;
+      const pv = byDay[addDays(d.day, -1)];
+      ((d.stock && d.stock.items) || []).forEach(i => { if (!(i.cost > 0)) return;
+        const p = pv && pv.stock && pv.stock.items ? pv.stock.items.find(x => x.name === i.name) : null;
+        const q = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
+        if (q == null || q < 0) ok = false; else bought += q * i.cost; });
+      if (!ok) unknown++;
+      nets.push({day: d.day, net: ok ? d.income - (d.wages || 0) - (d.ads || 0) - bought : null, source: d.source || null}); });
+    const known = nets.filter(x => x.net != null), total = unknown ? null : known.reduce((t, x) => t + x.net, 0);
+    const avgOver = n => { const w = known.slice(-n); return w.length ? {avg: Math.round(w.reduce((t, x) => t + x.net, 0) / w.length), n: w.length, from: w[0].day, to: w[w.length - 1].day} : null; };
+    // Torn's company list (cached on the Hub): the type's start-up cost and starting size
+    let startup = null, typeName = null, defSize = null;
+    try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
+      const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
+      const t = arr.find(c => Number(c.id) === Number(u.company_type));
+      if (t) { startup = num(t.cost); typeName = t.name || null; defSize = num(t.default_employees != null ? t.default_employees : t.employees_default != null ? t.employees_default : t.employees); } } catch (e) { /* none */ }
+    // the current upgrades (newest collected record) and every change seen day to day
+    const recs = (await env.DB.prepare("SELECT day, data FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day ASC LIMIT 800").bind(cid).all()).results || [];
+    const lvl = data => { let d = null; try { d = JSON.parse(data); } catch (e) { d = null; } if (!d) return null;
+      const up = (d.company_detailed && d.company_detailed.upgrades) || {}, co = d.company || {};
+      return {cap: num(co.employees_capacity), staff: up.staffroom_size ? String(up.staffroom_size) : null, storage: up.storage_size ? String(up.storage_size) : null}; };
+    const sizeStep = cap => { if (!defSize || cap == null) return null; for (let k = 0; k < BE_SIZE_PCT.length; k++) if (Math.floor(defSize * (1 + 0.25 * k)) === cap) return k; return null; };
+    const idxOf = (list, v) => v == null ? null : (i => i >= 0 ? i : null)(list.findIndex(x => x.toLowerCase() === String(v).toLowerCase()));
+    const cum = (pcts, k) => k == null || startup == null ? null : Math.round(startup * pcts.slice(1, k + 1).reduce((t, x) => t + x, 0) / 100);
+    const step = (pcts, k) => k == null || startup == null ? null : Math.round(startup * pcts[k] / 100);
+    let cur = null; const history = [];
+    recs.forEach(r => { const l = lvl(r.data); if (!l) return;
+      if (cur) {
+        if (l.cap != null && cur.cap != null && l.cap > cur.cap) { const a = sizeStep(cur.cap), b2 = sizeStep(l.cap); let c = null;
+          if (a != null && b2 != null) { c = 0; for (let k = a + 1; k <= b2; k++) c += step(BE_SIZE_PCT, k) || 0; }
+          history.push({day: r.day, what: "Company size", from: cur.cap + " employees", to: l.cap + " employees", cost: c}); }
+        [["staff", "Staff room", BE_STAFF, BE_STAFF_PCT], ["storage", "Storage", STORAGE_STEPS, STORAGE_PCT]].forEach(([f, label, list, pcts]) => {
+          const a = idxOf(list, cur[f]), b2 = idxOf(list, l[f]);
+          if (a != null && b2 != null && b2 > a) { let c = 0; for (let k = a + 1; k <= b2; k++) c += step(pcts, k) || 0; history.push({day: r.day, what: label, from: list[a], to: list[b2], cost: c}); } });
+      }
+      cur = l; });
+    const sk = cur ? sizeStep(cur.cap) : null, fk = cur ? idxOf(BE_STAFF, cur.staff) : null, gk = cur ? idxOf(STORAGE_STEPS, cur.storage) : null;
+    const upgrades = {
+      size: {level: cur && cur.cap != null ? cur.cap + " employees" : null, from: defSize != null ? defSize + " employees" : null, steps: sk, cost: cum(BE_SIZE_PCT, sk)},
+      staff: {level: cur ? cur.staff : null, steps: fk, cost: cum(BE_STAFF_PCT, fk)},
+      storage: {level: cur ? cur.storage : null, steps: gk, cost: cum(STORAGE_PCT, gk)}};
+    const upAll = [upgrades.size.cost, upgrades.staff.cost, upgrades.storage.cost];
+    // sell-back if sold to the system today (Torn wiki, Company page): 75% of the start-up cost and of the upgrades,
+    // plus 5% of the company's lifetime revenue (the Hub only knows the revenue on its own records - a minimum)
+    const resale = startup == null || upAll.some(x => x == null) ? null
+      : Math.round(0.75 * (startup + upAll.reduce((t, x) => t + x, 0)) + 0.05 * revenue);
+    let cfg = null; try { const hit = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind("be:" + cid).first(); cfg = hit ? JSON.parse(hit.v) : null; } catch (e) { cfg = null; }
+    return json({ok: true, cfg: Object.assign(beDefaults(), cfg || {}), canEdit: !u.viewer, typeName, startup, defSize, upgrades, history,
+      net: {total, days: nets.length, unknown, first: nets.length ? nets[0].day : null, last: nets.length ? nets[nets.length - 1].day : null},
+      cumulative: nets.map(x => ({day: x.day, net: x.net})), avg7: avgOver(7), avg30: avgOver(30), revenue, resale});
+  }
+  if (op === "breakeven_set") {
+    const no = directorOnly(); if (no) return no;
+    if (u.viewer) return fail("Only the director can change the break-even settings.", 403);
+    const c = b.cfg || {}, d = beDefaults(), out = {on: {}, bought: null, prehub: 0, items: [], avg: c.avg === 30 ? 30 : 7};
+    Object.keys(d.on).forEach(k => { out.on[k] = c.on && typeof c.on[k] === "boolean" ? c.on[k] : d.on[k]; });
+    const money = v => { const n = Number(v); return Number.isFinite(n) ? Math.round(n) : null; };
+    if (c.bought != null && c.bought !== "") { const v = money(c.bought); if (v == null || v < 0) return fail("The price paid must be a positive amount."); out.bought = v; }
+    if (c.prehub != null && c.prehub !== "") { const v = money(c.prehub); if (v == null) return fail("Income before the Hub must be an amount."); out.prehub = v; }
+    if (Array.isArray(c.items)) { if (c.items.length > 50) return fail("Up to 50 items.");
+      for (const it of c.items) { const amt = money(it && it.amount); if (amt == null || amt < 0) return fail("Each item needs a positive amount.");
+        const label = String((it && it.label) || "").trim().slice(0, 60); if (!label) return fail("Each item needs a name.");
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(String(it.date || "")) ? String(it.date) : "";
+        out.items.push({label, amount: amt, kind: it.kind === "income" ? "income" : "cost", date, on: it.on !== false}); } }
+    await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind("be:" + u.company_id, Date.now(), JSON.stringify(out)).run();
+    return json({ok: true, cfg: out});
+  }
+
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
   // the script. Alert settings come from the request, else from the director's synced script settings (stockAlert).
   if (op === "stock") {
@@ -1781,6 +1877,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM emp_reading WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM emp_event WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
+      await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
     }
     return json({ok: true});
   }
@@ -1837,6 +1934,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM emp_reading WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM emp_event WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
+      await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
       await env.DB.prepare("DELETE FROM shares WHERE company_id = ?").bind(u.company_id).run();   // Dec 14 2026: its shares too
     }
     // the opt-in synced settings are this player's data too
@@ -1960,6 +2058,15 @@ main{max-width:1080px}
 .grp .en.tot{border-top:1px solid #3a3a44;font-weight:700}.grp .en.est{border-top:1px dashed #3a3a44}.grp .st4+.en.est{margin-top:8px}.grp .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
 .grp .bar{height:6px;background:#222229;border-radius:4px;margin-top:8px;overflow:hidden}.grp .bar i{display:block;height:100%;background:#f0a020}
 @media(max-width:600px){.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr))}.ovt.sm{display:block}}
+/* Break even tab (Dec 20 2026) */
+.betop{padding:14px 16px}.beh{display:flex;align-items:center;gap:14px}.bebig{font-size:38px;font-weight:800;line-height:1}.betop .k{font-size:15px;font-weight:700}.betop .s{font-size:13px;color:#a6a6b0}
+.bebar{height:10px;margin:12px 0 8px;background:#222229;border-radius:6px;overflow:hidden}.bebar i{display:block;height:100%;background:#f0a020}
+.berow{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:8px 0;border-top:1px solid #222229}.berow .bel{display:flex;align-items:center;gap:10px;flex:1;min-width:0;cursor:pointer}
+.berow .n{min-width:0}.berow .n small{display:block;font-size:11.5px;color:#a6a6b0}.berow .bev{font-weight:700;white-space:nowrap}.berow .bev.off{opacity:.4;text-decoration:line-through}
+.berow input[type=checkbox]{width:20px;height:20px;min-width:20px;flex:0 0 20px;accent-color:#f0a020}.bein{flex-basis:100%;display:flex;align-items:center;gap:8px;padding-left:30px}.bein .dim{font-size:12px;flex:0 1 auto}.bein input{height:38px;max-width:180px}
+.bex{min-height:30px;padding:0 9px}.betot{display:flex;justify-content:space-between;padding:10px 0 2px;border-top:1px solid #3a3a44;font-weight:700}
+.beform{display:grid;grid-template-columns:2fr 1.2fr 1.2fr 1fr auto;gap:8px;align-items:center}.beform input{height:40px}
+@media(max-width:600px){.beform{grid-template-columns:1fr 1fr}.beform input:first-child{grid-column:1/-1}.bebig{font-size:30px}.bein{padding-left:0}.bein input{max-width:none}}
 /* Overview day picker + calendar (Dec 19 2026) */
 .dpk{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:10px 12px;margin:8px 0 4px}
 .dprow{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.dprow .tag{margin-left:4px}
@@ -2053,7 +2160,7 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["stock","Stock"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
+const TABS=[["overview","Overview"],["stock","Stock"],["breakeven","Break even"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
 let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
@@ -2061,7 +2168,7 @@ let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLO
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};RK=null;STR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;BE=null;AS=null;ASMSG="";VW=null;BK={};RK=null;STR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -2205,7 +2312,7 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,stock:drawStock,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
 function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview"||TAB==="rankings")draw()})}return c}
 if(!RR.ok||!RR.ready||!RR.me){c.append(el("p","dim",RR.error||RR.note||"Your company isn't in the Hub's company list yet."));return c}
@@ -2251,6 +2358,88 @@ const d=p?r.low-p.low:null;tr.append(el("td","hide-s "+(d==null?"dim":d>=0?"ok":
    range (calls)" / "All (calls)", on/off on the Hub with the Hub key (the script can't switch it on); the midnight
    snapshot covers anything not read. Starts off. Today's band read is shown on its own, never mixed with the report day. */
 let RK=null,RKLOAD=false,RKALL=false;
+/* ===== BREAK EVEN tab (Dec 20 2026 - user: "I want directors to be able to set a "Break Even" point. For me, my "Break
+   Even" point would be company purchase price and any upgrade costs, along with net income changes." Decisions: profit
+   based; every factor is a check box; estimate from the 7-day average with a 30-day toggle; a sell-back value line;
+   its own tab). The Hub (op breakeven) gives the figures; the page adds up what is ticked:
+     invested  = start-up cost (or the price paid to another player) + size / staff room / storage upgrades + own costs
+     recovered = net income on record + net income before the Hub + own income items [+ sell-back value]
+     estimate  = what is left / average daily net income (7 or 30 recorded days) - always labelled an estimate
+   Directors change it (saved on the Hub, op breakeven_set, half a second after the last change); shared viewers
+   only look. Money fields take 25m / 1.5bn / 250k / 1,000,000. ===== */
+let BE=null,BELOAD=false,BESAVE=null;
+async function loadBE(){BELOAD=true;try{let r=await api("breakeven");
+/* the start-up cost comes from Torn's company list cached on the Hub - read it (one public call a week) if missing */
+if(r.ok&&r.startup==null){const f=await api("reference");if(f.ok)r=await api("breakeven")}BE=r}catch(e){BE={ok:false,error:"Couldn't load the break-even figures."}}BELOAD=false;if(TAB==="breakeven")draw()}
+function beMoney(v){const t=String(v==null?"":v).trim().toLowerCase().replace(/[$, ]/g,"");if(!t)return null;const m=/^(-?[0-9]+(?:[.][0-9]+)?)(k|m|b|bn|t)?$/.exec(t);   /* (no backslashes: this page code sits in a template string) */if(!m)return NaN;
+return Math.round(Number(m[1])*({k:1e3,m:1e6,b:1e9,bn:1e9,t:1e12}[m[2]]||1))}
+function beSave(){if(!BE||!BE.canEdit)return;clearTimeout(BESAVE);BESAVE=setTimeout(async()=>{const r=await api("breakeven_set",{cfg:BE.cfg});if(r.ok){BE.cfg=r.cfg;say("Break-even settings saved.",true)}else say(r.error||"Could not save.",false)},500)}
+function beCalc(){const C=BE.cfg,on=C.on,U=BE.upgrades,its=C.items||[];
+const start=C.bought!=null?C.bought:BE.startup;let inv=0,invMissing=[];
+const add=(f,v,label)=>{if(!on[f])return;if(v==null)invMissing.push(label);else inv+=v};
+add("startup",start,"start-up cost");add("size",U.size.cost,"company size");add("staff",U.staff.cost,"staff room");add("storage",U.storage.cost,"storage");
+if(on.items)its.filter(i=>i.kind==="cost"&&i.on).forEach(i=>{inv+=i.amount});
+let rec=0,recMissing=[],steady=0;
+if(on.net){if(BE.net.total==null)recMissing.push("net income on record");else rec+=BE.net.total}
+if(on.prehub){rec+=C.prehub||0;steady+=C.prehub||0}
+if(on.items)its.filter(i=>i.kind==="income"&&i.on).forEach(i=>{rec+=i.amount;steady+=i.amount});
+if(on.resale){if(BE.resale==null)recMissing.push("sell-back value");else{rec+=BE.resale;steady+=BE.resale}}
+return {inv,rec,start,invMissing,recMissing,steady,left:inv-rec}}
+function beRow(chk,label,note,amount,cls,extra){const r=el("div","berow"),cb=el("input");cb.type="checkbox";cb.checked=!!chk.get();cb.disabled=!BE.canEdit;cb.setAttribute("aria-label","Count "+label);
+cb.onchange=()=>{chk.set(cb.checked);beSave();draw()};const t=el("label","bel");t.append(cb);const n=el("span","n",label);if(note)n.append(el("small","",note));t.append(n);
+r.append(t,el("span","bev "+(cls||"")+(chk.get()?"":" off"),amount));if(extra)r.append(extra);return r}
+function drawBreakeven(){if(!BE){if(!BELOAD)loadBE();app.append(el("p","dim","Loading the break-even figures…"));return}
+if(!BE.ok){app.append(el("p","dim",BE.error||"Couldn't load the break-even figures."));return}
+const C=BE.cfg,on=C.on,U=BE.upgrades,R=beCalc(),av=C.avg===30?BE.avg30:BE.avg7,setOn=f=>({get:()=>on[f],set:v=>{on[f]=v}});
+/* 1. progress */
+const top=el("div","card betop"),pct=R.inv>0?Math.max(0,R.rec/R.inv*100):0,done=R.inv>0&&R.left<=0;
+const h=el("div","beh");h.append(el("div","bebig "+(done?"ok":"amber"),R.inv>0?Math.floor(pct)+"%":"—"),(()=>{const d=el("div");d.append(el("div","k",done?"Broken even":"Recovered so far"),el("div","s",money(R.rec)+" of "+money(R.inv)+" invested"));return d})());top.append(h);
+const bar=el("div","bar bebar"),bi=el("i");bi.style.width=Math.min(100,pct)+"%";if(done)bi.style.background="#4ade80";bar.append(bi);top.append(bar);
+if(done){/* the first recorded day the running total reached the target (amounts without a date count from the start) */
+let run=R.steady,when=null;if(!on.resale)for(const x of BE.cumulative){if(x.net==null)continue;run+=x.net;if(on.net&&run>=R.inv){when=x.day;break}}   /* no date when the sell-back value (today's) is counted */
+top.append(el("p","ok",money(-R.left)+" ahead of break-even"+(when?" · reached on "+wd(when)+" "+md(when)+", "+when.slice(0,4):"")+"."))}
+else{const ln=el("p","");ln.append(el("b","",money(R.left)+" still to go. "));
+if(av&&av.avg>0){const n=Math.ceil(R.left/av.avg),dt=addD(BE.net.last||OV.days[0].day,n);ln.append(document.createTextNode("Estimate: about "+fmt(n)+" day"+(n===1?"":"s")+", around "+wd(dt)+" "+md(dt)+", "+dt.slice(0,4)+" - at "+money(av.avg)+"/day, the average of the last "+av.n+" recorded day"+(av.n===1?"":"s")+"."))}
+else ln.append(document.createTextNode(av?"No estimate: the average daily net income ("+money(av.avg)+") isn't positive.":"No estimate yet: no recorded days."));top.append(ln)}
+const sg=el("div","seg");[[7,"7-day average"],[30,"30-day average"]].forEach(x=>{const b=el("button",C.avg===x[0]?"on":"",x[1]);b.type="button";b.onclick=()=>{C.avg=x[0];beSave();draw()};sg.append(b)});top.append(sg);
+if(R.invMissing.length||R.recMissing.length)top.append(el("p","bad","Not known yet, left out: "+R.invMissing.concat(R.recMissing).join(", ")+"."));
+if(!BE.canEdit)top.append(el("p","dim","Shared view: only the director can change these settings."));app.append(top);
+/* 2. invested / recovered */
+const cols=el("div","cols c2");cols.style.marginTop="12px";const L=el("div","card"),Rr=el("div","card");
+L.append(el("h3","","Invested"));
+const bi2=el("input");bi2.inputMode="decimal";bi2.placeholder="e.g. 450m";bi2.value=C.bought!=null?fmt(C.bought):"";bi2.disabled=!BE.canEdit;bi2.setAttribute("aria-label","Price paid to another player");
+bi2.onchange=()=>{const v=beMoney(bi2.value);if(Number.isNaN(v)||v<0){say("Enter an amount like 450m or 450,000,000.",false);return}C.bought=v;beSave();draw()};
+const bw2=el("div","bein");bw2.append(el("span","dim","Bought from another player for"),bi2);
+L.append(beRow(setOn("startup"),C.bought!=null?"Price paid":"Start-up cost",C.bought!=null?"replaces Torn's start-up cost of "+money(BE.startup):(BE.typeName||"company")+" · Torn's company list",money(R.start),"",bw2));
+L.append(beRow(setOn("size"),"Company size",U.size.level?(U.size.from?U.size.from+" → ":"")+U.size.level+(U.size.steps!=null?" · "+U.size.steps+" upgrade"+(U.size.steps===1?"":"s"):""):"not in the records",U.size.cost==null?"—":money(U.size.cost)));
+L.append(beRow(setOn("staff"),"Staff room",U.staff.level||"not in the records",U.staff.cost==null?"—":money(U.staff.cost)));
+L.append(beRow(setOn("storage"),"Storage",U.storage.level||"not in the records",U.storage.cost==null?"—":money(U.storage.cost)));
+Rr.append(el("h3","","Recovered"));
+Rr.append(beRow(setOn("net"),"Net income on record",BE.net.days?BE.net.days+" recorded day"+(BE.net.days===1?"":"s")+(BE.net.first?" · "+md(BE.net.first)+" – "+md(BE.net.last):""):"no records yet",BE.net.total==null?"—":money(BE.net.total),BE.net.total!=null&&BE.net.total<0?"bad":"ok"));
+const pi=el("input");pi.inputMode="decimal";pi.placeholder="e.g. 120m";pi.value=C.prehub?fmt(C.prehub):"";pi.disabled=!BE.canEdit;pi.setAttribute("aria-label","Net income before the Hub");
+pi.onchange=()=>{const v=beMoney(pi.value);if(Number.isNaN(v)){say("Enter an amount like 120m.",false);return}C.prehub=v||0;beSave();draw()};
+const pw=el("div","bein");pw.append(el("span","dim","Net income the company made before the Hub's records"),pi);
+Rr.append(beRow(setOn("prehub"),"Before the Hub","entered by you",money(C.prehub||0),"",pw));
+Rr.append(beRow(setOn("resale"),"Sell-back value","if sold to Torn today: 75% of the start-up cost and upgrades + 5% of the revenue on record (Torn wiki)",BE.resale==null?"—":money(BE.resale)));
+/* own items: costs go under Invested, income under Recovered */
+(C.items||[]).forEach((it,ix)=>{const x=el("button","b5 sm bex","✕");x.type="button";x.setAttribute("aria-label","Remove "+it.label);x.disabled=!BE.canEdit;x.onclick=()=>{C.items.splice(ix,1);beSave();draw()};
+const row=beRow({get:()=>it.on&&on.items,set:v=>{it.on=v;if(v)on.items=true}},it.label,(it.date?md(it.date)+", "+it.date.slice(0,4)+" · ":"")+"your "+(it.kind==="cost"?"cost":"income"),money(it.amount),it.kind==="cost"?"":"ok",BE.canEdit?x:null);(it.kind==="cost"?L:Rr).append(row)});
+const tl=el("div","betot");tl.append(el("span","","Total invested"),el("b","amber",money(R.inv)));L.append(tl);
+const tr=el("div","betot");tr.append(el("span","","Total recovered"),el("b",R.rec>=0?"ok":"bad",money(R.rec)));Rr.append(tr);
+cols.append(L,Rr);app.append(cols);
+/* 3. add your own item (directors) */
+if(BE.canEdit){const f=el("div","card beadd");f.append(el("h3","","Add your own cost or income"));const g=el("div","beform");
+const nm=el("input");nm.placeholder="Name, e.g. Funds deposited";nm.maxLength=60;nm.setAttribute("aria-label","Item name");
+const am=el("input");am.inputMode="decimal";am.placeholder="Amount, e.g. 25m";am.setAttribute("aria-label","Amount");
+const kd=el("select");kd.setAttribute("aria-label","Cost or income");[["cost","Cost (invested)"],["income","Income (recovered)"]].forEach(o=>{const op=el("option","",o[1]);op.value=o[0];kd.append(op)});
+const dt=el("input");dt.type="date";dt.setAttribute("aria-label","Date (optional)");
+const ab=el("button","b2","Add");ab.type="button";ab.onclick=()=>{const v=beMoney(am.value);if(!nm.value.trim()){say("Give the item a name.",false);return}if(v==null||Number.isNaN(v)||v<0){say("Enter an amount like 25m.",false);return}
+C.items=C.items||[];C.items.push({label:nm.value.trim().slice(0,60),amount:v,kind:kd.value,date:dt.value||"",on:true});on.items=true;beSave();draw()};
+g.append(nm,am,kd,dt,ab);f.append(g);app.append(f)}
+/* 4. upgrades the Hub saw happen */
+if(BE.history.length){app.append(el("h2","","Upgrades seen by the Hub"));const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Day</th><th class='l'>Upgrade</th><th>Cost</th></tr>";
+BE.history.slice().reverse().forEach(x=>{const r=el("tr");r.append(el("td","l",wd(x.day)+" "+md(x.day)),el("td","l",x.what+": "+x.from+" → "+x.to),el("td","",x.cost==null?"—":money(x.cost)));t.append(r)});w.append(t);app.append(w)}
+app.append(el("p","dim","Upgrade costs are Torn's: company size 10% of the start-up cost for the first step, then 20%, 30%… (up to 60%); staff rooms 2.5% to 15%; storage 5% to 30% (Torn wiki, Company page). Upgrades are counted from a new company up to today's level - if an earlier owner paid for them, untick them or enter what you paid."))}
 async function loadRK(){RKLOAD=true;try{RK=await api("rankings")}catch(e){RK={ok:false,error:"Couldn't load the rankings."}}RKLOAD=false;if(TAB==="rankings")draw()}
 async function rkSet(o,btn){if(btn)btn.disabled=true;const r=await api("rank_set",o);if(!r.ok)say(r.error||"Couldn't change it.",false);RK=null;RR=null;STR=null;draw()}
 const rkDelta=(now,was,lowerIsBetter)=>{if(now==null||was==null||now===was)return el("span","dim",now==null||was==null?"":" –");const up=lowerIsBetter?now<was:now>was;return el("span",up?"ok":"bad"," "+(up?"▲":"▼")+Math.abs(now-was))};

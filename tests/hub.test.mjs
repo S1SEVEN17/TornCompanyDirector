@@ -535,6 +535,32 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   ok(sg && sg.kind === "fit" && sg.price >= 5850 && sg.price <= 8250 && ["high", "medium", "low"].includes(sg.confidence) && sg.prices === 3 && sg.days === 6, "suggested price: fitted on 6 usable days (sold-out days left out) at 3 prices (" + JSON.stringify(sg) + ")");
   ok(st.production && st.production.n >= 5 && st.production.avg > 0 && st.production.r !== null && st.production.days[0].per100 > 0, "production: made per 100 effectiveness, with r (" + JSON.stringify({n: st.production.n, avg: st.production.avg, r: st.production.r}) + ")");
   ok(st.storage && st.storage.size === "Large room" && st.storage.next === "Huge room" && st.storage.cost === 675000000 && st.storage.fullDays === 1 && st.storage.held === 75 && st.storage.payback > 0, "storage payback: next room priced from start-up cost, output held back on full days (" + JSON.stringify(st.storage) + ")");
+  // Dec 20 2026: Break even - start-up cost + upgrades from a new company to today's level (Torn wiki %), the changes the
+  // Hub saw, net income on record, sell-back value; settings saved by the director only
+  { env.DB._db.prepare("INSERT OR REPLACE INTO kv (k, at, v) VALUES ('ref:all', ?, ?)").run(Date.now(), JSON.stringify({companies: [{id: 37, name: "Private Security Firm", cost: 4500000000, default_employees: 4}]}));
+    const two = env.DB._db.prepare("SELECT day, data FROM company_day WHERE company_id = 900 AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 2").all();
+    const setUp = (day, data, cap, staff, store) => { const d = JSON.parse(data); d.company = Object.assign(d.company || {}, {employees_capacity: cap});
+      d.company_detailed = Object.assign(d.company_detailed || {}, {upgrades: Object.assign((d.company_detailed || {}).upgrades || {}, {staffroom_size: staff, storage_size: store})});
+      env.DB._db.prepare("UPDATE company_day SET data = ? WHERE company_id = 900 AND day = ?").run(JSON.stringify(d), day); };
+    setUp(two[1].day, two[1].data, 6, "Small staff room", "Large room"); setUp(two[0].day, two[0].data, 7, "Standard staff room", "Large room");
+    const be = await post("/api", {s: f1.session, op: "breakeven"});
+    const U = be.upgrades, h = be.history || [];
+    ok(be.ok && be.startup === 4500000000 && U.size.steps === 3 && U.size.cost === 2700000000 && U.staff.cost === 337500000 && U.storage.cost === 675000000,
+       "break even: start-up 4.5bn + size 4 -> 7 (3 steps, 60%) + Standard staff room (7.5%) + Large room (15%) (" + JSON.stringify(U) + ")");
+    ok(h.some(x => x.what === "Company size" && x.cost === 1350000000 && x.day === two[0].day) && h.some(x => x.what === "Staff room" && x.cost === 225000000),
+       "break even: upgrades the Hub saw happen, priced per step (6 -> 7 employees 30%, Small -> Standard staff room 5%)");
+    ok(be.resale === Math.round(0.75 * (4500000000 + 2700000000 + 337500000 + 675000000) + 0.05 * be.revenue) && be.net.days > 0 && be.avg7 && be.avg7.n >= 1 && be.cfg.avg === 7 && be.cfg.on.resale === false && be.canEdit === true,
+       "break even: sell-back 75% of costs + 5% of revenue on record; 7-day average; defaults (sell-back off)");
+    const s1 = await post("/api", {s: f1.session, op: "breakeven_set", cfg: {on: {resale: true}, bought: 3000000000, prehub: 50000000, items: [{label: "Funds deposited", amount: 100000000, kind: "cost", date: "2026-12-14"}], avg: 30}});
+    const be2 = await post("/api", {s: f1.session, op: "breakeven"});
+    ok(s1.ok && be2.cfg.avg === 30 && be2.cfg.on.resale === true && be2.cfg.on.size === true && be2.cfg.bought === 3000000000 && be2.cfg.prehub === 50000000 && be2.cfg.items.length === 1 && be2.cfg.items[0].on === true,
+       "break even: director saves factors, price paid, income before the Hub, own items, 30-day average");
+    ok((await post("/api", {s: f1.session, op: "breakeven_set", cfg: {items: [{label: "x", amount: -5}]}})).status === 400, "break even: a negative item is refused");
+    const vpid = 444, opid = env.DB._db.prepare("SELECT pid FROM users WHERE company_id = 900 AND director = 1").get().pid;
+    env.DB._db.prepare("INSERT OR IGNORE INTO shares (company_id, viewer_pid, viewer_name, owner_pid, created) VALUES (900, ?, 'Viewer', ?, ?)").run(vpid, opid, Date.now());
+    const bv = await post("/api", {s: j1.session, op: "breakeven", company: 900}), bvs = await post("/api", {s: j1.session, op: "breakeven_set", company: 900, cfg: {avg: 7}});
+    ok(bv.ok && bv.canEdit === false && bv.cfg.avg === 30 && bvs.status === 403, "break even: a shared viewer sees it, can't change it (" + JSON.stringify({ok: bv.ok, e: bv.error, st: bv.status, ce: bv.canEdit, s: bvs.status}) + ")");
+    env.DB._db.prepare("DELETE FROM shares WHERE company_id = 900 AND viewer_pid = ? AND viewer_name = 'Viewer'").run(vpid); }
   // a single price: a test plan instead of a fit
   env.DB._db.prepare("UPDATE company_day SET data = replace(replace(replace(data, '\"price\":6500', '\"price\":7500'), '\"price\":7000', '\"price\":7500'), '\"price\":8000', '\"price\":7500'), summary = NULL WHERE company_id = 900").run();
   st = await post("/api", {s: f1.session, op: "stock", days: 30});
@@ -639,7 +665,7 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   // Dec 19 2026: the Days tab is gone; its day picking, delete, Weeks table, popularity and total effectiveness are on the Overview
   ok(!homeT.includes('["days","Days"]') && !homeT.includes("function drawDays(") && !homeT.includes("function bkCard(") && !homeT.includes("Stored size")
     && homeT.includes("function dayPicker(") && homeT.includes("function calendar(") && homeT.includes("Delete this day") && homeT.includes('"Weeks "')
-    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side") && homeT.includes("OV.first_report&&k<OV.first_report") && homeT.includes('"= Now"') && homeT.includes("function soldPrice(") && homeT.includes("Estimated value") && homeT.includes("function stkLedger(") && homeT.includes("Total Net Income:") && homeT.includes("Storage max") && homeT.includes("Net change") && homeT.includes('" free"') && !homeT.includes("function priceTable(") && !homeT.includes("function prodCard(") && !homeT.includes("function stockWeeks("), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
+    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side") && homeT.includes("OV.first_report&&k<OV.first_report") && homeT.includes('"= Now"') && homeT.includes("function soldPrice(") && homeT.includes("Estimated value") && homeT.includes("function stkLedger(") && homeT.includes("Total Net Income:") && homeT.includes("Storage max") && homeT.includes('["breakeven","Break even"]') && homeT.includes("function drawBreakeven(") && homeT.includes("Net change") && homeT.includes('" free"') && !homeT.includes("function priceTable(") && !homeT.includes("function prodCard(") && !homeT.includes("function stockWeeks("), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
   ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
     && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
