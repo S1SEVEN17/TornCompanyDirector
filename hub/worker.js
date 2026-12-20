@@ -1695,15 +1695,22 @@ async function doApi(env, ctx, req) {
     // created (Dec 19 2026, user: "This still isnt working for a newly created company."): the company's start date (TCT),
     // so the Overview counts the days before it as nothing (the company didn't exist - no wages, no ads) instead of
     // missing. From Torn's company list (snapshot created_at, exact), else the newest record's days_old.
-    let created = null;
+    // first_report (Dec 19 2026, user: "This still isnt working for my newly started company." - a company started on
+    // Dec 13 after 18:00 TCT had no Dec 13 report, so that day paid nothing): the first day whose 18:00 TCT report the
+    // company existed for. A day's record is that date's 18:00 report, so created before 18:00 -> that date, else the
+    // next. Exact from Torn's company list (created_at); the days_old fallback only knows the creation moment to within
+    // a day, so it takes the earliest possible moment (never counts a day as $0 that might have had a report).
+    let created = null, created_at = null, first_report = null;
+    const firstOf = ms => { const d = new Date(ms).toISOString().slice(0, 10); return new Date(ms).getUTCHours() < 18 ? d : addDays(d, 1); };
     const fc = await env.DB.prepare("SELECT created_at FROM field_day WHERE company_id = ? AND created_at IS NOT NULL ORDER BY day DESC LIMIT 1").bind(cid).first();
-    if (fc && fc.created_at > 0) created = new Date(fc.created_at * 1000).toISOString().slice(0, 10);
+    if (fc && fc.created_at > 0) { created_at = fc.created_at * 1000; created = new Date(created_at).toISOString().slice(0, 10); first_report = firstOf(created_at); }
     if (!created && lr) { let d2 = null; try { d2 = JSON.parse(lr.data); } catch (e) { d2 = null; }
-      const old = d2 && d2.company ? num(d2.company.days_old) : null; if (old != null && old >= 0) created = addDays(lr.day, -old); }
+      const old = d2 && d2.company ? num(d2.company.days_old) : null;
+      if (old != null && old >= 0 && lr.captured) { const earliest = lr.captured - (old + 1) * 864e5; created = new Date(earliest).toISOString().slice(0, 10); first_report = firstOf(earliest); } }
     const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
     // type (Dec 17 2026): the company type, so the Hub page's Suggested roster finds its position requirements
     return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0,
-      type: u.company_type || null, created});
+      type: u.company_type || null, created, created_at, first_report});
   }
 
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
@@ -2289,8 +2296,9 @@ cols.append(L,Rt);app.append(cols)}
    director changes them, so identical records on both sides mean the missing day paid the same. If the two sides
    differ (someone joined / left, a wage or the budget changed) the day still can't be totalled and the tile says why.
    Filled days are named on the tile; they are used for the weekly totals only (daily markers compare recorded days).
-   NEW COMPANY (Dec 19 2026): days before the company's start date (op overview "created") count as $0 - it didn't
-   exist, so there was nothing to pay. A day between the start and the first record still can't be totalled.
+   NEW COMPANY (Dec 19 2026): days before the company's first 18:00 report (op overview "first_report": started
+   before 18:00 TCT -> that day, after -> the next day) count as $0 - no report ran, so nothing was paid. A day from the
+   first report up to the Hub's first record still can't be totalled (it had a report the Hub didn't read).
    Markers: the change against the day before and the same weekday a week earlier (daily), and against the 7 days
    ending 1 / 2 / 3 weeks earlier (weekly). Green = better for the company (income up, expenses down). */
 const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
@@ -2299,9 +2307,9 @@ const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s
 return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,pop:s.pop,totEff:s.totEff,avgEff:s.avgEff,staff:s.staff,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
 /* a missing day's expenses from the stored records either side (see MISSING DAY above): {day, filled, exp, wages, ads,
    from: [before, after]} | {day, unfillable: reason} | {day, loading} */
-function ovFill(k){if(OV.created&&k<OV.created)return {day:k,filled:true,before:true,wages:0,ads:0,exp:0};
+function ovFill(k){if(OV.first_report&&k<OV.first_report)return {day:k,filled:true,before:true,wages:0,ads:0,exp:0};
 const bf=OV.days.find(x=>x.day<k),af=OV.days.slice().reverse().find(x=>x.day>k);
-if(!bf||!af)return {day:k,unfillable:!bf&&OV.created?"the company started "+md(OV.created)+" and its first record is "+md(af?af.day:OV.days[0].day):"no record "+(bf?"after":"before")+" it"};
+if(!bf||!af)return {day:k,unfillable:!bf&&OV.first_report?"the company's first report was "+md(OV.first_report)+(OV.created_at?" (started "+T(OV.created_at)+" on "+md(OV.created)+")":"")+" and the Hub's first record is "+md(af?af.day:OV.days[0].day):"no record "+(bf?"after":"before")+" it"};
 const A=BK[bf.day],B=BK[af.day];if(!A||!B)loadBK([bf.day,af.day]);if(!A||A.loading||!B||B.loading)return {day:k,loading:true};if(A.missing||B.missing)return {day:k,unfillable:"no record either side"};
 if((B.products||[]).some(p=>p.bought)||(A.products||[]).some(p=>p.bought))return {day:k,unfillable:"stock bought can't be worked out across a missing day"};
 const sig=x=>(x.staff||[]).map(e=>e.name+"|"+e.wage).sort().join(";");
@@ -2330,7 +2338,7 @@ g1b.append(num1("Popularity",d0.pop,"Torn's figure on the report"),num1("Total e
 const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
 const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
 const fB=w0.filled.filter(x=>x.before),fN=w0.filled.filter(x=>!x.before);
-const fillTxt=[fB.length?"The company started "+md(OV.created)+" - the "+(fB.length===1?"day":fB.length+" days")+" before count"+(fB.length===1?"s":"")+" as $0":"",
+const fillTxt=[fB.length?"The company started "+(OV.created_at?T(OV.created_at)+" on ":"")+md(OV.created)+", first report "+md(OV.first_report)+" - "+fB.map(x=>md(x.day)).join(", ")+" had no report, so $0":"",
 fN.length?fN.map(x=>md(x.day)).join(", ")+" not recorded - "+(fN.length>1?"their":"its")+" wages and ads are the same on the records either side, so those are used":""].filter(Boolean).join(" · ");
 const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?w0.why.join(" · ")+" - can't be totalled":fillTxt;
 g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
