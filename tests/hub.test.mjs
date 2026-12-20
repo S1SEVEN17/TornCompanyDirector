@@ -619,7 +619,7 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   // Dec 19 2026: the Days tab is gone; its day picking, delete, Weeks table, popularity and total effectiveness are on the Overview
   ok(!homeT.includes('["days","Days"]') && !homeT.includes("function drawDays(") && !homeT.includes("function bkCard(") && !homeT.includes("Stored size")
     && homeT.includes("function dayPicker(") && homeT.includes("function calendar(") && homeT.includes("Delete this day") && homeT.includes('"Weeks "')
-    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"'), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
+    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side"), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
   ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
     && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");

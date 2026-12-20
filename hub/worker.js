@@ -2273,17 +2273,34 @@ cols.append(L,Rt);app.append(cols)}
      daily expenses = wages + advertising + stock bought (stock bought only for products with a buy cost)
      net            = income - expenses
      weekly income  = Torn's own rolling 7-day figure on that day's record
-     weekly expenses= the same 7 days' expenses added up (needs all 7 stored)
+     weekly expenses= the same 7 days' expenses added up (needs all 7 stored - or filled, below)
+   MISSING DAY (Dec 19 2026, user on "No record for Dec 13 - can't be totalled": "These can be calculated using the
+   existing figures."): a day the Hub has no record of takes its expenses from the stored records on either side of it
+   - only when both sides have exactly the same employees on the same wages and the same advertising budget, and the
+   stock has no buy cost (stock bought across a gap can't be worked out). Wages and the ad budget only change when the
+   director changes them, so identical records on both sides mean the missing day paid the same. If the two sides
+   differ (someone joined / left, a wage or the budget changed) the day still can't be totalled and the tile says why.
+   Filled days are named on the tile; they are used for the weekly totals only (daily markers compare recorded days).
    Markers: the change against the day before and the same weekday a week earlier (daily), and against the 7 days
    ending 1 / 2 / 3 weeks earlier (weekly). Green = better for the company (income up, expenses down). */
 const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
 function ovDay(k){const s=OV.days.find(x=>x.day===k);if(!s||s.income==null)return null;const b=BK[k],known=b&&!b.loading&&!b.missing;
 const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s.ads||0)+(bought||0);
 return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,pop:s.pop,totEff:s.totEff,avgEff:s.avgEff,staff:s.staff,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
+/* a missing day's expenses from the stored records either side (see MISSING DAY above): {day, filled, exp, wages, ads,
+   from: [before, after]} | {day, unfillable: reason} | {day, loading} */
+function ovFill(k){const bf=OV.days.find(x=>x.day<k),af=OV.days.slice().reverse().find(x=>x.day>k);
+if(!bf||!af)return {day:k,unfillable:"no record "+(bf?"after":"before")+" it"};
+const A=BK[bf.day],B=BK[af.day];if(!A||!B)loadBK([bf.day,af.day]);if(!A||A.loading||!B||B.loading)return {day:k,loading:true};if(A.missing||B.missing)return {day:k,unfillable:"no record either side"};
+if((B.products||[]).some(p=>p.bought)||(A.products||[]).some(p=>p.bought))return {day:k,unfillable:"stock bought can't be worked out across a missing day"};
+const sig=x=>(x.staff||[]).map(e=>e.name+"|"+e.wage).sort().join(";");
+if(sig(A)!==sig(B))return {day:k,unfillable:"employees or wages differ on "+md(bf.day)+" and "+md(af.day)};
+if(A.ads!==B.ads)return {day:k,unfillable:"the ad budget differs on "+md(bf.day)+" and "+md(af.day)};
+return {day:k,filled:true,wages:A.wages,ads:A.ads,exp:(A.wages||0)+(A.ads||0),from:[bf.day,af.day]}}
 function ovWeek(w){const end=addD(selDay(),-7*w),ks=[];for(let i=6;i>=0;i--)ks.push(addD(end,-i));
-const ds=ks.map(ovDay),miss=ks.filter((k,i)=>!ds[i]),e=ds[6],all=!miss.length&&ds.every(x=>x.exp!=null);
+const ds=ks.map(k=>ovDay(k)||ovFill(k)),miss=ds.filter(x=>x.unfillable),filled=ds.filter(x=>x.filled),e=ds[6],all=!miss.length&&ds.every(x=>x.exp!=null);
 const exp=all?ds.reduce((t,x)=>t+x.exp,0):null,inc=e&&e.weekly!=null?e.weekly:null;
-return {end,start:ks[0],income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss,loading:ds.some(x=>x&&x.loading)}}
+return {end,start:ks[0],income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss:miss.map(x=>x.day),why:miss.map(x=>md(x.day)+" not recorded ("+x.unfillable+")"),filled,loading:ds.some(x=>x&&x.loading)}}
 /* one marker: the % change from an earlier figure; "—" when that figure isn't stored */
 function chip(lbl,cur,prev,goodUp){const c=el("span","chip");if(cur==null||prev==null||prev===0){c.textContent=lbl+" —";c.title="No stored figure to compare with";return c}
 const p=(cur-prev)/Math.abs(prev)*100,up=p>=0.05,dn=p<=-0.05;c.textContent=(up?"▲ ":dn?"▼ ":"= ")+(up||dn?Math.abs(p).toFixed(1)+"% ":"")+lbl;
@@ -2301,7 +2318,8 @@ const g1b=el("div","ovk two"),num1=(k,v,sub)=>{const t=el("div","tile ovt sm");t
 g1b.append(num1("Popularity",d0.pop,"Torn's figure on the report"),num1("Total effectiveness",d0.totEff,d0.avgEff!=null?"all employees added up · average "+d0.avgEff+(d0.staff!=null?" across "+d0.staff:""):"all employees added up"));
 const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
 const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
-const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?missTxt(w0.miss)+" - can't be totalled":"";
+const fillTxt=w0.filled.length?w0.filled.map(x=>md(x.day)).join(", ")+" not recorded - "+(w0.filled.length>1?"their":"its")+" wages and ads are the same on the records either side, so those are used":"";
+const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?w0.why.join(" · ")+" - can't be totalled":fillTxt;
 g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
 ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days added up"),
 ovTile("Net weekly income",w0.net,w0.net>=0?"ok":"bad",ch("net",true),why||"weekly income − weekly expenses"));
