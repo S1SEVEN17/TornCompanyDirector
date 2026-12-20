@@ -1713,7 +1713,24 @@ async function doApi(env, ctx, req) {
       if (old != null && old >= 0 && lr.captured) { const earliest = lr.captured - (old + 1) * 864e5; created = new Date(earliest).toISOString().slice(0, 10); first_report = firstOf(earliest); } }
     const log = (await env.DB.prepare("SELECT at, kind, ok, note FROM collect_log WHERE company_id = ? ORDER BY id DESC LIMIT 60").bind(cid).all()).results || [];
     // type (Dec 17 2026): the company type, so the Hub page's Suggested roster finds its position requirements
-    return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0,
+    // total (Dec 19 2026, user: "Add a total net income for all recorded data on the overview."): every stored day
+    // added up - Torn's daily income minus that day's wages, ad budget and stock bought (the same sums as the day
+    // tiles). Stock bought = received (Torn's figure, else in stock - the day before's in stock + sold) x cost, for
+    // products with a buy cost; a day where that can't be worked out (no record the day before) is counted in
+    // boughtUnknown and the net is not given. Days with no income figure are skipped and counted.
+    const total = {days: 0, skipped: 0, income: 0, wages: 0, ads: 0, bought: 0, boughtUnknown: 0, first: null, last: null, span: 0};
+    { const asc = days.slice().sort((a, b) => a.day < b.day ? -1 : 1), byDay = {}; asc.forEach(d => { byDay[d.day] = d; });
+      asc.forEach(d => { if (d.income == null) { total.skipped++; return; }
+        total.days++; total.income += d.income; total.wages += d.wages || 0; total.ads += d.ads || 0;
+        if (!total.first) total.first = d.day; total.last = d.day;
+        const pv = byDay[addDays(d.day, -1)];
+        ((d.stock && d.stock.items) || []).forEach(i => { if (!(i.cost > 0)) return;
+          const p = pv && pv.stock && pv.stock.items ? pv.stock.items.find(x => x.name === i.name) : null;
+          const q = i.made != null ? i.made : (p && i.in != null && p.in != null && i.sold != null) ? i.in - p.in + i.sold : null;
+          if (q == null || q < 0) total.boughtUnknown++; else total.bought += q * i.cost; }); });
+      if (total.first) total.span = dayGap(total.first, total.last) + 1;
+      total.net = total.boughtUnknown ? null : total.income - total.wages - total.ads - total.bought; }
+    return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0, total,
       type: u.company_type || null, created, created_at, first_report});
   }
 
@@ -1927,7 +1944,7 @@ main{max-width:1080px}
 /* Overview (Dec 19 2026): figure tiles with up/down markers, grouped breakdown tiles */
 .ovk{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:6px 0 4px}
 .ovt{padding:10px 12px}.ovt .v{font-size:21px;margin-top:2px}.ovt .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
-.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0}.ovt.sm .v{font-size:17px}
+.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0}.tni{white-space:nowrap}.tni .k{font-size:13px;color:#a6a6b0;font-weight:400}.tni b{font-size:15px}.tnip{margin-left:auto}@media(max-width:600px){.tnip{margin-left:0;width:100%;margin-top:6px}}.ovt.sm .v{font-size:17px}
 .chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
 .chip{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#1b1b21;color:#a6a6b0;white-space:nowrap}
 .chip.ok{background:#12301c;color:#4ade80}.chip.bad{background:#3a1616;color:#f87171}
@@ -2333,6 +2350,11 @@ if(up||dn)c.classList.add(up===goodUp?"ok":"bad");c.title=lbl+": "+money(prev);r
 function ovTile(k,v,cls,chips,sub){const t=el("div","tile ovt"),a=el("div","ovh");a.append(el("div","k",k),el("div","v"+(v!=null&&cls?" "+cls:""),v==null?"—":money(v)));t.append(a);
 const c=el("div","chips");(chips||[]).forEach(x=>c.append(x));t.append(c);if(sub)t.append(el("div","s",sub));return t}
 const missTxt=m=>"No record for "+m.map(md).join(", ");
+/* TOTAL NET INCOME (Dec 19 2026): "Total Net Income: ##" only (user: "This needs a smaller footprint. No description
+   info"), on the right of the day picker's row (user chose placement A: "It doesn't need its own row"); a phone puts it
+   on its own line under the date. The figure is every recorded day added up (op overview "total"), "—" when it can't be
+   totalled. */
+function tniEl(){const T=OV.total,sp=el("span","tni");sp.append(el("span","k","Total Net Income: "),el("b",T.net==null?"":T.net>=0?"ok":"bad",T.net==null?"—":money(T.net)));return sp}
 function ovTiles(){const D=selDay(),late=D===OV.days[0].day,d0=ovDay(D)||{},d1=ovDay(addD(D,-1)),d7=ovDay(addD(D,-7)),y="vs "+wd(addD(D,-1)),lw="vs last "+wd(D),box=el("div");
 const g1=el("div","ovk");
 g1.append(ovTile("Daily income",d0.income,"amber",[chip(y,d0.income,d1&&d1.income,true),chip(lw,d0.income,d7&&d7.income,true)],d0.customers!=null?fmt(d0.customers)+(d0.customers===1?" customer":" customers"):""),
@@ -2352,6 +2374,8 @@ ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days adde
 ovTile("Net weekly income",w0.net,w0.net>=0?"ok":"bad",ch("net",true),why||"weekly income − weekly expenses"));
 const h1=el("h2","",late?"Today ":"Day ");h1.append(el("span","dim",wd(D)+" "+md(D)+" report"));
 const h2=el("h2","",late?"This week ":"Week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)));
+/* Dec 19 2026 ("Add a total net income for all recorded data on the overview."): every stored day added up (op overview
+   "total"); days the Hub has no record of aren't in it */
 box.append(h1,g1,g1b,h2,g2);return box}
 /* the picked day's breakdown as grouped tiles. group(title, total text, colour, [[label, value, small note, colour]], note)
    Dec 19 2026 clean-up (user: "Clean up the Income and Profit section, there's a lot of unused dead space."): notes sit
@@ -2421,7 +2445,7 @@ const prev=el("button","b5 arr","◀");prev.type="button";prev.setAttribute("ari
 const next=el("button","b5 arr","▶");next.type="button";next.setAttribute("aria-label","Next recorded day");next.disabled=!newer;if(newer){next.title=D(newer.day);next.onclick=()=>pickDay(newer.day)}
 const db=el("button","dbtn");db.type="button";db.setAttribute("aria-expanded",CALO?"true":"false");db.setAttribute("aria-label","Pick a recorded day");
 db.append(el("span","dd",wd(k)+" "+md(k)+", "+k.slice(0,4)),el("span","dc",CALO?"▴":"▾"));db.onclick=()=>{CALO=!CALO;CALM=null;draw()};
-row.append(prev,db,next);if(i===0)row.append(el("span","tag ok","Latest"));if(x.source==="import")row.append(el("span","tag","Imported"));box.append(row);
+row.append(prev,db,next);if(i===0)row.append(el("span","tag ok","Latest"));if(OV.total&&OV.total.days){const sp=tniEl();sp.classList.add("tnip");row.append(sp)}if(x.source==="import")row.append(el("span","tag","Imported"));box.append(row);
 if(CALO)box.append(calendar());
 const info=el("div","dpi");info.append(el("span","dim",x.source==="import"?"Recorded by the Company Console and imported to the Hub.":"Torn's daily report, read by the Hub at "+T(x.captured)+(x.source&&SRC[x.source]?" ("+SRC[x.source]+")":"")+"."));
 if(!ME.viewing){const del=el("button","b5 sm","Delete this day");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(k));
