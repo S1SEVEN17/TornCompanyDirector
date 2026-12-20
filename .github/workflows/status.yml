@@ -54,3 +54,7 @@ jobs:
           echo "STATUS snapshot failures:";   q "SELECT datetime(at/1000,'unixepoch') AS at_tct, note FROM run_log WHERE kind = 'snapshot' AND ok = 0 ORDER BY id DESC LIMIT 10"
           echo "STATUS snapshot checks/day:"; q "SELECT date(at/1000,'unixepoch') AS day, COUNT(*) AS checks, SUM(note LIKE 'new file%') AS new_files, SUM(ok = 0) AS failed FROM run_log WHERE kind = 'snapshot' GROUP BY 1 ORDER BY 1 DESC LIMIT 21"
           echo "STATUS daily reads:";         q "SELECT datetime(at/1000,'unixepoch') AS at_tct, ok, note FROM run_log WHERE kind = 'daily' ORDER BY id DESC LIMIT 21"
+          # Dec 20 2026 (user asked whether a company can go up 2 stars in one weekend): every star change between two
+          # consecutive saved days, all company types, by size of the change. Counts only - no names, ids or figures.
+          echo "STATUS star changes day to day:"; q "SELECT b.day AS day, b.rating - a.rating AS change, COUNT(*) AS companies FROM field_day a JOIN field_day b ON b.company_id = a.company_id AND b.type = a.type AND b.day = date(a.day, '+1 day') WHERE b.rating <> a.rating AND b.day >= date('now', '-21 day') GROUP BY b.day, change ORDER BY b.day DESC, change"
+          echo "STATUS days compared:"; q "SELECT b.day AS day, COUNT(*) AS companies_on_both_days FROM field_day a JOIN field_day b ON b.company_id = a.company_id AND b.type = a.type AND b.day = date(a.day, '+1 day') WHERE b.day >= date('now', '-21 day') GROUP BY b.day ORDER BY b.day DESC"
