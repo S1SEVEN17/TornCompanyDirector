@@ -1908,18 +1908,38 @@ main{max-width:1080px}
 /* Overview (Dec 19 2026): figure tiles with up/down markers, grouped breakdown tiles */
 .ovk{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:6px 0 4px}
 .ovt{padding:10px 12px}.ovt .v{font-size:21px;margin-top:2px}.ovt .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
+.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0}.ovt.sm .v{font-size:17px}
 .chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
 .chip{font-size:11.5px;font-weight:600;padding:3px 7px;border-radius:6px;background:#1b1b21;color:#a6a6b0;white-space:nowrap}
 .chip.ok{background:#12301c;color:#4ade80}.chip.bad{background:#3a1616;color:#f87171}
-.bkt{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;align-items:start;margin-top:6px}
+.bkt{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:start;margin:6px 0 8px}
+.grp.wages .wl{column-count:3;column-gap:22px}.grp.wages .wl .en{break-inside:avoid}
 .grp{padding:10px 12px}.grp .gh{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px}
 .grp .gh .k{font-size:12px;font-weight:700;color:#e8e8ea;text-transform:uppercase;letter-spacing:.04em}.grp .gh .v{font-size:16px}
 .grp .en{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:6px 0;border-top:1px solid #222229;font-size:13px}
-.grp .en .n{min-width:0;overflow-wrap:anywhere}.grp .en small{display:block;font-size:11px;color:#a6a6b0}.grp .en>span:last-child{white-space:nowrap;font-weight:600}
+.grp .en .n{min-width:0;overflow-wrap:anywhere}.grp .en small{font-size:11.5px;color:#a6a6b0;margin-left:7px}
+.grp .st3{display:grid;grid-template-columns:repeat(auto-fit,minmax(70px,1fr));gap:6px;margin-top:6px}.grp .st3 .c{background:#17171b;border-radius:7px;padding:6px 8px}.grp .st3 .k{font-size:11px;color:#a6a6b0}.grp .st3 .v{font-size:14px;font-weight:700}.grp .sn{font-size:12px;font-weight:600;margin-top:8px}.grp .en>span:last-child{white-space:nowrap;font-weight:600}
 .grp .en.tot{border-top:1px solid #3a3a44;font-weight:700}.grp .s{font-size:11.5px;color:#a6a6b0;margin-top:6px}
 .grp .bar{height:6px;background:#222229;border-radius:4px;margin-top:8px;overflow:hidden}.grp .bar i{display:block;height:100%;background:#f0a020}
-@media(max-width:900px){.bkt{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:600px){.ovk,.bkt{grid-template-columns:minmax(0,1fr)}.ovt{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px}.ovt .chips{margin-top:0;flex-direction:column;align-items:flex-end;grid-row:1/3;grid-column:2}.ovt .s{grid-column:1}}
+@media(max-width:600px){.ovk.two{grid-template-columns:repeat(2,minmax(0,1fr))}.ovt.sm{display:block}}
+/* Overview day picker + calendar (Dec 19 2026) */
+.dpk{background:#0e0e12;border:1px solid #2a2a31;border-radius:10px;padding:10px 12px;margin:8px 0 4px}
+.dprow{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.dprow .tag{margin-left:4px}
+.b5.arr{min-width:44px;padding:0 12px;font-size:15px}
+.dbtn{display:inline-flex;align-items:center;gap:10px;background:#17171b;color:#f0a020;border:1px solid #3a3a44;font-size:16px;padding:0 14px}.dbtn .dc{color:#a6a6b0;font-size:12px}
+.dpi{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px;font-size:12.5px}.b5.sm{min-height:34px;padding:0 12px;font-size:12.5px}
+.cal{margin-top:10px;max-width:360px;background:#141418;border:1px solid #2a2a31;border-radius:10px;padding:10px}
+.calh{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}.calh .b5.arr{min-height:36px;min-width:40px}
+.calg{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;text-align:center}
+.cw{font-size:11px;color:#a6a6b0;padding:2px 0}
+.cd{min-height:38px;display:flex;align-items:center;justify-content:center;border-radius:7px;font-size:13px;padding:0}
+.cd.no{color:#4a4a52}.cd.blank{visibility:hidden}
+button.cd{border:1px solid transparent;font-weight:600}button.cd.rec{background:#2a1f0c;color:#f0c060}button.cd.imp{background:#202026;color:#c8c8d0}
+button.cd.on{background:#f0a020;color:#141418;border-color:#f0a020}button.cd:hover{border-color:#f0a020}
+.cal .s{font-size:11.5px;color:#a6a6b0;margin-top:8px}
+@media(max-width:600px){.cal{max-width:none}.dbtn{flex:1;justify-content:space-between;font-size:15px}}
+@media(max-width:900px){.bkt{grid-template-columns:repeat(2,minmax(0,1fr))}.grp.wages .wl{column-count:2}}
+@media(max-width:600px){.bkt{grid-template-columns:minmax(0,1fr)}.grp.wages .wl{column-count:1}.ovk{grid-template-columns:minmax(0,1fr)}.ovt{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:8px}.ovt .chips{margin-top:0;flex-direction:column;align-items:flex-end;grid-row:1/3;grid-column:2}.ovt .s{grid-column:1}}
 .cols{display:grid;gap:14px}
 @media(min-width:900px){.cols.c2{grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}.cols.c2r{grid-template-columns:minmax(0,1fr) minmax(0,1.6fr)}}
 .cols h2:first-child{margin-top:0}
@@ -1995,7 +2015,7 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["days","Days"],["stock","Stock"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
+const TABS=[["overview","Overview"],["stock","Stock"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
 let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
@@ -2003,7 +2023,7 @@ let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLO
 const ownCo=()=>SELF&&SELF.me.director&&SELF.me.company?SELF.me.company.id:null;
 function pickCo(){const sh=SELF.shared||[];let want=null;try{want=Number(localStorage.getItem("tcd_view"))||null}catch(e){}
 if(want&&sh.some(x=>x.company_id===want))return want;return ownCo()?null:(sh[0]?sh[0].company_id:null)}
-async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};BKOPEN={};RK=null;STR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
+async function load(){try{CO=null;STK=null;RR=null;AS=null;ASMSG="";VW=null;BK={};RK=null;STR=null;SELF=await api("me");if(!SELF.ok){say(SELF.error||"Could not load.",false);return}CO=pickCo();
 const [a,b]=await Promise.all([CO?api("me"):Promise.resolve(SELF),(CO||ownCo())?api("data"):Promise.resolve({ok:true,days:[],bytes:0,field:{companies:null,days:0}})]);
 if(!a.ok){if(a.not_shared){try{localStorage.removeItem("tcd_view")}catch(e){}return load()}say(a.error||b.error||"Could not load.",false);return}ME=a;DATA=b.ok?b:{days:[],bytes:0,field:{companies:null,days:0}};
 if(CO||ownCo()){let o=await api("overview"),n=0;while(o.ok&&o.more>0&&n<30){o=await api("overview");n++}OV=o.ok?o:null}else OV=null;
@@ -2131,7 +2151,7 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,days:drawDays,stock:drawStock,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,stock:drawStock,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
 function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview"||TAB==="rankings")draw()})}return c}
 if(!RR.ok||!RR.ready||!RR.me){c.append(el("p","dim",RR.error||RR.note||"Your company isn't in the Hub's company list yet."));return c}
@@ -2153,45 +2173,16 @@ const a=el("a","dl","Install from Greasy Fork");a.href="https://greasyfork.org/e
    the total profit." Choices: Days tab + Overview; lines: income, wages (each employee), ads, profit, + stock bought,
    + income split by product. Data: op breakdown (the stored records; no Torn calls), cached per day in BK.
    Profit = income - wages - ad budget (as everywhere on the Hub); stock bought is its own expense line, with
-   "Profit after stock bought" when there is any. Week view: the days of one week summed. */
-let BK={},BKWEEK=null,BKOPEN={};
+   "Profit after stock bought" when there is any.
+   Dec 19 2026: the Days tab (its day table with tap-open breakdowns, the week breakdown, stored size, last import) was
+   removed - user: "Remove Days tab. This can be incorporated into the Overview tab." / "Breakdown is already provided
+   on Overview. Weeks Table can be provided on the Overview tab at the bottom. Popularity and Total Effectiveness can be
+   provided on the overview tab under the daily report. stored-size can be removed and last import." The breakdown is
+   now the Overview's grouped tiles (ovBreakdown) for the day picked there. */
+let BK={};
 async function loadBK(days){const need=days.filter(d=>!BK[d]);if(!need.length)return;need.forEach(d=>{BK[d]={loading:true}});
 try{const r=await api("breakdown",{days:need});if(r.ok)(r.days||[]).forEach(x=>{BK[x.day]=x});need.forEach(d=>{if(BK[d]&&BK[d].loading)BK[d]={missing:true}})}
 catch(e){need.forEach(d=>{BK[d]={missing:true}})}draw()}
-const bkMoney=v=>{const td=el("td","");td.append(el("span","hide-s",v==null?"—":money(v)),el("span","show-s",ms(v)));return td};
-function bkCard(list){const box=el("div","tw"),t=el("table");box.append(t);const L=list.filter(x=>x&&!x.loading&&!x.missing);
-if(!L.length){t.append(el("tr","",""));box.append(el("p","dim",list.some(x=>x&&x.loading)?"Loading…":"No stored record."));return box}
-const sum=f=>{const v=L.map(x=>x[f]).filter(x=>x!=null);return v.length?v.reduce((a,b)=>a+b,0):null},n=L.length;
-const row=(label,v,cls,sub,bold)=>{const ind=label.startsWith("  "),tr=el("tr"),a=el("td","l"+(ind?" ind":""),label.trim());if(sub)a.append(el("span","sub",sub));const b=bkMoney(v);if(cls)b.className=cls;if(bold){a.style.fontWeight="700";b.style.fontWeight="700"}tr.append(a,b);t.append(tr);return tr};
-const head=x=>{const tr=el("tr"),th=el("th","l",x);th.colSpan=2;tr.append(th);t.append(tr)};
-/* income, and the products that made it */
-head("Income");row("Daily income"+(n>1?" ("+n+" days)":""),sum("income"),"amber");
-const P={};L.forEach(x=>(x.products||[]).forEach(p=>{const o=P[p.name]||(P[p.name]={sold:0,worth:0,any:false});if(p.sold!=null)o.sold+=p.sold;if(p.worth!=null){o.worth+=p.worth;o.any=true}}));
-Object.keys(P).forEach(k=>{const o=P[k];row("  "+k,o.any?o.worth:null,"",fmt(o.sold)+" sold")});
-/* expenses */
-head("Expenses");row("Wages",sum("wages"),"bad");
-const W={};L.forEach(x=>(x.staff||[]).forEach(e=>{const k=e.name+"|"+e.position;const o=W[k]||(W[k]={name:e.name,position:e.position,wage:0,days:0});o.wage+=e.wage||0;o.days++}));
-Object.values(W).sort((a,b)=>b.wage-a.wage).forEach(o=>{row("  "+o.name,o.wage,"dim",o.position+(n>1&&o.days<n?" · "+o.days+" of "+n+" days":""))});
-row("Advertising",sum("ads"),"bad");
-const anyBought=L.some(x=>(x.bought||[]).length),bt=sum("boughtTotal");
-if(anyBought){row("Stock bought",bt,"bad",L.some(x=>x.boughtKnown===false)?"some days unknown (no stock record the day before)":null);
-const S={};L.forEach(x=>(x.bought||[]).forEach(b=>{const o=S[b.name]||(S[b.name]={qty:0,total:0,cost:b.cost});if(b.qty!=null)o.qty+=b.qty;if(b.total!=null)o.total+=b.total}));
-Object.keys(S).forEach(k=>row("  "+k,S[k].total,"dim",fmt(S[k].qty)+" × "+money(S[k].cost)))}
-else if(Object.keys(P).length)row("Stock bought",0,"dim","none - this company's stock has no cost");
-/* profit */
-head("Profit");const pr=sum("profit");row("Profit",pr,pr==null?"":pr>=0?"ok":"bad","income − wages − advertising",true);
-if(anyBought&&bt){const pa=pr==null?null:pr-bt;row("Profit after stock bought",pa,pa==null?"":pa>=0?"ok":"bad",null,true)}
-return box}
-function bkWeekCard(){const weeks=[...new Set(OV.days.map(d=>weekEnd(d.day)))].sort().reverse();if(!weeks.length)return el("p","dim","No days yet.");
-if(!BKWEEK||!weeks.includes(BKWEEK))BKWEEK=weeks[0];const box=el("div");
-const sel=el("select");sel.setAttribute("aria-label","Week");weeks.slice(0,60).forEach(wk=>{const o=el("option","",md(addD(wk,-6))+" – "+md(wk));o.value=wk;if(wk===BKWEEK)o.selected=true;sel.append(o)});
-sel.onchange=()=>{BKWEEK=sel.value;draw()};sel.style.cssText="background:#141418;color:#e8e8ea;border:1px solid #3a3a44;border-radius:8px;padding:8px 10px;font:inherit;margin-bottom:10px;max-width:100%";box.append(sel);
-const days=OV.days.filter(d=>weekEnd(d.day)===BKWEEK).map(d=>d.day).sort();loadBK(days);
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Day</th><th>Income</th><th>Wages</th><th class='hide-s'>Ads</th><th class='hide-s'>Stock bought</th><th>Profit</th></tr>";
-const L=days.map(d=>BK[d]);days.forEach((d,i)=>{const x=L[i]||{},tr=el("tr"),a=el("td","l");a.append(el("b","",wd(d)+" "+md(d)));const ok=x&&!x.loading&&!x.missing;
-const c=(v,cls,hide)=>{const td=bkMoney(ok?v:null);if(cls)td.classList.add(cls);if(hide)td.classList.add("hide-s");return td};
-tr.append(a,c(x.income,"amber"),c(x.wages),c(x.ads,null,true),c(x.boughtTotal,null,true),c(x.profit,ok&&x.profit>=0?"ok":"bad"));t.append(tr)});w.append(t);box.append(w);
-box.append(el("h2","","Week total"),bkCard(L));return box}
 /* star thresholds per Sunday report (op stars, the last 5 weeks): lowest and highest weekly income at each star level */
 let STR=null,STRLOAD=false;
 function starTable(){const box=el("div");if(!STR){box.append(el("p","dim","Loading…"));if(!STRLOAD){STRLOAD=true;api("stars",{weeks:5}).then(r=>{STR=r;STRLOAD=false;if(TAB==="rankings")draw()})}return box}
@@ -2288,8 +2279,8 @@ cols.append(L,Rt);app.append(cols)}
 const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
 function ovDay(k){const s=OV.days.find(x=>x.day===k);if(!s||s.income==null)return null;const b=BK[k],known=b&&!b.loading&&!b.missing;
 const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s.ads||0)+(bought||0);
-return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
-function ovWeek(w){const end=addD(OV.days[0].day,-7*w),ks=[];for(let i=6;i>=0;i--)ks.push(addD(end,-i));
+return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,pop:s.pop,totEff:s.totEff,avgEff:s.avgEff,staff:s.staff,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
+function ovWeek(w){const end=addD(selDay(),-7*w),ks=[];for(let i=6;i>=0;i--)ks.push(addD(end,-i));
 const ds=ks.map(ovDay),miss=ks.filter((k,i)=>!ds[i]),e=ds[6],all=!miss.length&&ds.every(x=>x.exp!=null);
 const exp=all?ds.reduce((t,x)=>t+x.exp,0):null,inc=e&&e.weekly!=null?e.weekly:null;
 return {end,start:ks[0],income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss,loading:ds.some(x=>x&&x.loading)}}
@@ -2300,68 +2291,99 @@ if(up||dn)c.classList.add(up===goodUp?"ok":"bad");c.title=lbl+": "+money(prev);r
 function ovTile(k,v,cls,chips,sub){const t=el("div","tile ovt"),a=el("div","ovh");a.append(el("div","k",k),el("div","v"+(v!=null&&cls?" "+cls:""),v==null?"—":money(v)));t.append(a);
 const c=el("div","chips");(chips||[]).forEach(x=>c.append(x));t.append(c);if(sub)t.append(el("div","s",sub));return t}
 const missTxt=m=>"No record for "+m.map(md).join(", ");
-function ovTiles(){const D=OV.days[0].day,d0=ovDay(D)||{},d1=ovDay(addD(D,-1)),d7=ovDay(addD(D,-7)),y="vs "+wd(addD(D,-1)),lw="vs last "+wd(D),box=el("div");
+function ovTiles(){const D=selDay(),late=D===OV.days[0].day,d0=ovDay(D)||{},d1=ovDay(addD(D,-1)),d7=ovDay(addD(D,-7)),y="vs "+wd(addD(D,-1)),lw="vs last "+wd(D),box=el("div");
 const g1=el("div","ovk");
 g1.append(ovTile("Daily income",d0.income,"amber",[chip(y,d0.income,d1&&d1.income,true),chip(lw,d0.income,d7&&d7.income,true)],d0.customers!=null?fmt(d0.customers)+(d0.customers===1?" customer":" customers"):""),
 ovTile("Daily expenses",d0.exp,"bad",[chip(y,d0.exp,d1&&d1.exp,false),chip(lw,d0.exp,d7&&d7.exp,false)],d0.loading?"Loading…":"wages "+ms(d0.wages)+" · ads "+ms(d0.ads)+(d0.bought?" · stock "+ms(d0.bought):"")),
 ovTile("Net daily income",d0.net,d0.net>=0?"ok":"bad",[chip(y,d0.net,d1&&d1.net,true),chip(lw,d0.net,d7&&d7.net,true)],"income − expenses"));
+/* Dec 19 2026 ("Popularity and Total Effectiveness ... under the daily report"): Torn's figures on the picked day's record */
+const g1b=el("div","ovk two"),num1=(k,v,sub)=>{const t=el("div","tile ovt sm");t.append(el("div","k",k),el("div","v",v==null?"—":fmt(v)));if(sub)t.append(el("div","s",sub));return t};
+g1b.append(num1("Popularity",d0.pop,"Torn's figure on the report"),num1("Total effectiveness",d0.totEff,d0.avgEff!=null?"all employees added up · average "+d0.avgEff+(d0.staff!=null?" across "+d0.staff:""):"all employees added up"));
 const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
 const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
 const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?missTxt(w0.miss)+" - can't be totalled":"";
 g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
 ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days added up"),
 ovTile("Net weekly income",w0.net,w0.net>=0?"ok":"bad",ch("net",true),why||"weekly income − weekly expenses"));
-const h1=el("h2","","Today ");h1.append(el("span","dim",wd(D)+" "+md(D)+" report"));
-const h2=el("h2","","This week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)));
-box.append(h1,g1,h2,g2);return box}
-/* the latest day's breakdown as grouped tiles. group(title, total text, colour, [[label, value, small note, colour]], note) */
+const h1=el("h2","",late?"Today ":"Day ");h1.append(el("span","dim",wd(D)+" "+md(D)+" report"));
+const h2=el("h2","",late?"This week ":"Week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)));
+box.append(h1,g1,g1b,h2,g2);return box}
+/* the picked day's breakdown as grouped tiles. group(title, total text, colour, [[label, value, small note, colour]], note)
+   Dec 19 2026 clean-up (user: "Clean up the Income and Profit section, there's a lot of unused dead space."): notes sit
+   on the entry's own line (not under it), the stock figures are one row of three, the net income tile's total is its
+   header (no repeated total line). Layout (user: "There can be up to 30 employees in some companies, will this hold
+   up?" - a wages column beside the others left big gaps): sales, stock, running costs and net income in one row (4
+   desktop / 2 tablet / 1 phone), then wages full width with its employee list in columns (3 desktop / 2 tablet / 1
+   phone), so 6 or 30 employees both fill the width without gaps. */
 function ovGroup(title,total,cls,rows,note){const t=el("div","tile grp"),h=el("div","gh");h.append(el("span","k",title),el("span","v"+(cls?" "+cls:""),total));t.append(h);
-rows.forEach(r=>{const e=el("div","en"+(r[4]?" tot":"")),a=el("span","n",r[0]);if(r[2])a.append(el("small","",r[2]));e.append(a,el("span",r[3]||"",r[1]));t.append(e)});
+rows.forEach(r=>{const e=el("div","en"),a=el("span","n",r[0]);if(r[2])a.append(el("small","",r[2]));e.append(a,el("span",r[3]||"",r[1]));t.append(e)});
 if(note)t.append(el("div","s",note));return t}
-function ovBreakdown(k){const b=BK[k],box=el("div","bkt");if(!b||b.loading){box.append(el("p","dim","Loading…"));return box}if(b.missing){box.append(el("p","dim","No stored record."));return box}
+function ovBreakdown(k){const b=BK[k],box=el("div"),top=el("div","bkt"),ca=top,cc=top;if(!b||b.loading){box.append(el("p","dim","Loading…"));return box}if(b.missing){box.append(el("p","dim","No stored record."));return box}
 const s=OV.days.find(x=>x.day===k)||{},P=b.products||[];
 /* sales: each product's amount sold and what it brought in (Torn's sold worth) */
 const sales=P.map(p=>[p.name,p.worth==null?"—":money(p.worth),qty(p.sold,p.unit||"")+" sold"]);if(s.customers!=null)sales.push(["Customers",fmt(s.customers)]);
-box.append(ovGroup("Sales",money(b.income),"amber",sales,P.length?null:"No products on this record."));
-/* stock: made / received, sold, left in stock (storage used), on order */
-if(P.length){const st=[];P.forEach(p=>{const u=p.unit||"",nm=P.length>1?p.name+" · ":"";st.push([nm+(p.bought?"Received":"Made"),qty(p.made,u),p.made==null?"needs the day before's record":""],[nm+"Sold",qty(p.sold,u)],[nm+"In stock",qty(p.in,u)]);if(p.bought||p.ord)st.push([nm+"On order",qty(p.ord,u)])});
-const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",st);
-if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);g.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}box.append(g)}
-/* net income: the day's sum */
-const net=b.boughtTotal==null?null:b.income-(b.wages||0)-(b.ads||0)-b.boughtTotal,nr=[["Income",money(b.income),"","amber"],["Wages","−"+money(b.wages),"","bad"],["Advertising","−"+money(b.ads),"","bad"]];
-if(P.some(p=>p.bought))nr.push(["Stock bought",b.boughtTotal==null?"unknown":"−"+money(b.boughtTotal),"","bad"]);nr.push(["Net income",money(net),"",net==null?"":net>=0?"ok":"bad",true]);
-box.append(ovGroup("Net income",money(net),net==null?"":net>=0?"ok":"bad",nr,b.boughtTotal==null?"Stock bought isn't known (no stock record the day before), so this can't be totalled.":null));
-/* wages: each employee's wage on that day's record */
-box.append(ovGroup("Wages",money(b.wages),"bad",(b.staff||[]).map(e=>[e.name,money(e.wage),e.position]),(b.staff||[]).length+" employees"));
+ca.append(ovGroup("Sales",money(b.income),"amber",sales,P.length?null:"No products on this record."));
+/* stock: made / received, sold, left in stock as one row of three per product (on order too when the stock is
+   bought), then the storage bar */
+if(P.length){const inAll=P.reduce((t,p)=>t+(p.in||0),0),g=ovGroup("Stock",P.length===1?qty(P[0].in,P[0].unit||"")+" left":fmt(inAll)+" left","",[]);
+P.forEach(p=>{const u=p.unit||"";if(P.length>1)g.append(el("div","sn",p.name));const r=el("div","st3");
+const cell=(k2,v,tip)=>{const c=el("div","c");c.append(el("div","k",k2),el("div","v",v));if(tip)c.title=tip;r.append(c)};
+cell(p.bought?"Received":"Made",qty(p.made,u),p.made==null?"Needs the day before's record":"");cell("Sold",qty(p.sold,u));cell("In stock",qty(p.in,u));if(p.bought||p.ord)cell("On order",qty(p.ord,u));g.append(r)});
+if(b.space){const pc=Math.min(100,Math.round(inAll/b.space*100)),bar=el("div","bar"),i=el("i");i.style.width=pc+"%";if(pc>=90)i.style.background="#f87171";bar.append(i);g.append(bar,el("div","s","Storage "+pc+"% full · "+fmt(inAll)+" of "+fmt(b.space)))}ca.append(g)}
+/* wages: each employee's wage on that day's record (position beside the name) */
+const wg=ovGroup("Wages",money(b.wages),"bad",[],null),wl=el("div","wl");(b.staff||[]).forEach(e=>{const r=el("div","en"),a=el("span","n",e.name);a.append(el("small","",e.position));r.append(a,el("span","",money(e.wage)));wl.append(r)});
+wg.append(wl,el("div","s",(b.staff||[]).length+" employees · highest wage first"));wg.classList.add("wages");
 /* running costs: advertising and stock bought */
 const rc=[["Advertising",money(b.ads),"daily budget"]];if(P.some(p=>p.bought)){(b.bought||[]).forEach(x=>rc.push([x.name,x.total==null?"unknown":money(x.total),x.qty==null?"no record the day before":fmt(x.qty)+" × "+money(x.cost)]))}
-else rc.push(["Stock bought","none","the stock has no buy cost","dim"]);
-box.append(ovGroup("Running costs",money((b.ads||0)+(b.boughtTotal||0)),"bad",rc));return box}
+else rc.push(["Stock bought","none","no buy cost","dim"]);
+cc.append(ovGroup("Running costs",money((b.ads||0)+(b.boughtTotal||0)),"bad",rc));
+/* net income: the day's sum (the header is the total) */
+const net=b.boughtTotal==null?null:b.income-(b.wages||0)-(b.ads||0)-b.boughtTotal,nr=[["Income",money(b.income),"","amber"],["Wages","−"+money(b.wages),"","bad"],["Advertising","−"+money(b.ads),"","bad"]];
+if(P.some(p=>p.bought))nr.push(["Stock bought",b.boughtTotal==null?"unknown":"−"+money(b.boughtTotal),"","bad"]);
+cc.append(ovGroup("Net income",money(net),net==null?"":net>=0?"ok":"bad",nr,b.boughtTotal==null?"Stock bought isn't known (no stock record the day before), so this can't be totalled.":null));box.append(top,wg);return box}
+/* DAY PICKER (Dec 19 2026 - user: "Remove Days tab. This can be incorporated into the Overview tab. On the Overview
+   tab, add an option to select recorded daily entries. Use a calendar style selection, or arrows next to the selected
+   date."). ◀ ▶ step through the recorded days only (a day the Hub has no record of is skipped); tapping the date opens
+   a month calendar where only recorded days can be picked (collected = amber, imported = grey). Everything on the
+   Overview (the day and week tiles, their markers and the breakdown) follows the picked day. The picked day's line
+   says when / how it was recorded, and a director can delete that day's record there (was on the Days tab). */
+let OVSEL=null,CALO=false,CALM=null;
+function selDay(){return OVSEL&&OV.days.some(x=>x.day===OVSEL)?OVSEL:OV.days[0].day}
+function pickDay(k){OVSEL=k===OV.days[0].day?null:k;CALO=false;CALM=null;draw()}
+const monthOf=k=>new Date(k.slice(0,7)+"-01T12:00:00Z").toLocaleDateString("en-US",{month:"long",year:"numeric",timeZone:"UTC"});
+const addM=(m,n)=>{const d=new Date(m+"-01T12:00:00Z");d.setUTCMonth(d.getUTCMonth()+n);return d.toISOString().slice(0,7)};
+function dayPicker(){const k=selDay(),i=OV.days.findIndex(x=>x.day===k),x=OV.days[i],box=el("div","dpk"),row=el("div","dprow");
+const older=OV.days[i+1],newer=OV.days[i-1];
+const prev=el("button","b5 arr","◀");prev.type="button";prev.setAttribute("aria-label","Previous recorded day");prev.disabled=!older;if(older){prev.title=D(older.day);prev.onclick=()=>pickDay(older.day)}
+const next=el("button","b5 arr","▶");next.type="button";next.setAttribute("aria-label","Next recorded day");next.disabled=!newer;if(newer){next.title=D(newer.day);next.onclick=()=>pickDay(newer.day)}
+const db=el("button","dbtn");db.type="button";db.setAttribute("aria-expanded",CALO?"true":"false");db.setAttribute("aria-label","Pick a recorded day");
+db.append(el("span","dd",wd(k)+" "+md(k)+", "+k.slice(0,4)),el("span","dc",CALO?"▴":"▾"));db.onclick=()=>{CALO=!CALO;CALM=null;draw()};
+row.append(prev,db,next);if(i===0)row.append(el("span","tag ok","Latest"));if(x.source==="import")row.append(el("span","tag","Imported"));box.append(row);
+if(CALO)box.append(calendar());
+const info=el("div","dpi");info.append(el("span","dim",x.source==="import"?"Recorded by the Company Console and imported to the Hub.":"Torn's daily report, read by the Hub at "+T(x.captured)+(x.source&&SRC[x.source]?" ("+SRC[x.source]+")":"")+"."));
+if(!ME.viewing){const del=el("button","b5 sm","Delete this day");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(k));
+del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(k)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:k});if(r.ok){say("Deleted "+D(k)+".",true);OVSEL=older?older.day:null;load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};info.append(del)}
+box.append(info);return box}
+function calendar(){const rec={};OV.days.forEach(x=>{rec[x.day]=x});const k=selDay(),first=OV.days[OV.days.length-1].day,last=OV.days[0].day;if(!CALM)CALM=k.slice(0,7);
+const c=el("div","cal"),h=el("div","calh");
+const pm=el("button","b5 arr","‹");pm.type="button";pm.setAttribute("aria-label","Previous month");pm.disabled=CALM<=first.slice(0,7);pm.onclick=()=>{CALM=addM(CALM,-1);draw()};
+const nm=el("button","b5 arr","›");nm.type="button";nm.setAttribute("aria-label","Next month");nm.disabled=CALM>=last.slice(0,7);nm.onclick=()=>{CALM=addM(CALM,1);draw()};
+h.append(pm,el("b","",monthOf(CALM)),nm);c.append(h);
+const g=el("div","calg");["Mo","Tu","We","Th","Fr","Sa","Su"].forEach(w=>g.append(el("span","cw",w)));
+const d1=CALM+"-01",lead=(new Date(d1+"T12:00:00Z").getUTCDay()+6)%7;for(let j=0;j<lead;j++)g.append(el("span","cd blank",""));
+for(let d=d1;d.slice(0,7)===CALM;d=addD(d,1)){const r=rec[d],n=String(Number(d.slice(8)));
+if(!r){const sp=el("span","cd no",n);sp.title=D(d)+" - no record";g.append(sp);continue}
+const b=el("button","cd "+(r.source==="import"?"imp":"rec")+(d===k?" on":""),n);b.type="button";b.title=D(d)+" · income "+money(r.income);b.setAttribute("aria-label",D(d));b.onclick=()=>pickDay(d);g.append(b)}
+c.append(g);const imp=OV.days.filter(x=>x.source==="import").length;
+c.append(el("div","s",OV.days.length+" days recorded ("+md(first)+", "+first.slice(0,4)+" – "+md(last)+")"+(imp?" · "+imp+" imported from the Company Console (grey)":"")+". Days without a record can't be picked."));return c}
+document.addEventListener("keydown",e=>{if(e.key==="Escape"&&CALO){CALO=false;draw()}});
+document.addEventListener("click",e=>{if(CALO&&e.target&&e.target.closest&&!e.target.closest(".dpk")){CALO=false;draw()}});
 function drawOverview(){app.append(scriptStrip());if(!OV.days.length){app.append(el("p","dim","No days yet."));return}
-const D=OV.days[0].day,need=[];for(let i=0;i<7*OVW+1;i++)need.push(addD(D,-i));loadBK(need.slice(0,31).filter(k=>OV.days.some(x=>x.day===k)));
-const s=el("div","strip");s.append(el("span","tag am",wd(D)+" "+md(D)),el("span","dim","Figures from Torn's daily report, read by the Hub at "+T(OV.days[0].captured)+(OV.days[0].source==="import"?" (imported)":"")+"."));app.append(s);
-app.append(ovTiles());const h=el("h2","","Income and profit ");h.append(el("span","dim",wd(D)+" "+md(D)));app.append(h,ovBreakdown(D))}
-function drawDays(){const d=DATA,bytes={};(d.days||[]).forEach(x=>{bytes[x.day]=x.bytes});const days=OV.days,imp=days.filter(x=>x.source==="import").length;
-const tg=el("div","grid g4");tg.append(tile("Days recorded",String(days.length),"amber",imp?(days.length-imp)+" collected · "+imp+" imported":"collected by the Hub"),tile("Stored size",size(d.bytes)),
-tile("First day",days.length?md(days[days.length-1].day):"—","",days.length?days[days.length-1].day.slice(0,4):""),tile("Latest day",days.length?md(days[0].day):"—","",days.length?days[0].day.slice(0,4):""));app.append(tg);
-if(ME.me.last_import&&!ME.viewing)app.append(el("p","dim","Last import: "+DT(ME.me.last_import.at)+", "+T(ME.me.last_import.at)+" · "+ME.me.last_import.added+" day"+(ME.me.last_import.added===1?"":"s")+" added, "+ME.me.last_import.skipped+" skipped (already on the Hub)."));
-app.append(el("h2","","Breakdown by week"),bkWeekCard());
-app.append(el("h2","","Weeks"),weeksTable(1000));
-app.append(el("h2","","Every day"));app.append(el("p","s","Tap a day to see its income and expenses."));
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Day</th><th>Income</th><th>Profit</th><th class='hide-s'>Customers</th><th class='hide-s'>Pop</th><th class='hide-s'>Avg eff</th><th class='hide-s'>Recorded</th><th></th></tr>";
-(showAll?days:days.slice(0,31)).forEach(x=>{const tr=el("tr"),a=el("td"),b=el("b","",(BKOPEN[x.day]?"▾ ":"▸ ")+wd(x.day)+" "+md(x.day));a.append(b);if(x.source==="import")a.append(el("span","tag","Imported"));
-/* Dec 18 2026: tap the day to open its breakdown under it */
-a.style.cursor="pointer";a.setAttribute("role","button");a.tabIndex=0;a.setAttribute("aria-expanded",BKOPEN[x.day]?"true":"false");
-a.onclick=()=>{BKOPEN[x.day]=!BKOPEN[x.day];if(BKOPEN[x.day])loadBK([x.day]);draw()};a.onkeydown=ev=>{if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();a.onclick()}};
-const two=(cls,v)=>{const td=el("td",cls);td.append(el("span","hide-s",money(v)),el("span","show-s",ms(v)));return td};
-tr.append(a,two("amber",x.income),two(x.profit>=0?"ok":"bad",x.profit),el("td","hide-s",fmt(x.customers)),el("td","hide-s",x.pop==null?"—":String(x.pop)),el("td","hide-s",x.avgEff==null?"—":String(x.avgEff)),
-el("td","hide-s dim",x.source==="import"?"Company Console":T(x.captured)+(x.source&&SRC[x.source]?" · "+SRC[x.source]:"")+(bytes[x.day]?" · "+size(bytes[x.day]):"")));
-const dc=el("td");if(ME.viewing){tr.append(dc);t.append(tr);if(BKOPEN[x.day]){const er=el("tr"),ec=el("td");ec.colSpan=8;ec.style.cssText="padding:6px 0 12px;background:#141418";ec.append(bkCard([BK[x.day]]));er.append(ec);t.append(er)}return}const del=el("button","b5","✕");del.type="button";del.setAttribute("aria-label","Delete the record for "+D(x.day));del.title="Delete this day";
-del.onclick=async()=>{if(!confirm("Delete the stored record for "+D(x.day)+"? This cannot be undone."))return;del.disabled=true;const r=await api("delete_day",{day:x.day});if(r.ok){say("Deleted "+D(x.day)+".",true);load()}else{say(r.error||"Could not delete.",false);del.disabled=false}};
-dc.append(del);tr.append(dc);t.append(tr);
-if(BKOPEN[x.day]){const er=el("tr"),ec=el("td");ec.colSpan=8;ec.style.cssText="padding:6px 0 12px;background:#141418";ec.append(bkCard([BK[x.day]]));er.append(ec);t.append(er)}});w.append(t);app.append(w);
-if(days.length>31){const mb=el("button","b5 full",showAll?"Show the newest 31 days":"Show all "+days.length+" days");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{showAll=!showAll;draw()};app.append(mb)}
-const what=el("p","dim","Each collected day holds Torn's report: rating, income and customers; funds, popularity, efficiency, environment and advertising; every employee's position, working stats, effectiveness and wage; stock and sales. Imported days hold what the Company Console recorded.");what.style.marginTop="10px";app.append(what)}
+const D=selDay(),need=[];for(let i=0;i<7*OVW+1;i++)need.push(addD(D,-i));loadBK(need.slice(0,31).filter(k=>OV.days.some(x=>x.day===k)));
+app.append(dayPicker());
+app.append(ovTiles());const h=el("h2","","Income and profit ");h.append(el("span","dim",wd(D)+" "+md(D)));app.append(h,ovBreakdown(D));
+/* Dec 19 2026 ("Weeks Table can be provided on the Overview tab at the bottom."): every recorded week, as on the old Days tab */
+const hw=el("h2","","Weeks ");hw.append(el("span","dim","Monday – Sunday, newest first"));app.append(hw,weeksTable(1000))}
 /* ===== EMPLOYEE ASSIGNMENT (Dec 17 2026) - user: "Add the Employee Assignment features from the script to the HUB."
    The script's Roster tab > Suggested roster, ported to the Employees tab. The user's choices (Dec 17 2026):
    - placement: inside Employees, with a Current roster / Suggested roster switch (remembered: localStorage tcd_emp_view)

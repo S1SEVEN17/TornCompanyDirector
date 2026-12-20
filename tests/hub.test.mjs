@@ -616,7 +616,10 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
     const b1 = (await post("/api", {s: s9, op: "breakdown", days: ["2030-01-01"]})).days[0];
     ok(b1.products[0].made === null && b1.boughtTotal === null, "breakdown: no day before stored -> received and stock bought unknown (never estimated)");
     env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900 AND day LIKE '2030-%'").run(); }
-  ok(homeT.includes("function bkCard(") && homeT.includes("Breakdown by week") && homeT.includes("Profit after stock bought"), "page: breakdown on Overview and Days");
+  // Dec 19 2026: the Days tab is gone; its day picking, delete, Weeks table, popularity and total effectiveness are on the Overview
+  ok(!homeT.includes('["days","Days"]') && !homeT.includes("function drawDays(") && !homeT.includes("function bkCard(") && !homeT.includes("Stored size")
+    && homeT.includes("function dayPicker(") && homeT.includes("function calendar(") && homeT.includes("Delete this day") && homeT.includes('"Weeks "')
+    && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"'), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
   ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
     && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
   ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
