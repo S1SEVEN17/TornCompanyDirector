@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.11.1
+// @version      0.12.0
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance and history, from the Hub's daily records (read from 18:05 TCT). For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -41,6 +41,9 @@
  *     prevent users spamming cached API requests." -> Refresh Hub, 2-minute cooldown ("2 minutes is fine").
  *   - "Update HUB" (was "Pull Data") asks the Hub to read Torn now (the Hub allows it once a minute since Dec 19 2026;
  *     it was once per 10 minutes - 0.11.1 only changes this wording, the limit itself is the Hub's).
+ *   - 0.12.0 (Dec 22 2026): the work-stat equation counts the director's HR Management (BUS2110) 20% bonus once the
+ *     Hub has verified it from Torn (ws_bonus in op latest), and the Employees tab shows the Hub's daily efficiency
+ *     check (estimate vs Torn's own working-stats score). See effPerStat / effCheckBlock.
  *   - 0.7.0 (user, Dec 7 2026): the Hub reads from 18:05 TCT every 5 minutes until Torn has processed the day (by
  *     19:00, else a warning + Update HUB), then employees + trains every 15 minutes until 0 trains. The script asks
  *     the Hub only when a new record is due (hubAskDue) and reads trains / stats from Torn's Employees tab
@@ -224,7 +227,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.11.1';
+        return '0.12.0';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -573,11 +576,13 @@
         if (!c || c.v !== CACHE_SCHEMA || !usablePayload(c.payload)) return null;
         return c;
     }
-    function writeCache(payload, captured, day, staffAt) { store.set('cache', { v: CACHE_SCHEMA, at: captured, day, payload, staffAt: staffAt || null }); }
+    // 0.12.0: + the HR Management multiplier (ws_bonus) and the last efficiency check (eff_check) from the Hub
+    function writeCache(payload, captured, day, staffAt, wsBonus, effCheck) { store.set('cache', { v: CACHE_SCHEMA, at: captured, day, payload, staffAt: staffAt || null, wsBonus: wsBonus || null, effCheck: effCheck || null }); }
     // state.fetchedAt = when the HUB captured the snapshot on screen (not when this device asked for it).
     // state.cachedWhy = set when the last Hub request failed and the panel is showing the device's saved copy.
     // state.signinMsg = the Hub's reason when it signed this device out.
-    let state = { data: null, fetchedAt: 0, day: null, loading: false, error: null, cachedWhy: null, signinMsg: '' };
+    // state.wsBonus / state.effCheck (0.12.0) = the Hub's HR Management multiplier and its last efficiency check.
+    let state = { data: null, fetchedAt: 0, day: null, loading: false, error: null, cachedWhy: null, signinMsg: '', wsBonus: null, effCheck: null };
 
     // Hub record -> the payload every tab reads. The Hub stores Torn's own v1 answer for
     // company/?selections=profile,detailed,employees,stock plus v2 applications and news; this is the same mapping
@@ -762,6 +767,7 @@
         // Show the saved copy instantly on every page load so the panel never starts empty.
         if (cached && !state.data) {
             state.fetchedAt = cached.at; state.day = cached.day || null; state.staffAt = cached.staffAt || null; state.error = null;
+            state.wsBonus = cached.wsBonus || null; state.effCheck = cached.effCheck || null;   // 0.12.0
             showRecord(cached.payload);
             render();
         }
@@ -800,8 +806,9 @@
             const payload = lt.data ? payloadFromHub(mergeHubStaff(lt.data, lt.staff)) : null;
             if (payload && usablePayload(payload)) {
                 state.fetchedAt = lt.captured; state.day = lt.day; state.staffAt = lt.staff_at || null;
+                state.wsBonus = lt.ws_bonus || null; state.effCheck = lt.eff_check || null;   // 0.12.0 (before showRecord: the tabs use the multiplier)
                 showRecord(payload);
-                writeCache(payload, lt.captured, lt.day, lt.staff_at);
+                writeCache(payload, lt.captured, lt.day, lt.staff_at, lt.ws_bonus, lt.eff_check);
                 state.error = null;
             } else if (!state.data) {
                 state.error = 'NO_DAY';
@@ -1338,10 +1345,29 @@
     // efficiency value — and therefore every sum of them — is a whole number.
     // Nothing in the script may use an unrounded variant: doing so cancels the
     // fractions the equation is meant to discard and produces different totals.
+    //
+    // 0.12.0 (Dec 22 2026) — HR MANAGEMENT BONUS. User: "A, with C running as a
+    // backup check occasionally. The education for BUS2110 can be checked in the
+    // API, correct? If yes, do that. Once it's verified, it's always true."
+    // Torn's wiki: BUS2110 Human Resource Management — "Gain a 20% passive bonus
+    // to employee working stats in your company". The Hub's check of every stored
+    // record (318 readings) matched Torn's own working-stats score with each stat
+    // x1.2 inside this same equation (FLOOR per stat) and never without it. The
+    // Hub verifies BUS2110 from the director's completed courses (once verified it
+    // is never asked again) and sends the multiplier with every 'latest' answer
+    // (ws_bonus.m: 1.2 verified, else 1). The equation itself is unchanged: each
+    // stat is multiplied by wsBonusM() before it goes in, everywhere effPerStat is
+    // used (roster, Suggested roster, training planner, advisor, hiring).
+    function wsBonusM() {
+        const b = state.wsBonus;
+        const m = b && Number(b.m);
+        return m > 0 ? m : 1;
+    }
     function effPerStat(stat, req) {
         if (!req || req <= 0 || !stat || stat <= 0) return 0;
-        const ratio = stat / req;
-        return Math.floor(Math.min(45, (45 / req) * stat) + Math.max(0, 5 * (Math.log(ratio) / Math.log(2))));
+        const s = stat * wsBonusM();
+        const ratio = s / req;
+        return Math.floor(Math.min(45, (45 / req) * s) + Math.max(0, 5 * (Math.log(ratio) / Math.log(2))));
     }
 
     function reqStatsFor(position) {
@@ -3196,6 +3222,33 @@
         renderCurrentRoster(body, tabs); wireViews();
     }
 
+    // 0.12.0 — EFFICIENCY CHECK (C, "running as a backup check occasionally"): after
+    // every daily read the Hub compares the equation's working-stats estimate (with
+    // the HR Management bonus when verified) with Torn's own score per employee. No
+    // Torn calls: it uses the record just stored. Shown here as read from the Hub.
+    function effCheckBlock() {
+        const C = state.effCheck, B = state.wsBonus || {};
+        const tag = B.verified ? '<span class="tcd-tag" style="background:#16301f;color:#6ee7a0 !important;">HR Management ✓ +20% work stats</span>'
+                               : '<span class="tcd-tag" style="background:#33270f;color:#f0a020 !important;">HR Management not verified</span>';
+        let inner;
+        if (!C) inner = '<div class="tcd-note">Runs after the next daily read: the Hub compares its working-stats estimate for each employee with Torn\'s own score.</div>';
+        else {
+            const all = C.compared && C.match === C.compared;
+            const diffs = (C.diffs || []).map(x => {
+                const d = x.est - x.torn;
+                return `<div class="tcd-note" style="margin:2px 0 0;">${escapeHTML(x.name)} <span style="color:#9a9aa3;">(${escapeHTML(x.position)})</span> — estimate ${x.est}, Torn ${x.torn} <b style="color:#f0a020;">${d > 0 ? '+' : ''}${d}</b></div>`;
+            }).join('');
+            const n = [];
+            if (C.moved) n.push(C.moved + ' changed role since the day before (not compared)');
+            if (C.unknown) n.push(C.unknown + ' in a role with no stat requirement');
+            if (!B.verified) n.push(B.err ? 'BUS2110 couldn\'t be checked: ' + escapeHTML(B.err) : 'BUS2110 isn\'t on the director\'s completed courses, so no bonus is counted');
+            inner = `<div style="font-weight:700;color:${all ? '#6ee7a0' : '#f0a020'} !important;font-size:12px;">${all ? '✓ ' : ''}${C.match} of ${C.compared} employees match Torn's working-stats score${C.day ? ' (' + escapeHTML(histDM(C.day)) + ')' : ''}</div>`
+                  + diffs + (n.length ? `<div class="tcd-note" style="margin-top:4px;">${n.join(' · ')}.</div>` : '');
+        }
+        return `<div style="border-top:1px solid #2a2a31;margin-top:8px;padding-top:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;"><b style="color:#e8e8ea;font-size:12px;">Efficiency check</b>${tag}</div>${inner}</div>`;
+    }
+
     function renderCurrentRoster(body, tabs) {
         const emps = empList();
         emps.forEach(e => {
@@ -3309,6 +3362,7 @@
                 <td class="num" style="font-weight:700;color:${tInact<0?'#f87171':'#e8e8ea'} !important;">${fmt(tInact)}</td>
                 <td></td>
             </tr></tfoot></table></div>`}
+            ${effCheckBlock()}
             <div style="border-top:1px solid #2a2a31;margin-top:2px;padding-top:8px;">
                 <div class="tcd-note"><b>WS</b>=working stats · <b>Mgmt</b>=management · <b>Inact</b>=inactivity debuff. The <b>Totals</b> row sums each column, and <b>Debuff cost</b> shows what average effectiveness would be without addiction and inactivity. Breakdown is Torn's own data.${ui.narrow ? '' : ' Click any header to sort.'}</div>
             </div>`;

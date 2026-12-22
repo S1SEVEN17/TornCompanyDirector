@@ -45,7 +45,7 @@ let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce
 // Dec 19 2026: Rankings band reads - companies Torn has "processed" today show a changed daily income in the search
 const bandDone = new Set();
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
-let stale = false, trainsLeft = 9, mockRating = 7;   // mockRating (Dec 20 2026): the star rating /company/ answers
+let stale = false, trainsLeft = 9, mockRating = 7, mockWs = 92, hrmDone = new Set([974757]);   // mockWs (Dec 22 2026): Torn's working-stats score for "Wren"   // mockRating (Dec 20 2026): the star rating /company/ answers
 // Dec 18 2026: the employee value watch's v2 company/employees (director view: stats, effectiveness breakdown, wage, value)
 let vwSecretary = false;
 const vwEmps = [
@@ -64,6 +64,10 @@ globalThis.fetch = async url => {
   if (um) return um[1] === "404" ? J({error: {code: 6, error: "Incorrect ID"}}) : J({player_id: Number(um[1]), name: "P" + um[1], level: 12, age: 300, last_action: {timestamp: 1, status: "Offline"}, job: {job: "None"}, status: {state: "Okay"}, secret: "not passed on"});
   if (u.pathname === "/v2/company/applications") return J({applications: [{user: {id: 9, name: "Applicant"}, status: "active"}]});
   if (u.pathname === "/v2/company/news") return J({news: [{id: "n1", text: "Saturday report: We had a total of 73 customers and made a gross income of $78,300,000.", timestamp: 1}]});
+  // Dec 22 2026: HR Management (BUS2110) - Torn's course list and each player's completed courses (only the director 974757 has it)
+  if (u.pathname === "/v2/torn/education") return J({education: [{id: 1, name: "Biology", courses: [{id: 2, code: "BIO1100", name: "Intro"}]},
+    {id: 3, name: "Business Management", courses: [{id: 11, code: "BUS1100", name: "Introduction to Business"}, {id: 23, code: "BUS2110", name: "Human Resource Management"}]}]});
+  if (u.pathname === "/v2/user/education") return J({education: {complete: hrmDone.has(who.pid) ? [2, 11, 23] : [2, 11], current: null}});
   if (u.pathname === "/v2/torn/companies") return J({companies: [{id: 37, name: "Private Security Firm", positions: [{name: "Guard", working_stats: {required: {manual_labor: 1000, intelligence: 0, endurance: 2000}}}]}]});
   const cm = /^\/v2\/company\/(\d+)\/employees$/.exec(u.pathname);
   if (cm) return J({employees: [{id: 1, position: {name: "Guard"}}, {id: 2, position: {name: "Guard"}}, {id: 3, position: {name: "Trainer"}}]});
@@ -75,7 +79,9 @@ globalThis.fetch = async url => {
     const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5) - (stale ? 1 : 0), v = (dn % 100) * 1000;
     return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: mockRating, weekly_income: 512000000 + v, daily_income: 78300000 + v,
       weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1, trains_available: trainsLeft},
-      company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50}}, company_stock: {}});
+      company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50},
+        // Dec 22 2026: an employee with Torn's working-stats score, for the efficiency check (Guard: man 1000, end 2000)
+        102: {name: "Wren", position: "Guard", manual_labor: 1000, intelligence: 10, endurance: 2000, effectiveness: {working_stats: mockWs, total: mockWs + 10}}}, company_stock: {}});
   }
   // Dec 17 2026: Torn's daily company snapshot (CSV) - the 230 type-37 companies, the two Hub companies (their daily
   // income matching what /company/ answers, for the "own check"), and three type-38 companies, one with a quoted name.
@@ -414,10 +420,42 @@ ok(u2.ok && u2.result.company === "done" && rows900().length === 3 && rows900()[
 const ov = await post("/api", {s: f1.session, op: "overview"});
 // Dec 17 2026: the Employees tab's Suggested roster (assignment) needs the company type and each employee's working-stats part
 ok(ov.type === 37 && "ws" in ov.employees[0], "overview: company type + working-stats effectiveness for the Suggested roster");
-ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") && homeT.includes("Math.floor(Math.min(45,(45/req)*stat)+Math.max(0,5*(Math.log(stat/req)/Math.log(2))))")
+ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") && homeT.includes("const s=stat*WSM();return Math.floor(Math.min(45,(45/req)*s)+Math.max(0,5*(Math.log(s/req)/Math.log(2))))")
    && homeT.includes('api("settings_put",{data,updated:Date.now()})') && homeT.includes("asViewer()"), "page: Suggested roster with the script's equation + solver; saves to synced settings, viewers never save");
+// ---- Dec 22 2026: HR Management (BUS2110) from the API + the efficiency check after each daily read ----
+{ const kvv = k => { const r = q("SELECT v FROM kv WHERE k = ?", k)[0]; return r ? JSON.parse(r.v) : null; };
+  // Director6 (666) hasn't completed BUS2110: no bonus; Wren (Guard, man 1000 / end 2000) = 45 + 45 = 90, Torn says 92
+  ok(kvv("hrm:666") && kvv("hrm:666").verified === false && !kvv("hrm:666").err, "BUS2110 checked at the daily read: not completed -> not verified");
+  ok(kvv("ref:edu_hrm") && kvv("ref:edu_hrm").id === 23, "the course's id is found by its code in Torn's course list and kept");
+  const c9 = kvv("effchk:900");
+  ok(c9 && c9.m === 1 && c9.compared === 1 && c9.match === 0 && c9.diffs.length === 1 && c9.diffs[0].est === 90 && c9.diffs[0].torn === 92 && c9.diffs[0].name === "Wren",
+     "efficiency check: estimate vs Torn's score per employee, a difference listed (no bonus: 90 vs 92)");
+  ok(ov.ws_bonus && ov.ws_bonus.m === 1 && ov.ws_bonus.verified === false && ov.eff_check && ov.eff_check.compared === 1, "overview: HR Management multiplier + last check");
+  ok(q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 900 AND kind = 'effcheck' AND ok = 0")[0].c >= 1, "efficiency check logged (a difference is a note)");
+  // not verified -> asked again at most once an hour
+  env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
+  await post("/api", {s: f1.session, op: "pull"});
+  ok(!calls.some(x => x.startsWith("/v2/user/education")), "not verified: not asked again within the hour");
+  // Director6 completes BUS2110: found at the next check (an hour later), then x1.2 is counted (Wren: 46 + 46 = 92 = Torn's score)
+  hrmDone.add(666); env.DB._db.prepare("UPDATE kv SET v = ? WHERE k = 'hrm:666'").run(JSON.stringify({verified: false, checked: 1, err: null}));
+  env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
+  const pr = await post("/api", {s: f1.session, op: "pull"});
+  ok(pr.ok && pr.result.education === "verified" && kvv("hrm:666").verified === true && calls.filter(x => x.startsWith("/v2/user/education")).length === 1
+     && !calls.some(x => x.startsWith("/v2/torn/education")), "BUS2110 verified from the director's completed courses (course list not read again)");
+  ok(q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 900 AND kind = 'education' AND ok = 1")[0].c === 1, "verification logged once");
+  // a daily read now counts the bonus (today's record removed and read again for the test)
+  env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900 AND day = ?").run(rows900()[rows900().length - 1].day);
+  env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
+  const pr2 = await post("/api", {s: f1.session, op: "pull"});
+  const c2 = kvv("effchk:900");
+  ok(pr2.ok && pr2.result.company === "done" && c2 && c2.m === 1.2 && c2.verified && c2.compared === 1 && c2.match === 1 && !c2.diffs.length && !calls.some(x => x.includes("education")),
+     "verified: the daily check counts x1.2 and matches Torn (92); Torn isn't asked about BUS2110 again");
+  const lt = await post("/api", {s: f1.session, op: "latest"});
+  ok(lt.ws_bonus && lt.ws_bonus.m === 1.2 && lt.ws_bonus.verified && lt.eff_check && lt.eff_check.match === 1, "latest (the script's read) carries the multiplier + last check");
+  ok(homeT.includes("function effCheckCard(") && homeT.includes("HR Management ✓ +20% work stats"), "page: efficiency check card on Employees");
+}
 ok(ov.ok && ov.days.length === 3 && ov.days[0].income != null && ov.days[0].profit === ov.days[0].income && ov.more === 0, "overview: a summary per stored day (no wages/ads in the fake -> profit = income)");
-ok(ov.employees.length === 1 && ov.employees[0].name === "Harlan" && ov.latest && ov.latest.day === rows900()[2].day && ov.latest.staff_from === "record", "overview: employees from the newest collected record (no staff update on it yet)");
+ok(ov.employees.length === 2 && ov.employees[0].name === "Harlan" && ov.latest && ov.latest.day === rows900()[2].day && ov.latest.staff_from === "record", "overview: employees from the newest collected record (no staff update on it yet)");
 ok(ov.log.some(x => x.kind === "daily" && x.ok === 1) && ov.log.some(x => x.kind === "daily" && x.ok === 0 && /processed/.test(x.note)) && ov.log.some(x => x.kind === "staff" && /0 trains left/.test(x.note)), "overview: collection log has stored / not processed / staff entries");
 env.DB._db.prepare("UPDATE company_day SET summary = NULL WHERE company_id = 900").run();
 const ov2 = await post("/api", {s: f1.session, op: "overview"});
@@ -456,7 +494,7 @@ const vm = await post("/api", {s: j1.session, op: "me"});
 ok(vm.ok && vm.shared.length === 1 && vm.viewing === null && vm.warning === null, "viewer me: the shared list");
 ok((await post("/api", {s: j1.session, op: "overview"})).status === 403, "viewer without a company: no data");
 const vo = await post("/api", {s: j1.session, op: "overview", company: 900});
-ok(vo.ok && vo.days.length === 3 && vo.employees.length === 1, "viewer reads the shared company's overview");
+ok(vo.ok && vo.days.length === 3 && vo.employees.length === 2, "viewer reads the shared company's overview");
 const vl = await post("/api", {s: j1.session, op: "latest", company: 900});
 ok(vl.ok && vl.data && (await post("/api", {s: j1.session, op: "history", company: 900})).ok && (await post("/api", {s: j1.session, op: "data", company: 900})).ok, "viewer reads latest / history / data");
 const vme = await post("/api", {s: j1.session, op: "me", company: 900});

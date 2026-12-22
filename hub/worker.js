@@ -646,6 +646,10 @@ async function pullCompany(env, u, source) {
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
   // Dec 18 2026: the employee value watch reads straight after every daily read (notices a new secretary)
   await sleep(TORN_GAP_MS); await readValues(env, u, "daily").catch(() => {});
+  // Dec 22 2026: HR Management (BUS2110) from the API until verified (then never again), then the efficiency check
+  // (C) on the record just stored - no Torn call
+  await sleep(TORN_GAP_MS); await hrmCheck(env, Object.assign({}, u, {company_id: cid}), key).catch(() => {});
+  await effCheck(env, Object.assign({}, u, {company_type: num(c.company_type) || u.company_type}), cid, day, d).catch(() => {});
   return "done";
 }
 
@@ -762,6 +766,123 @@ async function pullStaff(env, u) {
   await fixRating(env, u.company_id, day, num(d.company && d.company.rating), "staff update").catch(() => {});
   return "done";
 }
+// =====================================================================================================
+// HR MANAGEMENT BONUS + EFFICIENCY CHECK (Dec 22 2026)
+// User, Dec 22 2026 (after the efficiency check of every stored record - tools/effcheck.mjs): "A, with C running as a
+// backup check occasionally. The education for BUS2110 can be checked in the API, correct? If yes, do that. Once
+// it's verified, it's always true."
+//  A  Torn's wiki (Education: Business Management): BUS2110 Human Resource Management - "Gain a 20% passive bonus to
+//     employee working stats in your company". The check of all 318 stored readings (Private Security Firm + Mining
+//     Corporation) matched Torn's working-stats score 100% / 83% with every stat x1.2 inside the existing equation
+//     (FLOOR per required stat) and 0% without it. So the equation is unchanged; each stat is multiplied by
+//     WS_BONUS_M before it goes in, when the director has completed BUS2110.
+//     VERIFIED FROM THE API: the director's completed courses (Torn v2 user/education, their stored key) against the
+//     course list (Torn v2 torn/education - BUS2110 found by its code, cached on the Hub for good: 'ref:edu_hrm').
+//     kv 'hrm:<pid>' = {verified:true, at} once found - "once it's verified, it's always true": never asked again.
+//     Not found yet -> {verified:false, checked, err?}: asked again at most once an hour (HRM_RECHECK_MS), only
+//     alongside a daily read or Update HUB (one extra Torn call each time, none once verified).
+//  C  The backup check: after every daily read (no extra Torn call - it uses the record just stored), each
+//     employee's modelled working stats (the equation with the bonus above) is compared with Torn's own score
+//     (effectiveness.working_stats). Employees whose role changed since the previous record are left out (Torn's
+//     score can lag a role change). kv 'effchk:<company>' = the latest result; a line in the collection log; shown on
+//     the Hub's Employees tab and the script's Employees tab.
+// =====================================================================================================
+const WS_BONUS_M = 1.2;                    // BUS2110: "a 20% passive bonus to employee working stats"
+const HRM_CODE = "BUS2110";
+const HRM_RECHECK_MS = 60 * 60 * 1000;     // not verified yet: ask Torn again at most once an hour
+async function kvRead(env, k) { const r = await env.DB.prepare("SELECT at, v FROM kv WHERE k = ?").bind(k).first(); if (!r) return null; try { return JSON.parse(r.v); } catch (e) { return null; } }
+async function kvWrite(env, k, v) { await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(k, Date.now(), JSON.stringify(v)).run(); }
+// the course's id in Torn's course list. Read tolerantly: v2 lists categories with courses {id, code, name}; an
+// object keyed by id (the v1 shape) is handled too.
+function hrmCourseId(o, key) {
+  if (!o || typeof o !== "object") return null;
+  if (!Array.isArray(o) && (String(o.code || "").toUpperCase() === HRM_CODE)) { const id = num(o.id != null ? o.id : key); if (id) return id; }
+  for (const [k, v] of Object.entries(o)) { const id = hrmCourseId(v, k); if (id) return id; }
+  return null;
+}
+// the completed course ids in a user/education answer (v2 education.complete; v1 education_completed)
+function completedCourses(d) {
+  const e = d && d.education, pick = x => Array.isArray(x) ? x.map(Number).filter(Number.isFinite) : null;
+  return pick(e && (e.complete || e.completed)) || pick(d && (d.education_completed || d.complete || d.completed)) || pick(e) || null;
+}
+// the multiplier for a director (pid): 1.2 once BUS2110 is verified, else 1
+async function wsBonus(env, pid) {
+  const h = pid ? await kvRead(env, "hrm:" + pid) : null;
+  return {m: h && h.verified ? WS_BONUS_M : 1, verified: !!(h && h.verified), checked: h ? (h.at || h.checked || null) : null, err: h && !h.verified ? h.err || null : null};
+}
+async function hrmCheck(env, u, key) {
+  if (!u || !u.pid || !key) return "skip";
+  const h = await kvRead(env, "hrm:" + u.pid);
+  if (h && h.verified) return "verified";                                     // once verified, always true
+  if (h && h.checked && Date.now() - h.checked < HRM_RECHECK_MS) return "later";
+  const save = async (v, note) => { await kvWrite(env, "hrm:" + u.pid, v); if (note && u.company_id) await clog(env, u.company_id, "education", v.verified ? 1 : 0, note); };
+  let cid = num((await kvRead(env, "ref:edu_hrm") || {}).id);
+  try {
+    if (!cid) {
+      // [Torn API call - TornCompanyDirector] the course list, once ever (cached for good)
+      const list = await torn(`https://api.torn.com/v2/torn/education?key=${encodeURIComponent(key)}`);
+      cid = hrmCourseId(list);
+      if (!cid) { await save({verified: false, checked: Date.now(), err: "BUS2110 wasn't in Torn's course list"}); return "fail: course not found"; }
+      await kvWrite(env, "ref:edu_hrm", {id: cid, code: HRM_CODE});
+      await sleep(TORN_GAP_MS);
+    }
+    // [Torn API call - TornCompanyDirector] the director's completed courses
+    const d = await torn(`https://api.torn.com/v2/user/education?key=${encodeURIComponent(key)}`);
+    const done = completedCourses(d);
+    if (!done) { await save({verified: false, checked: Date.now(), err: "Torn's answer had no completed-course list"}); return "fail: no list"; }
+    if (done.includes(cid)) { await save({verified: true, at: Date.now()}, "HR Management (BUS2110) verified from Torn: working stats now count the 20% bonus"); return "verified"; }
+    const was = h && h.err === null && h.verified === false;
+    await save({verified: false, checked: Date.now(), err: null}, was ? null : "HR Management (BUS2110) isn't completed yet: working stats are counted without the 20% bonus");
+    return "not completed";
+  } catch (e) {
+    await save({verified: false, checked: Date.now(), err: e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : (e.message || "couldn't reach Torn")});
+    return "fail: " + (e.code ? "Torn " + e.code : e.message);
+  }
+}
+// position requirements of a company type: Torn's list (kv ref:all) with the director's synced overrides
+async function posReqs(env, type, pid) {
+  const ref = await kvRead(env, "ref:all") || {};
+  let list = ref.companies || ref.company || []; if (!Array.isArray(list)) list = Object.keys(list).map(k => Object.assign({id: Number(k)}, list[k]));
+  const co = list.find(c => Number(c.id != null ? c.id : c.company_type) === Number(type));
+  let ps = co ? (co.positions || co.position || []) : []; if (!Array.isArray(ps)) ps = Object.keys(ps).map(k => Object.assign({name: k}, ps[k]));
+  let syn = {}; try { const r = await env.DB.prepare("SELECT data FROM user_settings WHERE pid = ?").bind(pid).first(); syn = (r && JSON.parse(r.data) || {}).positions || {}; } catch (e) { syn = {}; }
+  const g = (o, ks) => { for (const k of ks) if (o && o[k] != null && !isNaN(Number(o[k]))) return Number(o[k]); return 0; };
+  const out = {};
+  ps.forEach(p => { const n = String(p.name || p.title || "").trim(); if (!n) return; const o = syn[n];
+    if (o && (Number(o.man) || Number(o.int) || Number(o.end))) { out[n] = {man: Number(o.man) || 0, int: Number(o.int) || 0, end: Number(o.end) || 0}; return; }
+    const ws = p.working_stats || {}, q = ws.required || p.required || p.requirement || p.requirements || p.stats || {};
+    let man = g(q, ["manual_labor", "man", "manual"]), int = g(q, ["intelligence", "int"]), end = g(q, ["endurance", "end"]);
+    if (!man && !int && !end) { man = g(p, ["man_required", "manual_required", "manual_labor_required"]); int = g(p, ["int_required", "intelligence_required"]); end = g(p, ["end_required", "endurance_required"]); }
+    out[n] = {man, int, end}; });
+  return out;
+}
+// the equation (the same as the script's effPerStat and the page's): FLOOR per required stat, each stat x m
+function effStat(stat, req, m) { if (!req || req <= 0 || !stat || stat <= 0) return 0; const s = stat * (m || 1); return Math.floor(Math.min(45, (45 / req) * s) + Math.max(0, 5 * (Math.log(s / req) / Math.log(2)))); }
+async function effCheck(env, u, cid, day, d) {
+  const em = d && d.company_employees; if (!em || typeof em !== "object") return null;
+  const type = num(d.company && d.company.company_type) || u.company_type;
+  const reqs = await posReqs(env, type, u.pid), B = await wsBonus(env, u.pid);
+  if (!Object.keys(reqs).length) return null;
+  // the previous record's roles: someone who moved since then is left out (Torn's score can lag a role change)
+  const pr = await env.DB.prepare("SELECT data FROM company_day WHERE company_id = ? AND day < ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, day).first();
+  let prevPos = {}; try { const pd = pr ? JSON.parse(pr.data) : null; Object.entries((pd && pd.company_employees) || {}).forEach(([id, e]) => { prevPos[id] = String((e || {}).position || ""); }); } catch (e) { prevPos = {}; }
+  const out = {day, at: Date.now(), m: B.m, verified: B.verified, compared: 0, match: 0, moved: 0, unknown: 0, diffs: []};
+  for (const [id, e] of Object.entries(em)) {
+    const ws = e && e.effectiveness ? num(e.effectiveness.working_stats) : null; if (ws == null) continue;
+    const pos = String(e.position || ""), r = reqs[pos];
+    if (!r || !(r.man || r.int || r.end)) { out.unknown++; continue; }
+    if (prevPos[id] != null && prevPos[id] !== pos) { out.moved++; continue; }
+    const st = {man: num(e.manual_labor) || 0, int: num(e.intelligence) || 0, end: num(e.endurance) || 0};
+    const est = ["man", "int", "end"].filter(k => r[k] > 0).reduce((t, k) => t + effStat(st[k], r[k], B.m), 0);
+    out.compared++;
+    if (est === ws) out.match++; else out.diffs.push({id, name: String(e.name || id), position: pos, est, torn: ws});
+  }
+  await kvWrite(env, "effchk:" + cid, out);
+  await clog(env, cid, "effcheck", out.diffs.length ? 0 : 1, "Efficiency check: " + out.match + " of " + out.compared + " employees match Torn's working-stats score" +
+    (out.diffs.length ? " - " + out.diffs.length + " differ" : "") + (out.moved ? " · " + out.moved + " changed role (not compared)" : "") + (B.verified ? " · HR Management bonus counted" : " · no HR Management bonus"));
+  return out;
+}
+
 // =====================================================================================================
 // EMPLOYEE VALUE WATCH (Dec 18 2026) - user: "when a secretary is eventually selected, I will select a single employee
 // to change roles. I want to measure what that change does to our overall production/sales/efficiency/etc." Their
@@ -1291,6 +1412,8 @@ async function doApi(env, ctx, req) {
     const r = stored ? {company: "have", staff: await pullStaff(env, u), field: "skip"} : await collectFor(env, u, "pull");
     // Dec 18 2026: Update HUB also reads the employee value watch (when the day was stored already - a new daily read does it itself)
     if (stored) r.values = await readValues(env, u, "pull").catch(e => "fail: " + (e && e.message));
+    // Dec 22 2026: HR Management (BUS2110) - asked only while not verified, at most once an hour (a new daily read asks itself)
+    if (stored) { let k = null; try { k = await openKey(env, u.key_sealed); } catch (e) { k = null; } if (k) r.education = await hrmCheck(env, u, k).catch(() => "fail"); }
     return json({ok: true, result: r, day: hubDay()});
   }
 
@@ -1554,7 +1677,9 @@ async function doApi(env, ctx, req) {
     let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
     let staff = null; try { staff = r.staff ? JSON.parse(r.staff) : null; } catch (e) { staff = null; }
     // staff = the newest 15-minute staff update (employees + trains), shown by the script over the day's record
-    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left});
+    // Dec 22 2026: ws_bonus = the HR Management multiplier for the equation; eff_check = the last efficiency check (C)
+    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left,
+      ws_bonus: await wsBonus(env, u.pid), eff_check: await kvRead(env, "effchk:" + u.company_id)});
   }
 
   // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
@@ -1782,7 +1907,8 @@ async function doApi(env, ctx, req) {
       if (total.first) total.span = dayGap(total.first, total.last) + 1;
       total.net = total.boughtUnknown ? null : total.income - total.wages - total.ads - total.bought; }
     return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0, total,
-      type: u.company_type || null, created, created_at, first_report});
+      type: u.company_type || null, created, created_at, first_report,
+      ws_bonus: await wsBonus(env, u.pid), eff_check: await kvRead(env, "effchk:" + cid)});   // Dec 22 2026 (see HR MANAGEMENT BONUS)
   }
 
   // BREAK EVEN (Dec 20 2026 - user: "I want directors to be able to set a "Break Even" point ... company purchase price
@@ -1922,6 +2048,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM emp_event WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
+      await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("effchk:" + u.company_id).run();   // Dec 22 2026: the efficiency check
     }
     return json({ok: true});
   }
@@ -1979,10 +2106,12 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM emp_event WHERE company_id = ?").bind(u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
+      await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("effchk:" + u.company_id).run();   // Dec 22 2026: the efficiency check
       await env.DB.prepare("DELETE FROM shares WHERE company_id = ?").bind(u.company_id).run();   // Dec 14 2026: its shares too
     }
     // the opt-in synced settings are this player's data too
     if (wipe) await env.DB.prepare("DELETE FROM user_settings WHERE pid = ?").bind(pid).run();
+    if (wipe) await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("hrm:" + pid).run();   // Dec 22 2026: the HR Management check (asked again after a new sign-in)
     return json({ok: true}, 200, signedOut);
   }
 
@@ -2230,7 +2359,9 @@ return {n:ds.length,income:s("income"),profit:s("profit"),customers:s("customers
 /* (Dec 19 2026: the old Overview tiles, trains strip, employee bars and income/profit graph were removed with the
    Overview revamp; the Overview is now drawn by ovTiles / ovBreakdown below) */
 function logRows(n){const box=el("div","rows");const L=(OV.log||[]).slice(0,n);if(!L.length)box.append(el("div","row dim","Nothing yet. The first entry appears at the next read."));
-L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||"");h.append(el("b",x.ok?"ok":wait?"amber":"bad",x.ok?"OK":wait?"Waiting":"Problem"),el("span","dim"," "+(x.kind==="staff"?"staff update":"daily read")+" · "+DT(x.at)+", "+T(x.at)));
+L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||""),chk=!x.ok&&(x.kind==="effcheck"||x.kind==="education");   /* Dec 22 2026: + efficiency check / education entries (a difference is a note, not a failed read) */
+const KL={staff:"staff update",rating:"star rating",effcheck:"efficiency check",education:"education"};
+h.append(el("b",x.ok?"ok":wait||chk?"amber":"bad",x.ok?"OK":wait?"Waiting":chk?"Note":"Problem"),el("span","dim"," "+(KL[x.kind]||"daily read")+" · "+DT(x.at)+", "+T(x.at)));
 m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
 // the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
 /* --- STOCK tab (Dec 15 2026: "A. Stock tab, build it into the HUB and Script. B. Yes. C. Yes. D. Yes.") ----------
@@ -2760,8 +2891,12 @@ function asPositions(){return Object.keys(AS.pos).filter(p=>asReqs(p).length)}
 function asOrder(){const c=asCfg(),ps=asPositions(),o=(c.order||[]).filter(p=>ps.includes(p));ps.forEach(p=>{if(!o.includes(p))o.push(p)});return o}
 function asWeight(p){const o=asOrder(),i=o.indexOf(p);return i<0?1:1+(o.length-1-i)*AS_STEP}
 /* Torn's work-stat efficiency formula (wiki: Company > Employee Effectiveness), FLOOR applied per required stat -
-   identical to the script's effPerStat ("always follow the equation") */
-function effPerStat(stat,req){if(!req||req<=0||!stat||stat<=0)return 0;return Math.floor(Math.min(45,(45/req)*stat)+Math.max(0,5*(Math.log(stat/req)/Math.log(2))))}
+   identical to the script's effPerStat ("always follow the equation").
+   Dec 22 2026: each stat is multiplied by the HR Management bonus first (WSM = OV.ws_bonus.m: 1.2 once the director's
+   BUS2110 is verified from Torn - "a 20% passive bonus to employee working stats" - else 1). See the worker's
+   HR MANAGEMENT BONUS notes: all 318 stored readings matched Torn's score this way. */
+const WSM=()=>(OV&&OV.ws_bonus&&Number(OV.ws_bonus.m))||1;
+function effPerStat(stat,req){if(!req||req<=0||!stat||stat<=0)return 0;const s=stat*WSM();return Math.floor(Math.min(45,(45/req)*s)+Math.max(0,5*(Math.log(s/req)/Math.log(2))))}
 function modelWs(e,p){const r=asReqs(p);if(!r.length)return null;return r.reduce((t,x)=>t+effPerStat(Number(e[x.stat]||0),x.req),0)}
 function effInPos(e,p){const tg=modelWs(e,p);if(tg===null)return null;const tot=e.eff==null?0:e.eff,here=modelWs(e,e.position);
 if(here===null)return (tot-(e.ws==null?0:e.ws))+tg;return tot+(tg-here)}
@@ -2962,8 +3097,23 @@ const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Posit
 OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
 const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s bad";return c};
 tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
-w.append(t);app.append(w);
+w.append(t);app.append(w);app.append(effCheckCard());
 const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
+/* EFFICIENCY CHECK (Dec 22 2026, user: "A, with C running as a backup check occasionally"): after each daily read the
+   Hub compares the equation's working-stats score (with the HR Management bonus when BUS2110 is verified) with
+   Torn's own score for every employee (op overview: eff_check, ws_bonus). No Torn calls. */
+function effCheckCard(){const C=OV.eff_check,B=OV.ws_bonus||{},c=el("div","card effchk");c.style.marginTop="12px";
+const top=el("div");top.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap";
+top.append(el("b","","Efficiency check"),el("span","tag "+(B.verified?"ok":"am"),B.verified?"HR Management ✓ +20% work stats":"HR Management not verified"));c.append(top);
+if(!C){c.append(el("p","dim","Runs after the next daily read: the Hub's working-stats estimate for each employee is compared with Torn's own score."));return c}
+const all=C.compared&&C.match===C.compared;
+c.append(el("p",all?"ok":"amber",(all?"✓ ":"")+C.match+" of "+C.compared+" employees match Torn's working-stats score"+(C.day?" ("+md(C.day)+")":"")+"."));
+if(C.diffs&&C.diffs.length){const t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Estimate</th><th>Torn</th><th>Off by</th></tr>";
+C.diffs.forEach(x=>{const tr=el("tr"),d=x.est-x.torn;tr.append(el("td","",x.name),el("td","dim",x.position),el("td","",String(x.est)),el("td","",String(x.torn)),el("td","amber",(d>0?"+":"")+d));t.append(tr)});
+const w=el("div","tw");w.append(t);c.append(w)}
+const n=[];if(C.moved)n.push(C.moved+" changed role since the day before (not compared)");if(C.unknown)n.push(C.unknown+" in a role with no stat requirement");
+if(!B.verified)n.push(B.err?"BUS2110 couldn't be checked: "+B.err:"BUS2110 isn't on the director's completed courses, so no bonus is counted");
+if(n.length)c.append(el("p","dim",n.join(" · ")+"."));return c}
 function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?!(ME.warning&&(ME.warning.kind==="key"||ME.warning.kind==="level")):m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
