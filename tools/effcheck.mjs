@@ -37,7 +37,7 @@ for (const r of rows) {
   let d = null, st = null; try { d = JSON.parse(x.data); } catch (e) {} try { st = x.staff ? JSON.parse(x.staff) : null; } catch (e) {}
   if (!d) { skipped++; continue; }
   const type = Number((d.company || {}).company_type) || 0, reqs = POS.get(type) || new Map();
-  const T = byType[type] || (byType[type] = {records: 0, days: new Set(), samples: 0, changed: 0, v: {}, diffCur: {}, diffUser: {}});
+  const T = byType[type] || (byType[type] = {records: 0, days: new Set(), samples: 0, changed: 0, v: {}, diffCur: {}, diffUser: {}, kind: {}, split: {disagree: 0, user: 0, perstat: 0, neither: 0}});
   T.records++; T.days.add(r.day);
   const sets = [["daily", d.company_employees], ["staff", st && st.company_employees]];
   for (const [kind, emps] of sets) {
@@ -52,6 +52,12 @@ for (const r of rows) {
       if (kind === "daily") prevPos.set(key, pname);
       if (changed) { T.changed++; continue; }   // role changed since the day before: Torn's score may not have caught up
       T.samples++;
+      // per reading kind (the 18:05 daily record vs a later staff update), for the user's formula
+      const K = T.kind[kind] || (T.kind[kind] = {n: 0, user: 0, perstat: 0}); K.n++;
+      const u = VAR["user: x1.2, mains+each bonus"](list[0], list[1]), ps = VAR["x1.2, per-stat floor"](list[0], list[1]);
+      if (u === ws) K.user++; if (ps === ws) K.perstat++;
+      // where the two roundings give different answers, which one Torn agrees with
+      if (u !== ps) { T.split.disagree++; if (u === ws) T.split.user++; else if (ps === ws) T.split.perstat++; else T.split.neither++; }
       for (const [name, f] of Object.entries(VAR)) { const got = f(list[0], list[1]); T.v[name] = (T.v[name] || 0) + (got === ws ? 1 : 0);
         if (name.startsWith("cur")) { const k = Math.max(-3, Math.min(3, got - ws)); T.diffCur[k] = (T.diffCur[k] || 0) + 1; }
         if (name.startsWith("user")) { const k = Math.max(-3, Math.min(3, got - ws)); T.diffUser[k] = (T.diffUser[k] || 0) + 1; } }
@@ -64,6 +70,8 @@ for (const [type, T] of Object.entries(byType)) {
   console.log(`\nEFFCHECK ${name}: ${T.records} records over ${T.days.size} days, ${T.samples} employee readings compared (${T.changed} skipped: role changed since the day before)`);
   for (const [v, n] of Object.entries(T.v)) console.log(`  ${v.padEnd(34)} exact ${String(n).padStart(5)} of ${T.samples}  (${T.samples ? (n / T.samples * 100).toFixed(1) : "0"}%)`);
   const fmt = o => Object.keys(o).map(Number).sort((a, b) => a - b).map(k => (k > 0 ? "+" : "") + k + (Math.abs(k) === 3 ? "+" : "") + ": " + o[k]).join(" | ");
+  Object.entries(T.kind).forEach(([k, K]) => console.log(`  ${k === "daily" ? "18:05 daily records" : "later staff updates"}: ${K.n} readings - x1.2 mains+each bonus exact ${K.user}, x1.2 per-stat floor exact ${K.perstat}`));
+  console.log(`  where the two roundings disagree (${T.split.disagree} readings): Torn matches mains+each bonus ${T.split.user}, per-stat floor ${T.split.perstat}, neither ${T.split.neither}`);
   console.log("  off by (now):  " + fmt(T.diffCur));
   console.log("  off by (user): " + fmt(T.diffUser));
 }
