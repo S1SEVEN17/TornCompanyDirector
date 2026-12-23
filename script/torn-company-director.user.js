@@ -42,8 +42,11 @@
  *   - "Update HUB" (was "Pull Data") asks the Hub to read Torn now (the Hub allows it once a minute since Dec 19 2026;
  *     it was once per 10 minutes - 0.11.1 only changes this wording, the limit itself is the Hub's).
  *   - 0.12.0 (Dec 22 2026): the work-stat equation counts the director's HR Management (BUS2110) 20% bonus once the
- *     Hub has verified it from Torn (ws_bonus in op latest), and the Employees tab shows the Hub's daily efficiency
- *     check (estimate vs Torn's own working-stats score). See effPerStat / effCheckBlock.
+ *     Hub has verified it from Torn (ws_bonus in op latest), and it is the backbone for every position decision -
+ *     roster, Suggested roster, training, hiring and every "below requirements" check (statNeeded / belowReq).
+ *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
+ *     efficiency check panel, just run an occasional check and determine if the equation remains true").
+ *     See effPerStat.
  *   - 0.7.0 (user, Dec 7 2026): the Hub reads from 18:05 TCT every 5 minutes until Torn has processed the day (by
  *     19:00, else a warning + Update HUB), then employees + trains every 15 minutes until 0 trains. The script asks
  *     the Hub only when a new record is due (hubAskDue) and reads trains / stats from Torn's Employees tab
@@ -576,13 +579,13 @@
         if (!c || c.v !== CACHE_SCHEMA || !usablePayload(c.payload)) return null;
         return c;
     }
-    // 0.12.0: + the HR Management multiplier (ws_bonus) and the last efficiency check (eff_check) from the Hub
-    function writeCache(payload, captured, day, staffAt, wsBonus, effCheck) { store.set('cache', { v: CACHE_SCHEMA, at: captured, day, payload, staffAt: staffAt || null, wsBonus: wsBonus || null, effCheck: effCheck || null }); }
+    // 0.12.0: + the HR Management multiplier (ws_bonus) from the Hub
+    function writeCache(payload, captured, day, staffAt, wsBonus) { store.set('cache', { v: CACHE_SCHEMA, at: captured, day, payload, staffAt: staffAt || null, wsBonus: wsBonus || null }); }
     // state.fetchedAt = when the HUB captured the snapshot on screen (not when this device asked for it).
     // state.cachedWhy = set when the last Hub request failed and the panel is showing the device's saved copy.
     // state.signinMsg = the Hub's reason when it signed this device out.
-    // state.wsBonus / state.effCheck (0.12.0) = the Hub's HR Management multiplier and its last efficiency check.
-    let state = { data: null, fetchedAt: 0, day: null, loading: false, error: null, cachedWhy: null, signinMsg: '', wsBonus: null, effCheck: null };
+    // state.wsBonus (0.12.0) = the Hub's HR Management multiplier for the equation (see effPerStat).
+    let state = { data: null, fetchedAt: 0, day: null, loading: false, error: null, cachedWhy: null, signinMsg: '', wsBonus: null };
 
     // Hub record -> the payload every tab reads. The Hub stores Torn's own v1 answer for
     // company/?selections=profile,detailed,employees,stock plus v2 applications and news; this is the same mapping
@@ -767,7 +770,7 @@
         // Show the saved copy instantly on every page load so the panel never starts empty.
         if (cached && !state.data) {
             state.fetchedAt = cached.at; state.day = cached.day || null; state.staffAt = cached.staffAt || null; state.error = null;
-            state.wsBonus = cached.wsBonus || null; state.effCheck = cached.effCheck || null;   // 0.12.0
+            state.wsBonus = cached.wsBonus || null;   // 0.12.0
             showRecord(cached.payload);
             render();
         }
@@ -806,9 +809,9 @@
             const payload = lt.data ? payloadFromHub(mergeHubStaff(lt.data, lt.staff)) : null;
             if (payload && usablePayload(payload)) {
                 state.fetchedAt = lt.captured; state.day = lt.day; state.staffAt = lt.staff_at || null;
-                state.wsBonus = lt.ws_bonus || null; state.effCheck = lt.eff_check || null;   // 0.12.0 (before showRecord: the tabs use the multiplier)
+                state.wsBonus = lt.ws_bonus || null;   // 0.12.0 (before showRecord: the tabs use the multiplier)
                 showRecord(payload);
-                writeCache(payload, lt.captured, lt.day, lt.staff_at, lt.ws_bonus, lt.eff_check);
+                writeCache(payload, lt.captured, lt.day, lt.staff_at, lt.ws_bonus);
                 state.error = null;
             } else if (!state.data) {
                 state.error = 'NO_DAY';
@@ -1369,6 +1372,16 @@
         const ratio = s / req;
         return Math.floor(Math.min(45, (45 / req) * s) + Math.max(0, 5 * (Math.log(ratio) / Math.log(2))));
     }
+    // 0.12.0 — REQUIREMENTS BY THE EQUATION. User, Dec 22 2026: "Use this new
+    // equation as the backbone for determining positions within the company on both
+    // the script and HUB." A requirement is met where the equation's main part
+    // reaches its cap: stat x wsBonusM() >= req. So with HR Management verified an
+    // employee needs ceil(req / 1.2) of the raw stat (834 for a 1,000 requirement),
+    // not the full requirement. Every "below requirements" check, trains-to-meet
+    // count and "short: X/Y" label uses these two helpers (Y = the raw stat needed).
+    // The -1e-9 keeps exact multiples exact (1200 / 1.2 must give 1000, not 1001).
+    function statNeeded(req) { return Math.ceil(req / wsBonusM() - 1e-9); }
+    function belowReq(stat, req) { return Number(stat || 0) < statNeeded(req); }
 
     function reqStatsFor(position) {
         const c = settings.positions[position];
@@ -1614,7 +1627,7 @@
         };
         const noTrain = effInHome(baseStats);
         const homeTrainEff = effInHome(trainInto(homeReqs));
-        const belowReq = homeReqs.some(r => baseStats[r.stat] < r.req);
+        const belowReq_ = homeReqs.some(r => belowReq(baseStats[r.stat], r.req));
         const ranking = Object.keys(settings.positions).map(pos => {
             const rs = reqStatsFor(pos); if (!rs.length) return null;
             const t2r = trainsToMeetHomeReqs(emp, home, pos);
@@ -1628,10 +1641,10 @@
             // While any home requirement is unmet, the best role is the one that MEETS
             // all requirements in the fewest trains (ties broken by effectiveness).
             // Once everything's met, rank purely by effectiveness.
-            if (belowReq && a.trainsToReqs !== b.trainsToReqs) return a.trainsToReqs - b.trainsToReqs;
+            if (belowReq_ && a.trainsToReqs !== b.trainsToReqs) return a.trainsToReqs - b.trainsToReqs;
             return b.eff - a.eff;
         });
-        return { home, noTrain, homeTrainEff, belowReq, ranking, best: ranking[0] || null };
+        return { home, noTrain, homeTrainEff, belowReq: belowReq_, ranking, best: ranking[0] || null };
     }
 
     // Trains required for an employee to meet their HOME role's stat requirements,
@@ -1647,7 +1660,7 @@
         let maxTrains = 0, reachable = true;
         const parts = homeReqs.map(r => {
             const sv = Number(emp[STAT_FIELD[r.stat]] || 0);
-            const deficit = Math.max(0, r.req - sv);
+            const deficit = Math.max(0, statNeeded(r.req) - sv);   // 0.12.0: the raw stat the equation needs
             if (deficit === 0) return { stat: r.stat, trains: 0, met: true };
             const g = gainOf(r.stat);
             if (g === 0) { reachable = false; return { stat: r.stat, trains: Infinity, met: false }; }
@@ -2836,7 +2849,7 @@
         const emps = state.data ? empList() : [];
         const effs = emps.map(e => Number(e.effectiveness && e.effectiveness.total)).filter(n => !isNaN(n));
         const avgEff = effs.length ? Math.round(effs.reduce((a, b) => a + b, 0) / effs.length) : null;
-        const below = emps.filter(e => reqStatsFor(e.position).some(r => Number(e[STAT_FIELD[r.stat]] || 0) < r.req));
+        const below = emps.filter(e => reqStatsFor(e.position).some(r => belowReq(e[STAT_FIELD[r.stat]], r.req)));
         const trains = Number(det.trains_available);
         const out = [];
         const add = (txt, cls) => { if (txt) out.push({ txt, cls }); };
@@ -3222,33 +3235,6 @@
         renderCurrentRoster(body, tabs); wireViews();
     }
 
-    // 0.12.0 — EFFICIENCY CHECK (C, "running as a backup check occasionally"): after
-    // every daily read the Hub compares the equation's working-stats estimate (with
-    // the HR Management bonus when verified) with Torn's own score per employee. No
-    // Torn calls: it uses the record just stored. Shown here as read from the Hub.
-    function effCheckBlock() {
-        const C = state.effCheck, B = state.wsBonus || {};
-        const tag = B.verified ? '<span class="tcd-tag" style="background:#16301f;color:#6ee7a0 !important;">HR Management ✓ +20% work stats</span>'
-                               : '<span class="tcd-tag" style="background:#33270f;color:#f0a020 !important;">HR Management not verified</span>';
-        let inner;
-        if (!C) inner = '<div class="tcd-note">Runs after the next daily read: the Hub compares its working-stats estimate for each employee with Torn\'s own score.</div>';
-        else {
-            const all = C.compared && C.match === C.compared;
-            const diffs = (C.diffs || []).map(x => {
-                const d = x.est - x.torn;
-                return `<div class="tcd-note" style="margin:2px 0 0;">${escapeHTML(x.name)} <span style="color:#9a9aa3;">(${escapeHTML(x.position)})</span> — estimate ${x.est}, Torn ${x.torn} <b style="color:#f0a020;">${d > 0 ? '+' : ''}${d}</b></div>`;
-            }).join('');
-            const n = [];
-            if (C.moved) n.push(C.moved + ' changed role since the day before (not compared)');
-            if (C.unknown) n.push(C.unknown + ' in a role with no stat requirement');
-            if (!B.verified) n.push(B.err ? 'BUS2110 couldn\'t be checked: ' + escapeHTML(B.err) : 'BUS2110 isn\'t on the director\'s completed courses, so no bonus is counted');
-            inner = `<div style="font-weight:700;color:${all ? '#6ee7a0' : '#f0a020'} !important;font-size:12px;">${all ? '✓ ' : ''}${C.match} of ${C.compared} employees match Torn's working-stats score${C.day ? ' (' + escapeHTML(histDM(C.day)) + ')' : ''}</div>`
-                  + diffs + (n.length ? `<div class="tcd-note" style="margin-top:4px;">${n.join(' · ')}.</div>` : '');
-        }
-        return `<div style="border-top:1px solid #2a2a31;margin-top:8px;padding-top:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;"><b style="color:#e8e8ea;font-size:12px;">Efficiency check</b>${tag}</div>${inner}</div>`;
-    }
-
     function renderCurrentRoster(body, tabs) {
         const emps = empList();
         emps.forEach(e => {
@@ -3362,7 +3348,6 @@
                 <td class="num" style="font-weight:700;color:${tInact<0?'#f87171':'#e8e8ea'} !important;">${fmt(tInact)}</td>
                 <td></td>
             </tr></tfoot></table></div>`}
-            ${effCheckBlock()}
             <div style="border-top:1px solid #2a2a31;margin-top:2px;padding-top:8px;">
                 <div class="tcd-note"><b>WS</b>=working stats · <b>Mgmt</b>=management · <b>Inact</b>=inactivity debuff. The <b>Totals</b> row sums each column, and <b>Debuff cost</b> shows what average effectiveness would be without addiction and inactivity. Breakdown is Torn's own data.${ui.narrow ? '' : ' Click any header to sort.'}</div>
             </div>`;
@@ -3762,8 +3747,8 @@
             }).join(' · ');
             const gain = homeReqs.reduce((t, r) => t + effPerStat(st[r.stat], r.req), 0)
                        - homeReqs.reduce((t, r) => t + effPerStat(baseStats[r.stat], r.req), 0);
-            const belowP = baseStats[homeReqs[0].stat] < homeReqs[0].req;
-            const belowCount = homeReqs.filter(r => baseStats[r.stat] < r.req).length;
+            const belowP = belowReq(baseStats[homeReqs[0].stat], homeReqs[0].req);
+            const belowCount = homeReqs.filter(r => belowReq(baseStats[r.stat], r.req)).length;
             return { id: e.id, name: e.name || e.id, suggested: sw.best.pos,
                      isHome: sw.best.pos === e.position, gain, parts,
                      below: belowP, belowCount, reqCount: homeReqs.length };
@@ -4038,7 +4023,7 @@
             const last = e.last_action?.timestamp || 0;
             const idleDays = last ? Math.floor((now - last) / 86400) : null;
             const rs = reqStatsFor(e.position);
-            const short = rs.filter(r => Number(e[STAT_FIELD[r.stat]] || 0) < r.req);
+            const short = rs.filter(r => belowReq(e[STAT_FIELD[r.stat]], r.req));
             const t2r = short.length ? trainsToMeetHomeReqs(e, e.position, e.position) : null;
             const st = settleInfo(e);
             const issues = [];
@@ -4178,7 +4163,7 @@
                     ${advCell('Addict', r.addiction || 0, r.addiction < 0 ? 'color:#f87171 !important;' : '')}
                     ${advCell('Inact', r.inactivity || 0, r.inactivity < 0 ? 'color:#f87171 !important;' : '')}
                     ${advCell('Stats required', r.short.length
-                        ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]] || 0))}/${shortNum(x.req)}`).join('<br>')
+                        ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]] || 0))}/${shortNum(statNeeded(x.req))}`).join('<br>')
                         : 'met', r.short.length ? 'color:#f0c060 !important;line-height:1.35;' : 'color:#4ade80 !important;')}
                     ${advCell('Trains to req', r.trainsToReq === null ? '—' : (r.trainsToReq === Infinity ? 'n/a' : fmt(r.trainsToReq)))}
                     ${advCell('Settle', !r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80 !important;">full</span>'
@@ -4194,7 +4179,7 @@
                 <td class="num" style="color:${r.addiction<0?'#f87171':'#e8e8ea'} !important;">${r.addiction||0}</td>
                 <td class="num" style="color:${r.inactivity<0?'#f87171':'#e8e8ea'} !important;">${r.inactivity||0}</td>
                 <td style="color:#f0c060;">${r.short.length
-                    ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]]||0))}/${shortNum(x.req)}`).join('<br>')
+                    ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]]||0))}/${shortNum(statNeeded(x.req))}`).join('<br>')
                     : '<span style="color:#4ade80;">met</span>'}</td>
                 <td class="num">${r.trainsToReq===null?'—':(r.trainsToReq===Infinity?'n/a':fmt(r.trainsToReq))}</td>
                 <td class="num">${!r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80;">full</span>'
@@ -4742,7 +4727,7 @@
         const scored = positions.map(pos => {
             const reqs = reqStatsFor(pos);
             const ws = reqs.reduce((t, r) => t + effPerStat(stats[r.stat], r.req), 0);
-            const short = reqs.filter(r => stats[r.stat] < r.req);
+            const short = reqs.filter(r => belowReq(stats[r.stat], r.req));
             // Management applies only while short of a requirement.
             return { pos, ws, short, reqs };
         }).sort((a, b) => b.ws - a.ws);
@@ -5075,7 +5060,7 @@
         return positions.map(pos => {
             const reqs = reqStatsFor(pos);
             return { pos, ws: reqs.reduce((t, r) => t + effPerStat(stats[r.stat], r.req), 0),
-                     short: reqs.filter(r => stats[r.stat] < r.req) };
+                     short: reqs.filter(r => belowReq(stats[r.stat], r.req)) };
         }).sort((x, y) => y.ws - x.ws)[0];
     }
     // v1.86.0: one line for the card ("Best fit <position> <eff> · requirements").
@@ -5594,7 +5579,7 @@
             const scored = positions.map(pos => {
                 const reqs = reqStatsFor(pos);
                 const ws = reqs.reduce((t, r) => t + effPerStat(stats[r.stat], r.req), 0);
-                const short = reqs.filter(r => stats[r.stat] < r.req);
+                const short = reqs.filter(r => belowReq(stats[r.stat], r.req));
                 return { pos, ws, short, reqs };
             }).sort((x, y) => y.ws - x.ws);
             const best = scored[0];
@@ -5624,7 +5609,7 @@
             <td class="num">${shortNum(r.stats.end)}</td>
             <td><b style="color:#f0a020;">${escapeHTML(r.best.pos)}</b>
                 <div style="color:#8a8a94;font-size:10px;">${r.best.short.length
-                    ? `short: ${r.best.short.map(x=>`${STAT_ABBR[x.stat]} ${shortNum(stats0(r,x.stat))}/${shortNum(x.req)}`).join(' · ')}`
+                    ? `short: ${r.best.short.map(x=>`${STAT_ABBR[x.stat]} ${shortNum(stats0(r,x.stat))}/${shortNum(statNeeded(x.req))}`).join(' · ')}`
                     : '<span style="color:#4ade80;">meets all requirements</span>'}</div></td>
             <td class="num" style="color:${effColor(r.best.ws)} !important;font-weight:700;">${fmt(r.best.ws)}</td>
             <td>${r.runnerUp ? `${escapeHTML(r.runnerUp.pos)}<div style="color:#8a8a94;font-size:10px;">${fmt(r.runnerUp.ws)} eff</div>` : '—'}</td>

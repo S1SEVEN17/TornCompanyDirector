@@ -430,7 +430,7 @@ ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") &
   const c9 = kvv("effchk:900");
   ok(c9 && c9.m === 1 && c9.compared === 1 && c9.match === 0 && c9.diffs.length === 1 && c9.diffs[0].est === 90 && c9.diffs[0].torn === 92 && c9.diffs[0].name === "Wren",
      "efficiency check: estimate vs Torn's score per employee, a difference listed (no bonus: 90 vs 92)");
-  ok(ov.ws_bonus && ov.ws_bonus.m === 1 && ov.ws_bonus.verified === false && ov.eff_check && ov.eff_check.compared === 1, "overview: HR Management multiplier + last check");
+  ok(ov.ws_bonus && ov.ws_bonus.m === 1 && ov.ws_bonus.verified === false && !("eff_check" in ov), "overview: HR Management multiplier (the check isn't sent - no panel)");
   ok(q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 900 AND kind = 'effcheck' AND ok = 0")[0].c >= 1, "efficiency check logged (a difference is a note)");
   // not verified -> asked again at most once an hour
   env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
@@ -451,8 +451,8 @@ ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") &
   ok(pr2.ok && pr2.result.company === "done" && c2 && c2.m === 1.2 && c2.verified && c2.compared === 1 && c2.match === 1 && !c2.diffs.length && !calls.some(x => x.includes("education")),
      "verified: the daily check counts x1.2 and matches Torn (92); Torn isn't asked about BUS2110 again");
   const lt = await post("/api", {s: f1.session, op: "latest"});
-  ok(lt.ws_bonus && lt.ws_bonus.m === 1.2 && lt.ws_bonus.verified && lt.eff_check && lt.eff_check.match === 1, "latest (the script's read) carries the multiplier + last check");
-  ok(homeT.includes("function effCheckCard(") && homeT.includes("HR Management ✓ +20% work stats"), "page: efficiency check card on Employees");
+  ok(lt.ws_bonus && lt.ws_bonus.m === 1.2 && lt.ws_bonus.verified && !("eff_check" in lt), "latest (the script's read) carries the multiplier");
+  ok(!homeT.includes("effCheckCard") && !homeT.includes("Efficiency check"), "page: no efficiency check panel");
 }
 ok(ov.ok && ov.days.length === 3 && ov.days[0].income != null && ov.days[0].profit === ov.days[0].income && ov.more === 0, "overview: a summary per stored day (no wages/ads in the fake -> profit = income)");
 ok(ov.employees.length === 2 && ov.employees[0].name === "Harlan" && ov.latest && ov.latest.day === rows900()[2].day && ov.latest.staff_from === "record", "overview: employees from the newest collected record (no staff update on it yet)");

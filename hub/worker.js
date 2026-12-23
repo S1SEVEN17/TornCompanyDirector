@@ -784,8 +784,12 @@ async function pullStaff(env, u) {
 //  C  The backup check: after every daily read (no extra Torn call - it uses the record just stored), each
 //     employee's modelled working stats (the equation with the bonus above) is compared with Torn's own score
 //     (effectiveness.working_stats). Employees whose role changed since the previous record are left out (Torn's
-//     score can lag a role change). kv 'effchk:<company>' = the latest result; a line in the collection log; shown on
-//     the Hub's Employees tab and the script's Employees tab.
+//     score can lag a role change). kv 'effchk:<company>' = the latest result + a line in the collection log.
+//     NO PANEL - user, Dec 22 2026: "I dont want the efficiency check panel, just run an occasional check and
+//     determine if the equation remains true. It is accurate enough so far to base most decisions on it, but over
+//     time if anything is determined to be wrong, we can fix it then." The Status action prints its counts.
+//     "Use this new equation as the backbone for determining positions within the company on both the script and
+//     HUB": the page's effPerStat (Suggested roster, value watch) takes the same multiplier.
 // =====================================================================================================
 const WS_BONUS_M = 1.2;                    // BUS2110: "a 20% passive bonus to employee working stats"
 const HRM_CODE = "BUS2110";
@@ -1677,9 +1681,9 @@ async function doApi(env, ctx, req) {
     let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
     let staff = null; try { staff = r.staff ? JSON.parse(r.staff) : null; } catch (e) { staff = null; }
     // staff = the newest 15-minute staff update (employees + trains), shown by the script over the day's record
-    // Dec 22 2026: ws_bonus = the HR Management multiplier for the equation; eff_check = the last efficiency check (C)
+    // Dec 22 2026: ws_bonus = the HR Management multiplier for the equation (the efficiency check stays on the Hub)
     return json({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left,
-      ws_bonus: await wsBonus(env, u.pid), eff_check: await kvRead(env, "effchk:" + u.company_id)});
+      ws_bonus: await wsBonus(env, u.pid)});
   }
 
   // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
@@ -1908,7 +1912,7 @@ async function doApi(env, ctx, req) {
       total.net = total.boughtUnknown ? null : total.income - total.wages - total.ads - total.bought; }
     return json({ok: true, days: days.map(x => { const y = Object.assign({}, x); delete y.stock; delete y.sv; return y; }), latest, employees, log, more: left ? left.n : 0, total,
       type: u.company_type || null, created, created_at, first_report,
-      ws_bonus: await wsBonus(env, u.pid), eff_check: await kvRead(env, "effchk:" + cid)});   // Dec 22 2026 (see HR MANAGEMENT BONUS)
+      ws_bonus: await wsBonus(env, u.pid)});   // Dec 22 2026: the HR Management multiplier (see HR MANAGEMENT BONUS)
   }
 
   // BREAK EVEN (Dec 20 2026 - user: "I want directors to be able to set a "Break Even" point ... company purchase price
@@ -3097,23 +3101,8 @@ const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Posit
 OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
 const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s bad";return c};
 tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
-w.append(t);app.append(w);app.append(effCheckCard());
+w.append(t);app.append(w);
 const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
-/* EFFICIENCY CHECK (Dec 22 2026, user: "A, with C running as a backup check occasionally"): after each daily read the
-   Hub compares the equation's working-stats score (with the HR Management bonus when BUS2110 is verified) with
-   Torn's own score for every employee (op overview: eff_check, ws_bonus). No Torn calls. */
-function effCheckCard(){const C=OV.eff_check,B=OV.ws_bonus||{},c=el("div","card effchk");c.style.marginTop="12px";
-const top=el("div");top.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap";
-top.append(el("b","","Efficiency check"),el("span","tag "+(B.verified?"ok":"am"),B.verified?"HR Management ✓ +20% work stats":"HR Management not verified"));c.append(top);
-if(!C){c.append(el("p","dim","Runs after the next daily read: the Hub's working-stats estimate for each employee is compared with Torn's own score."));return c}
-const all=C.compared&&C.match===C.compared;
-c.append(el("p",all?"ok":"amber",(all?"✓ ":"")+C.match+" of "+C.compared+" employees match Torn's working-stats score"+(C.day?" ("+md(C.day)+")":"")+"."));
-if(C.diffs&&C.diffs.length){const t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Estimate</th><th>Torn</th><th>Off by</th></tr>";
-C.diffs.forEach(x=>{const tr=el("tr"),d=x.est-x.torn;tr.append(el("td","",x.name),el("td","dim",x.position),el("td","",String(x.est)),el("td","",String(x.torn)),el("td","amber",(d>0?"+":"")+d));t.append(tr)});
-const w=el("div","tw");w.append(t);c.append(w)}
-const n=[];if(C.moved)n.push(C.moved+" changed role since the day before (not compared)");if(C.unknown)n.push(C.unknown+" in a role with no stat requirement");
-if(!B.verified)n.push(B.err?"BUS2110 couldn't be checked: "+B.err:"BUS2110 isn't on the director's completed courses, so no bonus is counted");
-if(n.length)c.append(el("p","dim",n.join(" · ")+"."));return c}
 function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?!(ME.warning&&(ME.warning.kind==="key"||ME.warning.kind==="level")):m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
 tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
