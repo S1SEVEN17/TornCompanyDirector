@@ -43,7 +43,8 @@
  *     it was once per 10 minutes - 0.11.1 only changes this wording, the limit itself is the Hub's).
  *   - 0.12.0 (Dec 22 2026): the work-stat equation counts the director's HR Management (BUS2110) 20% bonus once the
  *     Hub has verified it from Torn (ws_bonus in op latest), and it is the backbone for every position decision -
- *     roster, Suggested roster, training, hiring and every "below requirements" check (statNeeded / belowReq).
+ *     roster, Suggested roster, best position, training, advisor and hiring scores. "Below requirements" checks still
+ *     use Torn's base requirements and the reported stats (user: "not the boosted amount") - see belowReq.
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
@@ -1372,16 +1373,14 @@
         const ratio = s / req;
         return Math.floor(Math.min(45, (45 / req) * s) + Math.max(0, 5 * (Math.log(ratio) / Math.log(2))));
     }
-    // 0.12.0 — REQUIREMENTS BY THE EQUATION. User, Dec 22 2026: "Use this new
-    // equation as the backbone for determining positions within the company on both
-    // the script and HUB." A requirement is met where the equation's main part
-    // reaches its cap: stat x wsBonusM() >= req. So with HR Management verified an
-    // employee needs ceil(req / 1.2) of the raw stat (834 for a 1,000 requirement),
-    // not the full requirement. Every "below requirements" check, trains-to-meet
-    // count and "short: X/Y" label uses these two helpers (Y = the raw stat needed).
-    // The -1e-9 keeps exact multiples exact (1200 / 1.2 must give 1000, not 1001).
-    function statNeeded(req) { return Math.ceil(req / wsBonusM() - 1e-9); }
-    function belowReq(stat, req) { return Number(stat || 0) < statNeeded(req); }
+    // REQUIREMENTS ARE NOT BOOSTED. User, Dec 22 2026: '"Below requirements" should
+    // still use the base requirements and actual reported stats, not the boosted
+    // amount.' The HR Management multiplier only goes into the equation's score
+    // (effPerStat above, which picks positions). Every "below requirements" check,
+    // trains-to-meet count and "short: X/Y" label compares the stat Torn reports with
+    // Torn's own requirement, unchanged. (0.12.0 briefly used stat x 1.2 here before
+    // release - don't bring that back.)
+    function belowReq(stat, req) { return Number(stat || 0) < req; }
 
     function reqStatsFor(position) {
         const c = settings.positions[position];
@@ -1660,7 +1659,7 @@
         let maxTrains = 0, reachable = true;
         const parts = homeReqs.map(r => {
             const sv = Number(emp[STAT_FIELD[r.stat]] || 0);
-            const deficit = Math.max(0, statNeeded(r.req) - sv);   // 0.12.0: the raw stat the equation needs
+            const deficit = Math.max(0, r.req - sv);
             if (deficit === 0) return { stat: r.stat, trains: 0, met: true };
             const g = gainOf(r.stat);
             if (g === 0) { reachable = false; return { stat: r.stat, trains: Infinity, met: false }; }
@@ -4163,7 +4162,7 @@
                     ${advCell('Addict', r.addiction || 0, r.addiction < 0 ? 'color:#f87171 !important;' : '')}
                     ${advCell('Inact', r.inactivity || 0, r.inactivity < 0 ? 'color:#f87171 !important;' : '')}
                     ${advCell('Stats required', r.short.length
-                        ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]] || 0))}/${shortNum(statNeeded(x.req))}`).join('<br>')
+                        ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]] || 0))}/${shortNum(x.req)}`).join('<br>')
                         : 'met', r.short.length ? 'color:#f0c060 !important;line-height:1.35;' : 'color:#4ade80 !important;')}
                     ${advCell('Trains to req', r.trainsToReq === null ? '—' : (r.trainsToReq === Infinity ? 'n/a' : fmt(r.trainsToReq)))}
                     ${advCell('Settle', !r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80 !important;">full</span>'
@@ -4179,7 +4178,7 @@
                 <td class="num" style="color:${r.addiction<0?'#f87171':'#e8e8ea'} !important;">${r.addiction||0}</td>
                 <td class="num" style="color:${r.inactivity<0?'#f87171':'#e8e8ea'} !important;">${r.inactivity||0}</td>
                 <td style="color:#f0c060;">${r.short.length
-                    ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]]||0))}/${shortNum(statNeeded(x.req))}`).join('<br>')
+                    ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]]||0))}/${shortNum(x.req)}`).join('<br>')
                     : '<span style="color:#4ade80;">met</span>'}</td>
                 <td class="num">${r.trainsToReq===null?'—':(r.trainsToReq===Infinity?'n/a':fmt(r.trainsToReq))}</td>
                 <td class="num">${!r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80;">full</span>'
@@ -5609,7 +5608,7 @@
             <td class="num">${shortNum(r.stats.end)}</td>
             <td><b style="color:#f0a020;">${escapeHTML(r.best.pos)}</b>
                 <div style="color:#8a8a94;font-size:10px;">${r.best.short.length
-                    ? `short: ${r.best.short.map(x=>`${STAT_ABBR[x.stat]} ${shortNum(stats0(r,x.stat))}/${shortNum(statNeeded(x.req))}`).join(' · ')}`
+                    ? `short: ${r.best.short.map(x=>`${STAT_ABBR[x.stat]} ${shortNum(stats0(r,x.stat))}/${shortNum(x.req)}`).join(' · ')}`
                     : '<span style="color:#4ade80;">meets all requirements</span>'}</div></td>
             <td class="num" style="color:${effColor(r.best.ws)} !important;font-weight:700;">${fmt(r.best.ws)}</td>
             <td>${r.runnerUp ? `${escapeHTML(r.runnerUp.pos)}<div style="color:#8a8a94;font-size:10px;">${fmt(r.runnerUp.ws)} eff</div>` : '—'}</td>
