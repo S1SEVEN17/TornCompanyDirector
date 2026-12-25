@@ -84,5 +84,24 @@ if (sundays.length >= 2) {
   // excluding 0-star (mostly inactive) companies
   const S1 = samples.filter(s => s.before > 0); console.log(`STARS without 0★: ${S1.length} companies, baseline "no change" ${(S1.filter(s => !mv(s)).length / S1.length * 100).toFixed(1)}%`);
 }
+// H4 (Dec 25 2026): does moving UP need a weekly income that would hold the next star? For each group (type, star r)
+// the "hold line" of star r+1 = the weekly income of the lowest company there that did NOT drop. Test: up-movers vs
+// stayers against that line, and the share of each group that moved up / down.
+{ const G = new Map(); samples.forEach(s => { const k = s.sun + ":" + s.type + ":" + s.before; if (!G.has(k)) G.set(k, []); G.get(k).push(s); });
+  const hold = k => { const g = G.get(k); if (!g) return null; const keep = g.filter(s => mv(s) >= 0).map(s => s.w); return keep.length ? Math.min(...keep) : null; };
+  let up_above = 0, up_below = 0, st_above = 0, st_below = 0, noLine = 0;
+  G.forEach((g, k) => { const [sun, type, r] = k.split(":"); const line = hold(sun + ":" + type + ":" + (Number(r) + 1));
+    g.forEach(s => { if (mv(s) < 0) return; if (line == null) { noLine++; return; } const above = s.w >= line;
+      if (mv(s) > 0) above ? up_above++ : up_below++; else above ? st_above++ : st_below++; }); });
+  console.log(`STARS H4 vs the next star's hold line: up-movers above it ${up_above}, below it ${up_below} | stayers above it ${st_above}, below it ${st_below} | no line (top star / empty) ${noLine}`);
+  // H4b: the same against the next star's MEDIAN weekly
+  let a = 0, b = 0, c = 0, d = 0;
+  G.forEach((g, k) => { const [sun, type, r] = k.split(":"); const n = G.get(sun + ":" + type + ":" + (Number(r) + 1)); if (!n) return; const ws = n.map(s => s.w).sort((x, y) => x - y), med = ws[Math.floor(ws.length / 2)];
+    g.forEach(s => { if (mv(s) < 0) return; const above = s.w >= med; if (mv(s) > 0) above ? a++ : b++; else above ? c++ : d++; }); });
+  console.log(`STARS H4b vs the next star's median: up-movers above ${a}, below ${b} | stayers above ${c}, below ${d}`);
+  // the bottom-k rule for DOWN, as a cut: the down share per star is the same on both Sundays?
+  ["2026-12-13", "2026-12-20"].forEach(sun => { const row = []; for (let r = 1; r <= 10; r++) { let n = 0, dn = 0, up = 0; G.forEach((g, k) => { if (!k.startsWith(sun + ":") || !k.endsWith(":" + r)) return; n += g.length; dn += g.filter(s => mv(s) < 0).length; up += g.filter(s => mv(s) > 0).length; }); if (n) row.push(r + "★ ↓" + (dn / n * 100).toFixed(0) + "% ↑" + (up / n * 100).toFixed(0) + "%"); }
+    console.log(`STARS shares on ${sun}: ${row.join(" | ")}`); });
+}
 // baseline: predict "no change"
 console.log(`STARS baseline "no change": ${(samples.filter(s => !mv(s)).length / samples.length * 100).toFixed(1)}% right`);
