@@ -45,7 +45,7 @@ let dead = new Set(), calls = [], callKeys = [], fieldSize = 230, failSearchOnce
 // Dec 19 2026: Rankings band reads - companies Torn has "processed" today show a changed daily income in the search
 const bandDone = new Set();
 // stale = Torn still shows yesterday's figures (its report for this company not processed yet); trainsLeft = trains
-let stale = false, trainsLeft = 9, mockRating = 7, mockWs = 92, hrmDone = new Set([974757]);   // mockWs (Dec 22 2026): Torn's working-stats score for "Wren"   // mockRating (Dec 20 2026): the star rating /company/ answers
+let stale = false, trainsLeft = 9, mockRating = 7, mockWs = 92, hrmDone = new Set([974757]), mockNewsNoReport = false;   // mockWs (Dec 22 2026): Torn's working-stats score for "Wren"   // mockRating (Dec 20 2026): the star rating /company/ answers
 // Dec 18 2026: the employee value watch's v2 company/employees (director view: stats, effectiveness breakdown, wage, value)
 let vwSecretary = false;
 const vwEmps = [
@@ -59,7 +59,9 @@ globalThis.fetch = async url => {
   if (u.searchParams.get("comment") !== "TornCompanyDirector") throw new Error("missing comment on " + u.pathname);
   const J = o => new Response(JSON.stringify(o));
   if (!who || dead.has(key)) return J({error: {code: 2, error: "Incorrect key"}});
-  if (u.pathname === "/user/") return J({player_id: who.pid, name: who.name, job: who.job});
+  // Dec 25 2026: the sign-in read asks for profile,education in one call (BUS2110 from education_completed)
+  if (u.pathname === "/user/") return J(Object.assign({player_id: who.pid, name: who.name, job: who.job},
+    /education/.test(u.searchParams.get("selections") || "") ? {education_completed: hrmDone.has(who.pid) ? [2, 11, 23] : [2, 11]} : {}));
   const um = /^\/user\/(\d+)$/.exec(u.pathname);
   if (um) return um[1] === "404" ? J({error: {code: 6, error: "Incorrect ID"}}) : J({player_id: Number(um[1]), name: "P" + um[1], level: 12, age: 300, last_action: {timestamp: 1, status: "Offline"}, job: {job: "None"}, status: {state: "Okay"}, secret: "not passed on"});
   if (u.pathname === "/v2/company/applications") return J({applications: [{user: {id: 9, name: "Applicant"}, status: "active"}]});
@@ -77,11 +79,17 @@ globalThis.fetch = async url => {
     if (who.job.job !== "Director") return J({error: {code: 7, error: "Incorrect ID-entity relation"}});
     // the day's figures change every report day (so the rollover check sees a new day), unless `stale`
     const dn = Math.floor((Date.now() - 18 * 3600e3) / 864e5) - (stale ? 1 : 0), v = (dn % 100) * 1000;
-    return J({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: mockRating, weekly_income: 512000000 + v, daily_income: 78300000 + v,
+    return J(Object.assign({company: {ID: who.job.company_id, name: who.job.company_name, company_type: 37, rating: mockRating, weekly_income: 512000000 + v, daily_income: 78300000 + v,
       weekly_customers: 480, daily_customers: 73, employees_hired: 6}, company_detailed: {company_funds: 1, trains_available: trainsLeft},
       company_employees: {101: {name: "Harlan", manual_labor: 1000 + (9 - trainsLeft) * 50},
         // Dec 22 2026: an employee with Torn's working-stats score, for the efficiency check (Guard: man 1000, end 2000)
-        102: {name: "Wren", position: "Guard", manual_labor: 1000, intelligence: 10, endurance: 2000, effectiveness: {working_stats: mockWs, total: mockWs + 10}}}, company_stock: {}});
+        102: {name: "Wren", position: "Guard", manual_labor: 1000, intelligence: 10, endurance: 2000, effectiveness: {working_stats: mockWs, total: mockWs + 10}}}, company_stock: {}},
+      // Dec 25 2026: ONE call - applications and news in v1 shapes when asked for (COMPANY_SEL); the daily sales report is
+      // dated at the report it belongs to (18:01 TCT of report day dn), so a `stale` read carries yesterday's
+      /applications/.test(u.searchParams.get("selections") || "") ? {
+        applications: {9: {userID: 9, name: "Applicant", level: 5, stats: {manual_labor: 1, intelligence: 2, endurance: 3}, message: "hi", expires: 2000000000, status: "active"}},
+        news: Object.assign({n1: {news: "<a href='x'>Saturday</a> report: We had a total of 73 customers and made a gross income of $78,300,000.", timestamp: Math.floor((dn * 864e5 + 18 * 3600e3) / 1000) + 60}},
+          mockNewsNoReport ? {} : {}), } : {}));
   }
   // Dec 17 2026: Torn's daily company snapshot (CSV) - the 230 type-37 companies, the two Hub companies (their daily
   // income matching what /company/ answers, for the "own check"), and three type-38 companies, one with a quoted name.
@@ -245,18 +253,18 @@ ok((await post("/api", {s: a.session, op: "pull"})).status === 409, "pull refuse
 
 // 7. pull limit + forget
 const p1 = await post("/api", {s: b.session, op: "pull"}), p2 = await post("/api", {s: b.session, op: "pull"});
-ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0 && p2.retry_in <= 60000, "Update HUB on a stored day: staff update, then rate limited (once a minute)");
+ok(p1.ok && p1.result.company === "have" && p1.result.staff === "done" && p2.status === 429 && p2.retry_in > 0 && p2.retry_in <= 60000, "Update HUB on a stored day: a live reading, then rate limited (once a minute)");
 ok((await post("/api", {s: b.session, op: "me"})).pull_ready_in > 0, "me says when Update HUB is available again");
-// Dec 20 2026: a staff update reads the star rating in the same request and corrects the day's record (no extra call)
+// Dec 20 2026: a live reading carries the star rating and corrects the day's record (no extra call); Dec 25: one combined call
 { mockRating = 8; env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE company_id = 700").run(); calls = [];
   const pr = await post("/api", {s: b.session, op: "pull"});
   const rr = q("SELECT rating, data, summary FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
-  ok(pr.ok && pr.result.staff === "done" && calls.filter(c => c.startsWith("/company/")).length === 1 && rr.rating === 8 && JSON.parse(rr.data).company.rating_before === 7 && JSON.parse(rr.summary).rating === 8
-     && q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 700 AND kind = 'rating' AND note LIKE '%7★ → 8★%staff update%'")[0].c === 1,
-     "staff update: the star rating changed after the report (7★ → 8★) is put on the day's record, one Torn call");
+  ok(pr.ok && pr.result.staff === "done" && calls.filter(c => c.startsWith("/company/")).length === 1 && calls.length === 1 && rr.rating === 8 && JSON.parse(rr.data).company.rating_before === 7 && JSON.parse(rr.summary).rating === 8
+     && q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 700 AND kind = 'rating' AND note LIKE '%7★ → 8★%Update HUB%'")[0].c === 1,
+     "live reading: the star rating changed after the report (7★ → 8★) is put on the day's record, one Torn call in all");
   mockRating = 7; }
 const kept700 = q("SELECT data, source, staff_at, trains_left FROM company_day WHERE company_id = 700 ORDER BY day DESC LIMIT 1")[0];
-ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the staff update sits beside it");
+ok(["timer", "retry"].includes(kept700.source) && kept700.staff_at > 0 && kept700.trains_left === 9, "a stored day's record is never re-read; the live reading sits beside it");
 // 7b. account: data summary, per-day delete, delete all, logout keeps days, logout_delete wipes; cookie flow
 const dsum = await post("/api", {s: b.session, op: "data"});
 ok(dsum.ok && dsum.days.length === 2 && dsum.bytes > 0 && dsum.field.days === 2 && dsum.field.companies === 232, "data: stored days + shared field summary");
@@ -366,7 +374,7 @@ await post("/api", {s: sx.session, op: "settings_put", updated: 3000, data: {a: 
 await post("/api", {s: sx.session, op: "logout_delete", confirm: "DELETE"});
 ok(q("SELECT COUNT(*) c FROM user_settings WHERE pid = 555")[0].c === 0, "Stop Collection & Delete Data removes synced settings");
 
-// 7g. Dec 7 2026: the 18:05 window with the rollover check, and the 15-minute staff updates until 0 trains
+// 7g. Dec 7 2026: the 18:05 window with the rollover check; Dec 25 2026: the hourly backup, the script's push
 dead.clear(); stale = false; trainsLeft = 9;
 KEYS.FFFFFFFFFFFFFFFF = {pid: 666, name: "Director6", job: {job: "Director", company_id: 900, company_name: "Window Co", company_type: 37}, level: 3};
 const f1 = await post("/login", {key: "FFFFFFFFFFFFFFFF"}); await settle();
@@ -375,34 +383,49 @@ const nextDay = new Date(Date.parse(fday0 + "T12:00:00Z") + 864e5).toISOString()
 const atN = (hh, mm) => Date.parse(nextDay + "T" + hh + ":" + mm + ":00Z");
 const rows900 = () => q("SELECT day, source, trains_left, staff_at FROM company_day WHERE company_id = 900 ORDER BY day");
 const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); };
+const ALL = "/company/?profile,detailed,employees,stock,applications,news";
+// the reading the script would send: Torn's own answer to the same combined call (the mock, with Director6's key)
+const scriptReading = async () => (await fetch("https://api.torn.com/company/?selections=profile,detailed,employees,stock,applications,news&key=FFFFFFFFFFFFFFFF&comment=TornCompanyDirector")).json();
 // keep the other signed-in companies out of the counts
 env.DB._db.prepare("UPDATE users SET key_state = 'none' WHERE pid <> 666").run();
-await tick("17", "45");
-ok(rows900().length === 1 && calls.filter(c => c.startsWith("/company/")).length === 1, "17:45: yesterday's day still gets its 15-minute staff update (trains left)");
+await tick("17", "00");
+ok(rows900().length === 1 && calls.filter(c => c === ALL).length === 1 && calls.length === 1 && rows900()[0].staff_at === atN("17", "00"), "17:00: hourly backup - one combined call, kept as yesterday's live reading");
+await tick("17", "30");
+ok(calls.length === 0, "17:30: no hourly backup (on the hour only)");
 stale = true;
 await tick("18", "05");
-ok(rows900().length === 1 && calls.filter(c => c.startsWith("/company/")).length === 1, "18:05: Torn still shows yesterday's figures -> nothing stored");
+ok(rows900().length === 1 && calls.filter(c => c === ALL).length === 1 && calls.length === 1, "18:05: the sales report in the news is yesterday's -> nothing stored, one call");
 await tick("18", "10");
 ok(rows900().length === 1, "18:10: still not processed -> still nothing stored");
 stale = false;
 await tick("18", "15");
-ok(rows900().length === 2 && rows900()[1].day === nextDay && rows900()[1].source === "retry" && rows900()[1].trains_left === 9, "18:15: Torn processed the day -> stored (retry), trains noted");
+ok(rows900().length === 2 && rows900()[1].day === nextDay && rows900()[1].source === "retry" && rows900()[1].trains_left === 9 && calls.filter(c => c.startsWith("/company/")).length === 1, "18:15: Torn processed the day -> stored (retry) from one call, trains noted");
+{ const d = JSON.parse(q("SELECT data FROM company_day WHERE company_id = 900 AND day = ?", nextDay)[0].data);
+  ok(d.applications_v2.length === 1 && d.applications_v2[0].player.id === 9 && d.applications_v2[0].expires_at === 2000000000 && d.news_v2[0].text.startsWith("Saturday report")
+     && !d.applications && !d.news, "the combined read stores applications and news in the old shapes (tags stripped)"); }
 await tick("18", "20");
-ok(calls.filter(c => c.startsWith("/company/")).length === 0, "18:20: day stored, no staff update due yet -> no Torn call");
+ok(calls.length === 0, "18:20: day stored -> no Torn call");
 trainsLeft = 4;
-await tick("18", "30");
-ok(calls.filter(c => c === "/company/?profile,detailed,employees").length === 1 && rows900()[1].trains_left === 4, "18:30: staff update (one call: profile+detailed+employees), 4 trains left");
+await tick("19", "00");
+ok(calls.length === 0, "19:00: hourly backup skipped - the record is under an hour old");
+await tick("20", "00");
+ok(calls.filter(c => c === ALL).length === 1 && rows900()[1].trains_left === 4, "20:00: hourly backup, 4 trains left");
 const lat = await post("/api", {s: f1.session, op: "latest"});
-ok(lat.ok && lat.staff && lat.staff.trains_left === 4 && lat.staff.company_employees[101].manual_labor === 1250 && lat.data.company_detailed.trains_available === 9, "latest: the day's record unchanged + the newest staff update beside it");
-await tick("18", "35");
-ok(calls.length === 0 || calls.every(c => !c.startsWith("/company/")), "18:35: next staff update not due (15 minutes)");
-trainsLeft = 0;
-await tick("18", "45");
-ok(rows900()[1].trains_left === 0, "18:45: staff update sees 0 trains");
-await tick("19", "00"); await tick("19", "15"); await tick("21", "00");
-ok(calls.filter(c => c.startsWith("/company/")).length === 0, "0 trains left: no more staff updates that day");
+ok(lat.ok && lat.staff && lat.staff.trains_left === 4 && lat.staff.company_employees[101].manual_labor === 1250 && lat.staff.company_stock && lat.staff.news_v2 && lat.data.company_detailed.trains_available === 9,
+   "latest: the day's record unchanged + the newest live reading (the whole company) beside it");
+// the script's refresh: Torn read on the device, sent here
+trainsLeft = 0; Date.now = () => atN("20", "30");
+const rd = await scriptReading();
+const ps = await post("/api", {s: f1.session, op: "push", data: rd});
+ok(ps.ok && ps.result === "done" && ps.staff && ps.staff.trains_left === 0 && ps.staff.source === "script" && ps.data.company_detailed.trains_available === 9, "push: the script's reading is the live reading; the day's record unchanged; answers like latest");
+ok((await post("/api", {s: f1.session, op: "push", data: rd})).status === 429, "push: at most every 20 seconds");
+Date.now = () => atN("20", "31");
+ok((await post("/api", {s: f1.session, op: "push", data: Object.assign({}, rd, {company: Object.assign({}, rd.company, {ID: 123})})})).status === 409, "push: only your own company");
+ok((await post("/api", {s: f1.session, op: "push", data: {}})).status === 400, "push: needs a reading");
+await tick("21", "00");
+ok(calls.length === 0, "21:00: hourly backup skipped - the script's reading is newer than an hour");
 const mf = await post("/api", {s: f1.session, op: "me"});
-ok(mf.today_trains_left === 0 && mf.today_staff_at > 0 && mf.warning === null, "me: today's trains + staff time, no warning");
+ok(mf.today_trains_left === 0 && mf.today_staff_at > 0 && mf.warning === null, "me: today's trains + live time, no warning");
 // a day Torn never processes by 19:00 -> warning; Update HUB tries again
 const nextDay2 = new Date(Date.parse(nextDay + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
 const atM = (hh, mm) => Date.parse(nextDay2 + "T" + hh + ":" + mm + ":00Z");
@@ -436,12 +459,12 @@ ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") &
   env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
   await post("/api", {s: f1.session, op: "pull"});
   ok(!calls.some(x => x.startsWith("/v2/user/education")), "not verified: not asked again within the hour");
-  // Director6 completes BUS2110: found at the next check (an hour later), then x1.2 is counted (Wren: 46 + 46 = 92 = Torn's score)
+  // Director6 completes BUS2110: Dec 25 2026 - found from the sign-in read itself (profile,education in one call), then
+  // x1.2 is counted (Wren: 46 + 46 = 92 = Torn's score)
   hrmDone.add(666); env.DB._db.prepare("UPDATE kv SET v = ? WHERE k = 'hrm:666'").run(JSON.stringify({verified: false, checked: 1, err: null}));
-  env.DB._db.prepare("UPDATE users SET last_manual = NULL WHERE pid = 666").run(); calls = [];
-  const pr = await post("/api", {s: f1.session, op: "pull"});
-  ok(pr.ok && pr.result.education === "verified" && kvv("hrm:666").verified === true && calls.filter(x => x.startsWith("/v2/user/education")).length === 1
-     && !calls.some(x => x.startsWith("/v2/torn/education")), "BUS2110 verified from the director's completed courses (course list not read again)");
+  calls = []; await post("/login", {key: "FFFFFFFFFFFFFFFF"}); await settle();
+  ok(kvv("hrm:666").verified === true && calls.some(x => x === "/user/?profile,education") && !calls.some(x => x.startsWith("/v2/user/education"))
+     && !calls.some(x => x.startsWith("/v2/torn/education")), "BUS2110 verified from the sign-in read (no call of its own; course list not read again)");
   ok(q("SELECT COUNT(*) c FROM collect_log WHERE company_id = 900 AND kind = 'education' AND ok = 1")[0].c === 1, "verification logged once");
   // a daily read now counts the bonus (today's record removed and read again for the test)
   env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900 AND day = ?").run(rows900()[rows900().length - 1].day);
@@ -661,39 +684,11 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   const ap = await (await worker.fetch(new Request("https://hub.test/", {headers: {Cookie: "tcd_s=" + f1.session}}), env, ctx)).text();
   ok(ap.includes("https://greasyfork.org/en/scripts/609468") && ap.includes("Install from Greasy Fork") && /function drawOverview\(\)\{app\.append\(scriptStrip\(\)\)/.test(ap), "signed-in page: the script's download link on the main page (Overview)"); }
 
-// Dec 18 2026: EMPLOYEE VALUE WATCH - readings after daily reads / Update HUB, every 15 minutes with a secretary,
-// moves / joins / leaves found automatically, comparisons per move until the next one
-{ const cid = q("SELECT company_id FROM users WHERE pid = 666")[0].company_id;   // f1 = Director6, company 900
-  ok(q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c >= 2, "value watch: the daily read also stores the employees' readings");
-  const w0 = await post("/api", {s: f1.session, op: "valuewatch"});
-  ok(w0.ok && !w0.secretary && w0.current.length === 2 && w0.current.every(r => r.value === null), "no secretary: readings kept, values empty");
-  const base = T0 + 60 * 86400000;   // well after every earlier test's clock (cooldowns, last reads)
-  Date.now = () => base; vwSecretary = true; calls = [];
-  const s9 = (await post("/login", {key: "FFFFFFFFFFFFFFFF"})).session; await settle();   // sign-in -> daily read -> value read
-  const w1 = await post("/api", {s: s9, op: "valuewatch"});
-  ok(w1.secretary && w1.current.find(r => r.emp_id === 101).value === 1000 && w1.events.some(e => e.kind === "secretary_on"), "secretary noticed (after the daily read): values stored, event logged");
-  Date.now = () => base + 11 * 60000; const pu = await post("/api", {s: s9, op: "pull"});
-  ok(pu.ok && pu.result.values === "done 0", "Update HUB reads the values too (nothing changed -> no rows)");
-  // no change -> no new rows
-  const nr = q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c;
-  Date.now = () => base + 26 * 60000; calls = []; await worker.scheduled({scheduledTime: base + 26 * 60000}, env, ctx); await settle();
-  ok(calls.some(c => c.startsWith("/v2/company/employees")) && q("SELECT COUNT(*) c FROM emp_reading WHERE company_id = ?", cid)[0].c === nr, "15-minute read with a secretary; nothing changed -> no new rows");
-  // one employee changes role; their value and effectiveness change
-  vwEmps[0].position = {id: 2, name: "Trainer"}; vwEmps[0].v = 1500; vwEmps[0].effectiveness = Object.assign({}, vwEmps[0].effectiveness, {working_stats: 90, total: 105});
-  Date.now = () => base + 41 * 60000; await worker.scheduled({scheduledTime: base + 41 * 60000}, env, ctx); await settle();
-  // later: someone else's addiction changes, then they leave
-  vwEmps[1].effectiveness = Object.assign({}, vwEmps[1].effectiveness, {addiction: -5, total: 80});
-  Date.now = () => base + 56 * 60000; await worker.scheduled({scheduledTime: base + 56 * 60000}, env, ctx); await settle();
-  const w2 = await post("/api", {s: s9, op: "valuewatch"}), m = w2.moves[0];
-  ok(w2.moves.length === 1 && m.emp_id === 101 && m.from === "Guard" && m.to === "Trainer" && !m.next_at && m.prev_at === base + 26 * 60000, "move found between two readings: Guard -> Trainer, ongoing");
-  const b0 = m.before.find(r => r.emp_id === 101), a0 = m.after.find(r => r.emp_id === 101), a1 = m.after.find(r => r.emp_id === 102), b1 = m.before.find(r => r.emp_id === 102);
-  ok(b0.value === 1000 && a0.value === 1500 && b0.eff_ws === 80 && a0.eff_ws === 90 && m.first_after.value === 1500, "mover: value and work stats before / after, first value after the move");
-  ok(b1.eff_addict === 0 && a1.eff_addict === -5 && a1.value === 800, "everyone else: latest reading (addiction change kept for the flags)");
-  const vg = vwEmps.pop();
-  Date.now = () => base + 71 * 60000; await worker.scheduled({scheduledTime: base + 71 * 60000}, env, ctx); await settle();
-  const w3 = await post("/api", {s: s9, op: "valuewatch"});
-  ok(w3.events.some(e => e.kind === "leave" && e.name === "Ysolde") && w3.moves[0].events.some(e => e.kind === "leave") && w3.current.length === 1, "leave found and flagged in the open comparison");
-  vwEmps.push(vg); vwSecretary = false;
+// Dec 25 2026: the value watch is removed (user: "Remove value watch. This isnt necessary anymore.")
+{ const base = T0 + 60 * 86400000;   // well after every earlier test's clock (cooldowns, last reads)
+  Date.now = () => base; calls = [];
+  var s9 = (await post("/login", {key: "FFFFFFFFFFFFFFFF"})).session; await settle();   // sign-in -> daily read
+  ok(!calls.some(c => c.startsWith("/v2/company/employees")) && (await post("/api", {s: s9, op: "valuewatch"})).ok === false, "value watch removed: no employee value reads, no op");
   // Dec 18 2026: daily income / expenses breakdown
   const bdays = q("SELECT day FROM company_day WHERE company_id = 900 ORDER BY day").map(r => r.day);
   const bk = await post("/api", {s: s9, op: "breakdown", days: bdays.slice(-2).concat(["2001-01-01", "bad"])});
@@ -722,7 +717,7 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
     && homeT.includes('"Total effectiveness"') && homeT.includes('"Popularity"') && homeT.includes("function ovFill(") && homeT.includes("the same on the records either side") && homeT.includes("OV.first_report&&k<OV.first_report") && homeT.includes('"= Now"') && homeT.includes("function soldPrice(") && homeT.includes("Estimated value") && homeT.includes("function stkLedger(") && homeT.includes("Total Net Income:") && homeT.includes("Storage max") && homeT.includes('["breakeven","Break even"]') && homeT.includes("function drawBreakeven(") && homeT.includes("Net change") && homeT.includes('" free"') && !homeT.includes("function priceTable(") && !homeT.includes("function prodCard(") && !homeT.includes("function stockWeeks("), "page: Days tab removed; day picker (arrows + calendar), delete, weeks, popularity + effectiveness on the Overview");
   ok(homeT.includes("function ovTiles(") && homeT.includes("Net weekly income") && homeT.includes("can't be totalled") && !homeT.includes("Trains left") && !homeT.includes("function chart(")
     && !homeT.includes('el("h2","","Re-rank forecast")'), "page: revamped Overview (figure tiles + markers, no trains / graph / re-rank / log / employees)");
-  ok(homeT.includes('["value","Value watch"]') && homeT.includes("function moveCard(") && homeT.includes("Other changes during this comparison"), "page: Employees > Value watch");
+  ok(!homeT.includes('["value","Value watch"]') && !homeT.includes("function moveCard("), "page: no Value watch (removed Dec 25 2026)");
   Date.now = () => T0; }
 
 // Dec 19 2026: RANKINGS - settings (off by default, director only), cost per read, 18:00 band reads (one star level a
@@ -735,43 +730,49 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   Date.now = () => d2;
   const rs = (await post("/login", {key: "BBBBBBBBBBBBBBBB"})).session; await settle();
   const r0 = await post("/api", {s: rs, op: "rankings"});
-  ok(r0.ok && r0.on === false && r0.mode === "range" && r0.canEdit && r0.cost.stars === 7 && r0.cost.levels.join() === "6,7,8"
-     && r0.cost.range.companies === 77 && r0.cost.range.calls === 3 && r0.cost.range.max === 27 && r0.cost.all.companies === 232 && r0.cost.all.calls === 3,
-     "rankings start off; cost: range 6-8★ = 77 companies, 3 calls a read (27 max), all = 232, 3 calls");
+  ok(r0.ok && r0.on === true && r0.mode === "range" && r0.canEdit && r0.canRefresh && r0.cost.stars === 7 && r0.cost.levels.join() === "6,7,8"
+     && r0.cost.range.companies === 77 && r0.cost.range.calls === 3 && r0.cost.all.companies === 232 && r0.cost.all.calls === 3,
+     "rankings always on (snapshot); cost: range 6-8★ = 77 companies, 3 calls, all = 232, 3 calls");
+  // Dec 25 2026: no scheduled band reads - only the director's Refresh rankings (2-minute cooldown)
   calls = []; await worker.scheduled({scheduledTime: d2}, env, ctx); await settle();
-  ok(!calls.some(c => c.startsWith("/v2/company/search")), "off: no band read at 18:05");
-  ok((await post("/api", {s: rs, op: "rank_set", on: true})).on === true, "director turns rankings on");
+  ok(!calls.some(c => c.startsWith("/v2/company/search")), "18:05: no scheduled band read");
   const vw = (await post("/login", {key: "CCCCCCCCCCCCCCCC"})).session;
-  ok((await post("/api", {s: vw, op: "rank_set", on: false})).ok !== true, "someone else can't change it");
-  // 18:05: only 105904 and 700 (whose figures moved with the day) count as updated
-  calls = []; await worker.scheduled({scheduledTime: d2}, env, ctx); await settle();
+  ok((await post("/api", {s: vw, op: "rank_set", mode: "all"})).ok !== true, "someone else can't change it");
+  calls = []; const rf = await post("/api", {s: rs, op: "rank_refresh"});
   const sc = calls.filter(c => c.startsWith("/v2/company/search"));
-  ok(sc.length === 3, "18:05 band read: one search call per star level (6, 7, 8 - 25-27 companies each)");
+  ok(rf.ok && rf.result.updated === 2 && rf.result.total === 77 && sc.length === 3, "Refresh rankings: one search call per star level (6, 7, 8), 2 of 77 have today's report");
+  const rf2 = await post("/api", {s: rs, op: "rank_refresh"});
+  ok(rf2.status === 429 && rf2.retry_in > 0 && rf2.retry_in <= 120000, "Refresh rankings: once every 2 minutes");
   let rk = await post("/api", {s: rs, op: "rankings"});
-  ok(rk.band && rk.band.updated === 2 && rk.band.total === 77 && !rk.band.done && rk.band.rows.some(r => r.mine), "band: 2 of 77 updated, not done; your row is in it");
-  // 18:10: 30 more processed; 19:00 last try keeps the rest as unconfirmed
+  ok(rk.band && rk.band.updated === 2 && rk.band.rows.some(r => r.mine) && rk.band.me && rk.band.me.starPlace >= 1 && rk.refresh_in > 0, "rankings: the refreshed read, your row + your place at your stars");
   for (let i = 75; i < 105; i++) bandDone.add(1000 + i);
-  Date.now = () => d2 + 5 * 60000; calls = []; await worker.scheduled({scheduledTime: d2 + 5 * 60000}, env, ctx); await settle();
-  Date.now = () => d2 + 55 * 60000; calls = []; await worker.scheduled({scheduledTime: d2 + 55 * 60000}, env, ctx); await settle();
+  Date.now = () => d2 + 2 * 60000 + 1000; calls = [];
+  ok((await post("/api", {s: rs, op: "rank_refresh"})).result.updated === 32, "a later refresh: 32 have the report (nothing marked unconfirmed)");
   rk = await post("/api", {s: rs, op: "rankings"});
-  ok(rk.band.updated === 32 && rk.band.unconfirmed === 45 && rk.band.done && q("SELECT COUNT(*) c FROM band_day WHERE status = 'unconfirmed'")[0].c === 45, "19:00 last try: 32 updated, 45 kept as unconfirmed, done");
-  calls = []; Date.now = () => d2 + 10 * 60000; await worker.scheduled({scheduledTime: d2 + 10 * 60000}, env, ctx); await settle();
-  ok(!calls.some(c => c.startsWith("/v2/company/search")), "done: no more band reads that day");
-  ok(rk.day && rk.band.day > rk.day && rk.me && rk.me.place >= 1 && rk.near.some(r => r.mine), "report day and today's band are kept apart");
+  ok(rk.band.unconfirmed === 0 && rk.day && rk.band.day > rk.day && rk.me && rk.me.place >= 1 && rk.near.some(r => r.mine), "report day and the refreshed day are kept apart");
   // midnight: the snapshot for that report day verifies the band rows
   Date.now = () => d2 + 355 * 60000; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle();
   const vd = q("SELECT snap_diff, COUNT(*) c FROM band_day GROUP BY snap_diff ORDER BY snap_diff");
-  ok(vd.length === 2 && vd[0].snap_diff === 0 && vd[0].c === 47 && vd[1].snap_diff === 1 && vd[1].c === 30, "midnight snapshot verifies the band: 47 same, 30 differed (flagged)");
+  ok(vd.reduce((t, x) => t + x.c, 0) === 32 && vd.some(x => x.snap_diff === 1 && x.c === 30), "midnight snapshot verifies the refreshed rows: 30 differed (flagged)");
   rk = await post("/api", {s: rs, op: "rankings"});
   ok(rk.day === q("SELECT MAX(day) d FROM field_run WHERE complete = 1")[0].d && rk.movement.length >= 2 && rk.movement.every(m => m.total > 0)
-     && rk.rivals.length >= 2 && rk.rivals.some(r => r.mine) && Array.isArray(rk.sundays) && rk.typeName !== undefined, "rankings: newest full report day, movement per day, rivals, Sundays");
+     && !rk.rivals && Array.isArray(rk.sundays) && rk.typeName !== undefined, "rankings: newest full report day, movement per day, Sundays (no rival history)");
   ok((await post("/api", {s: rs, op: "rank_set", mode: "all"})).mode === "all", "toggle: All of your type");
-  const SS = rk.standings, mr = rk.me.rating;
-  ok(SS && SS.all.place === rk.me.place && SS.all.size === rk.total && SS.same.near.every(r => r.rating === mr) && SS.higher.near.every(r => r.mine || r.rating > mr)
-     && SS.both.near.every(r => r.rating >= mr) && SS.same.near.some(r => r.mine) && SS.higher.near.some(r => r.mine) && SS.higher.others === rk.near.length * 0 + SS.higher.size - 1
-     && SS.both.size === SS.same.size + SS.higher.size - 1, "standing filters: everyone / same stars / above / same + above, you placed in each");
-  ok(homeT.includes('["rankings","Rankings"]') && homeT.includes("function drawRankings(") && homeT.includes("Within your range"), "page: Rankings tab");
-  ok(homeT.includes("function asReqs(p){if(!AS||!AS.pos)return [];") && homeT.includes("if(diffs.length&&!AS){if(!ASLOAD)asLoad();"), "page: role composition on Rankings waits for the position requirements (no blank page)");
+  ok(rk.standings && rk.standings.all.place === rk.me.place && rk.near.some(r => r.mine), "standing: everyone, you in it");
+  // STAR ESTIMATE (Dec 25 2026): shares learnt from a Saturday -> Sunday pair (10 companies at 7★: 2 drop, 2 go up)
+  { const ins = env.DB._db.prepare("INSERT OR REPLACE INTO field_day (type, day, company_id, name, rating, weekly_income) VALUES (55, ?, ?, 'x', ?, ?)");
+    for (let k = 0; k < 10; k++) { ins.run("2026-11-28", 9000 + k, 7, 100); ins.run("2026-11-29", 9000 + k, k < 2 ? 8 : k >= 8 ? 6 : 7, 100); }
+    env.DB._db.prepare("INSERT OR REPLACE INTO field_run (type, day, captured, companies, complete) VALUES (55, '2026-11-28', 1, 10, 1), (55, '2026-11-29', 1, 10, 1)").run();
+    env.DB._db.prepare("DELETE FROM kv WHERE k = 'starshares'").run();
+    const rr = await post("/api", {s: rs, op: "rerank"}), E = rr.estimate;
+    ok(rr.ok && E && E.ready && E.sundays >= 1 && E.rating === rr.me.rating && [E.rating - 1, E.rating, E.rating + 1].includes(E.est) && ["up", "down", "stay"].includes(E.call)
+       && E.dropShare > 0 && E.upShare > 0, "re-rank: star estimate from the share of each star that moved (drop + up shares learnt from the Sundays)");
+    ok(q("SELECT COUNT(*) c FROM kv WHERE k LIKE 'starest:%'")[0].c >= 1, "the week's estimate is kept for the track record");
+    env.DB._db.prepare("DELETE FROM field_day WHERE type = 55").run(); env.DB._db.prepare("DELETE FROM field_run WHERE type = 55").run(); env.DB._db.prepare("DELETE FROM kv WHERE k = 'starshares'").run(); }
+  ok(homeT.includes('["rankings","Rankings"]') && homeT.includes("function drawRankings(") && homeT.includes("Within your range") && homeT.includes("Refresh rankings")
+     && homeT.includes("# descending") && homeT.includes("Estimated stars") && !homeT.includes('el("h2","","Today so far ")'), "page: Rankings tab (refresh, rank sort, star estimate)");
+  ok(homeT.includes("function asReqs(p){if(!AS||!AS.pos)return [];") && homeT.includes("if(diffs.length&&!AS){if(!ASLOAD)asLoad();") && homeT.includes('rh.append(el("span","dim","companies just above you"));app.append(rh,benchCard())'),
+     "page: role composition on Employees, waits for the position requirements (no blank page)");
   bandDone.clear(); Date.now = () => T0; }
 
 // 8. misc

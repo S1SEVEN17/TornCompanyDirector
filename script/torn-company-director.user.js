@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.12.0
-// @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance and history, from the Hub's daily records (read from 18:05 TCT). For directors and the players they share their company with (read-only). Desktop + Torn PDA.
+// @version      0.13.0
+// @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance, rankings and history. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
 // @updateURL    https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.meta.js
 // @match        https://www.torn.com/*
 // @match        https://torn.com/*
 // @connect      tcd-hub.heartbreakers.workers.dev
+// @connect      api.torn.com
 // @connect      firebaseio.com
 // @connect      update.greasyfork.org
 // @connect      greasyfork.org
@@ -30,10 +31,14 @@
  * Built by forking Torn Company Console v1.90.0 (every tab, its UI overhaul and comments kept) and swapping the data
  * layer. Everything below that says "Console" in a comment describes behaviour inherited from it.
  *
- * DATA: ONLY the Hub (https://tcd-hub.heartbreakers.workers.dev, repo S1SEVEN17/TornCompanyDirector).
- *   - "Show only the HUB snapshots." This script never calls api.torn.com and never stores the Torn API key. The key
- *     is entered once to sign in; the Hub checks it with Torn, keeps it encrypted and collects at 19:00 TCT daily.
- *     The device keeps only the Hub session (a signed pass, no key inside it).
+ * DATA: the Hub (https://tcd-hub.heartbreakers.workers.dev, repo S1SEVEN17/TornCompanyDirector) + Torn on refresh.
+ *   - Up to 0.12: "Show only the HUB snapshots." (Dec 6 2026) - the script never called api.torn.com.
+ *   - 0.13.0 (Dec 25 2026): user, "I want to HUB to serve as a regularly updated backup, while the script provides
+ *     real-time updates when refreshed." + answer 1 "A": the director's own script reads Torn itself on refresh (ONE
+ *     call, the whole company) and sends the reading to the Hub (op push), which keeps it as the live reading or, when
+ *     today's report is processed and not stored yet, as the day's record. The key: Torn PDA's own key on PDA; on a
+ *     desktop the key typed at sign-in is kept on THIS device only (GM storage 'tornKey'), never sent anywhere but
+ *     api.torn.com and the Hub's sign-in. See LIVE REFRESH. Shared viewers keep reading the Hub only.
  *   - Things the Console read live are now read BY THE HUB with the stored key, cached and rate-limited there:
  *     position requirements (torn/companies, weekly), rival rosters for the Roster benchmark (daily), Hiring player
  *     checks (10 players per request, one request per 10 s), the company field for rankings (daily, 19:00 TCT).
@@ -48,6 +53,12 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.13.0 (Dec 25 2026): DATA REWORK - the refresh reads Torn live (one call, the whole company) and sends the
+ *     reading to the Hub (LIVE REFRESH); 1-minute refresh; a 5-minute freshness check on page load / panel opening and
+ *     5-minute reads from 18:05 TCT until the day's record exists; the live reading (employees, details, applications,
+ *     news, stars) shows over the day's record, whose own figures stay the day's. Rankings tab simplified like the
+ *     Hub's: Refresh rankings (directors, 2 minutes), everyone by rank # ascending / descending with your company in
+ *     the middle, last 7 report days, the Sunday re-rank with the estimated star level, last Sunday's stars.
  *   - 0.7.0 (user, Dec 7 2026): the Hub reads from 18:05 TCT every 5 minutes until Torn has processed the day (by
  *     19:00, else a warning + Update HUB), then employees + trains every 15 minutes until 0 trains. The script asks
  *     the Hub only when a new record is due (hubAskDue) and reads trains / stats from Torn's Employees tab
@@ -231,7 +242,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.12.0';
+        return '0.13.0';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -296,14 +307,14 @@
     }
 
     // ---------------------------------------------------------------------
-    // HUB LAYER (replaces the Console's Torn API layer). Every request goes to the Torn Company Director Hub; this
-    // script never calls api.torn.com and never keeps the Torn API key (user, Dec 6 2026: "Show only the HUB
-    // snapshots."). The Hub session ('hubSession') is a signed pass with the player id and an expiry - nothing secret.
+    // HUB LAYER (replaces the Console's Torn API layer). Requests go to the Torn Company Director Hub (up to 0.12 the
+    // only ones - "Show only the HUB snapshots."; 0.13.0 adds the director's live refresh from Torn, see LIVE REFRESH).
+    // The Hub session ('hubSession') is a signed pass with the player id and an expiry - nothing secret.
     // POST only, so Torn PDA's PDA_httpPost works the same as GM_xmlhttpRequest on desktop.
     // ---------------------------------------------------------------------
     const HUB_URL = 'https://tcd-hub.heartbreakers.workers.dev';
     const HUB_TIMEOUT_MS = 20000;
-    const HUB_REFRESH_COOLDOWN_MS = 2 * 60 * 1000;   // Refresh Hub (user, Dec 6 2026: "2 minutes is fine for the cooldown.")
+    const HUB_REFRESH_COOLDOWN_MS = 60 * 1000;   // Refresh (was 2 minutes, Dec 6 2026; user, Dec 25 2026: "Yes, update both to 1 minute.")
     // A request that never got an answer. `reason` is what the cached-data bar says.
     function hubNetErr(reason) { const e = new Error(reason); e.hubNet = true; return e; }
     function hubPost(path, bodyObj) {
@@ -405,7 +416,8 @@
         hubSetView(0, true);
         state.viewMsg = why || 'That company is no longer shared with you.';
     }
-    // SIGN IN: the key goes to the Hub once (POST /login) and is not stored here. On Torn PDA the key PDA injects can
+    // SIGN IN: the key goes to the Hub once (POST /login). 0.13.0: a director's DESKTOP also keeps it here for the live
+    // refresh (store 'tornKey', see LIVE REFRESH); Torn PDA uses its own key; a viewer's key is never kept. On Torn PDA the key PDA injects can
     // be used. The Hub refuses anyone Torn doesn't list as a company director (user: "Signing in while not a director
     // should just give you an error.").
     async function hubSignIn(key) {
@@ -419,7 +431,76 @@
         else if (HUB_VIEW) hubSetView(0, true);
         store.set('hubMe', { me: d.me, day: d.day, at: Date.now() });
         state.signinMsg = '';
+        // 0.13.0: a director's desktop keeps the key for the live refresh (Torn PDA has its own); viewers' keys aren't kept
+        if (d.me && d.me.director && !pdaKey()) store.set('tornKey', String(key || '').trim());
         return d;
+    }
+
+    // ---------------------------------------------------------------------
+    // LIVE REFRESH (0.13.0, Dec 25 2026). User: "I want to HUB to serve as a regularly updated backup, while the script
+    // provides real-time updates when refreshed." Answers: 1 "A" (the script calls Torn itself with the key on this
+    // device), 3 a reading after the report becomes the day's record when Torn has processed it (the Hub checks the
+    // daily sales report in the news), 4 the Hub keeps the latest reading, 6 the refresh waits 1 minute. Timings (the
+    // recommendation the user went with before "Build and deploy"): no polling - on a page load / opening the panel,
+    // Torn is read only when the newest reading (Hub or this device) is over 5 minutes old; from 18:05 TCT until the
+    // day's record exists, one read every 5 minutes while the panel is open; the refresh button any time (1 minute).
+    // ONE Torn call: profile, detailed, employees, stock, applications, news ("Combine all the API calls where
+    // possible"). Directors' own company only; a shared viewer's refresh re-reads the Hub.
+    // ---------------------------------------------------------------------
+    const LIVE_SEL = 'profile,detailed,employees,stock,applications,news';
+    const LIVE_STALE_MS = 5 * 60 * 1000;
+    const LIVE_WINDOW_STEP = 5 * 60 * 1000;
+    function liveKey() { return pdaKey() || (IS_PDA ? '' : String(store.get('tornKey', '') || '')); }
+    function liveOwn() { const me = hubSelf(); return !!(hubSession() && me && me.director && me.company && !hubViewing()); }
+    function tornJSON(url) {
+        return new Promise((resolve, reject) => {
+            const done = t => { try { resolve(JSON.parse(t)); } catch (e) { reject(new Error('Torn answered with something unreadable.')); } };
+            if (IS_PDA && typeof PDA_httpGet === 'function') {
+                PDA_httpGet(url).then(r => done(String(r && r.responseText || ''))).catch(() => reject(new Error('No connection to Torn.')));
+            } else if (hasGM.xhr) {
+                GM_xmlhttpRequest({ method: 'GET', url, timeout: 20000, onload: r => done(String(r && r.responseText || '')),
+                    onerror: () => reject(new Error('No connection to Torn.')), ontimeout: () => reject(new Error('Torn took too long to answer.')) });
+            } else {
+                fetch(url).then(r => r.text()).then(done).catch(() => reject(new Error('No connection to Torn.')));
+            }
+        });
+    }
+    let _liveBusy = null, _liveAutoDone = false;
+    function liveRefresh(why) {
+        if (!liveOwn()) return Promise.resolve(null);
+        if (_liveBusy) return _liveBusy;
+        const key = liveKey();
+        if (!key) { state.liveMsg = 'NO_KEY'; render(); return Promise.resolve(null); }
+        store.set('liveTry', Date.now());
+        _liveBusy = (async () => {
+            state.loading = true; render();
+            try {
+                // [Torn API call - TornCompanyDirector] the whole company in one call (then sent to the Hub)
+                const d = await tornJSON('https://api.torn.com/company/?selections=' + LIVE_SEL + '&comment=TornCompanyDirector&key=' + encodeURIComponent(key));
+                if (d && d.error) { state.liveMsg = 'Torn: ' + apiErrorText(Number(d.error.code), d.error.error); return null; }
+                // [Hub API call - TornCompanyDirector] the reading -> the Hub (the day's record, or the live reading)
+                const lt = await hubApi('push', { data: d });
+                if (!lt.ok) { state.liveMsg = lt.retry_in ? '' : (lt.error || 'The Hub refused the reading.'); return null; }
+                applyLatest(lt);
+                store.set('liveAt', Date.now()); store.set('hubLastOk', Date.now()); state.liveMsg = ''; state.cachedWhy = null;
+                if (lt.result === 'day') hubSyncHistory().then(ch => { if (ch) render(); }).catch(err => logErr('history sync', err));
+                return lt;
+            } catch (e) {
+                if (e.message === 'NO_SESSION') { hubClearLocal(); state.error = 'NO_SESSION'; return null; }
+                state.liveMsg = 'Live refresh failed: ' + (e.message || 'unknown error');
+                return null;
+            } finally { state.loading = false; _liveBusy = null; render(); }
+        })();
+        return _liveBusy;
+    }
+    // called on a page load / panel opening (once) and every minute: see the timings above
+    function liveTick() {
+        if (!liveOwn() || !liveKey() || ui.collapsed || !panelEl || _liveBusy || document.hidden) return;
+        const now = Date.now(), lastTry = Number(store.get('liveTry', 0)) || 0;
+        const newest = Math.max(state.fetchedAt || 0, state.staffAt || 0, Number(store.get('liveAt', 0)) || 0);
+        const rd = tornDayKey(now), start = Date.parse(rd + 'T18:05:00Z');
+        if ((!state.day || state.day < rd) && now >= start) { if (now - lastTry >= LIVE_WINDOW_STEP) liveRefresh('window'); return; }
+        if (!_liveAutoDone && now - newest > LIVE_STALE_MS && now - lastTry > LIVE_STALE_MS) { _liveAutoDone = true; liveRefresh('auto'); }
     }
     function apiErrorText(code, fallback) {
         const map = { 1:'Key is empty.',2:'Incorrect key.',5:'Too many requests — slow down.',6:'Incorrect ID.',
@@ -648,11 +729,18 @@
     // day's report (user: "The only things that change are the salaries, which are only taken into account for the
     // next daily update cycle.").
     // ---------------------------------------------------------------------
+    // 0.13.0: the live reading is the whole company - its employees, details (funds, popularity, trains…), applications,
+    // news and the star rating show over the record. The record's daily figures (income, customers, stock sold) stay the
+    // day's own: "information for each daily update ... retained for that day. Changes should reflect the next company
+    // update" (user, Dec 25 2026).
     function mergeHubStaff(raw, staff) {
         if (!raw || !staff) return raw;
         const out = Object.assign({}, raw);
         if (staff.company_employees && typeof staff.company_employees === 'object') out.company_employees = staff.company_employees;
-        if (staff.trains_available != null) out.company_detailed = Object.assign({}, raw.company_detailed || {}, { trains_available: staff.trains_available });
+        out.company_detailed = Object.assign({}, raw.company_detailed || {}, staff.company_detailed || {}, staff.trains_available != null ? { trains_available: staff.trains_available } : {});
+        if (Array.isArray(staff.applications_v2)) out.applications_v2 = staff.applications_v2;
+        if (Array.isArray(staff.news_v2)) out.news_v2 = staff.news_v2;
+        if (staff.company && staff.company.rating != null && raw.company) out.company = Object.assign({}, raw.company, { rating: staff.company.rating });
         return out;
     }
     const PAGE_EFF_KEYS = { 'working stats': 'working_stats', 'settled in': 'settled_in', 'merits': 'merits', 'director education': 'director_education',
@@ -806,17 +894,7 @@
             const lt = await hubApi('latest');
             if (!lt.ok) throw new Error(lt.error || 'The Hub refused the request.');
             if (gen !== _viewGen) return null;
-            // 0.7.0: the Hub's newest staff update (employees + trains) over the day's record
-            const payload = lt.data ? payloadFromHub(mergeHubStaff(lt.data, lt.staff)) : null;
-            if (payload && usablePayload(payload)) {
-                state.fetchedAt = lt.captured; state.day = lt.day; state.staffAt = lt.staff_at || null;
-                state.wsBonus = lt.ws_bonus || null;   // 0.12.0 (before showRecord: the tabs use the multiplier)
-                showRecord(payload);
-                writeCache(payload, lt.captured, lt.day, lt.staff_at, lt.ws_bonus);
-                state.error = null;
-            } else if (!state.data) {
-                state.error = 'NO_DAY';
-            }
+            applyLatest(lt);   // 0.13.0: shared with the live refresh
             state.cachedWhy = null;
             store.set('hubLastOk', Date.now());
             // History: bring the device's copy of the Hub's stored days up to date (background, never blocks paint).
@@ -842,6 +920,21 @@
         } finally { _loadBusy = false; state.loading = false; render(); }
     }
 
+    // a Hub answer shaped like op latest (latest, push): the day's record with its newest live reading over it
+    function applyLatest(lt) {
+        // 0.7.0: the Hub's newest staff update (employees + trains) over the day's record; 0.13.0: the live reading
+        const payload = lt.data ? payloadFromHub(mergeHubStaff(lt.data, lt.staff)) : null;
+        if (payload && usablePayload(payload)) {
+            state.fetchedAt = lt.captured; state.day = lt.day; state.staffAt = lt.staff_at || null;
+            state.wsBonus = lt.ws_bonus || null;   // 0.12.0 (before showRecord: the tabs use the multiplier)
+            showRecord(payload);
+            writeCache(payload, lt.captured, lt.day, lt.staff_at, lt.ws_bonus);
+            state.error = null;
+            return true;
+        }
+        if (!state.data) state.error = 'NO_DAY';
+        return false;
+    }
     // Everything this device keeps about the signed-in company, removed when the device is signed out (the scout
     // pool, settings, positions and wage rules stay - they are this device's own).
     function hubClearLocal() {
@@ -852,6 +945,7 @@
         ['hubSession', 'hubMe', 'cache', 'history', 'hubHistMeta', 'hubLastOk', 'rankings', 'compositions', 'hubSyncAt'].forEach(k => store.del(k));
         state.data = null; state.base = null; state.staffAt = null; state.fetchedAt = 0; state.day = null; state.cachedWhy = null;
         store.del('pageStaff'); store.del('hubLastAsk');
+        ['tornKey', 'liveAt', 'liveTry'].forEach(k => store.del(k)); state.liveMsg = '';   // 0.13.0: the live-refresh key leaves with the sign-out
         _histMem = null; _histSyncErr = ''; _histAutoTried = false; _histMetaMem = null;   // TCD 0.5.3: the page's History copy goes too
     }
 
@@ -2410,7 +2504,8 @@
         // first frame rather than an empty "no data" view.
         if (!state.data && !readCache()) state.loading = true;
         buildPanel();
-        loadData(false);
+        _liveAutoDone = false;   // 0.13.0: one stale-check live read per opening
+        loadData(false).then(() => liveTick()).catch(() => {});
     }
     function collapsePanel() {
         hideTip(); ui.collapsed = true; store.set('collapsed', true); if (panelEl) { panelEl.remove(); panelEl = null; } showLauncher(); }
@@ -3052,17 +3147,20 @@
         if (!panelEl) return;
         const sub = panelEl.querySelector('#tcd-sub'), btn = panelEl.querySelector('#tcd-hrefresh');
         const wait = hubRefreshWait();
-        if (btn) { btn.classList.toggle('off', wait > 0 || state.loading); btn.setAttribute('aria-label', wait > 0 ? 'Refresh Hub, available again in ' + Math.ceil(wait / 1000) + ' seconds' : 'Refresh Hub'); btn.title = wait > 0 ? 'Refresh Hub (cooldown)' : 'Refresh Hub'; }
+        if (btn) { btn.classList.toggle('off', wait > 0 || state.loading); btn.setAttribute('aria-label', wait > 0 ? 'Refresh, available again in ' + Math.ceil(wait / 1000) + ' seconds' : 'Refresh'); btn.title = wait > 0 ? 'Refresh (cooldown)' : (liveOwn() ? 'Refresh from Torn' : 'Refresh from the Hub'); }
         if (!sub) return;
         sub.classList.toggle('amber', !!state.cachedWhy);
         // TCD 0.4.0: the Hub status is the first chip (dot: green = Hub snapshot, amber = saved copy, grey = none)
         const m = hubMe(), warn = hubSession() && m && m.warning;
         const dot = `<i class="tcd-dot ${warn ? 'bad' : state.cachedWhy ? 'warn' : state.fetchedAt ? 'ok' : ''}"></i>`;
+        // 0.13.0: the time of the newest reading - "Live" when a live reading (script refresh / Hub backup) is newer
+        // than the day's record
+        const nt = Math.max(state.fetchedAt || 0, state.staffAt || 0), live = (state.staffAt || 0) > (state.fetchedAt || 0);
         if (state.loading) sub.innerHTML = '<span class="tcd-spin"></span>Loading';
         else if (wait > 0) {
             const sec = Math.ceil(wait / 1000);
-            sub.innerHTML = dot + (state.fetchedAt ? escapeHTML(dayWord(state.fetchedAt) + ' ' + TCT(state.fetchedAt)) + ' · ' : '') + '↻ ' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
-        } else if (state.fetchedAt) sub.innerHTML = dot + (state.cachedWhy ? 'Saved copy · ' : 'Hub · ') + escapeHTML(dayWord(state.fetchedAt) + ' ' + TCT(state.fetchedAt));
+            sub.innerHTML = dot + (nt ? escapeHTML(dayWord(nt) + ' ' + TCT(nt)) + ' · ' : '') + '↻ ' + Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+        } else if (nt) sub.innerHTML = dot + (state.cachedWhy ? 'Saved copy · ' : live ? 'Live · ' : 'Hub · ') + escapeHTML(dayWord(nt) + ' ' + TCT(nt));
         else sub.innerHTML = dot + (hubSession() ? 'Hub' : 'Not signed in');
         // tick the countdown once a second while it runs (only the header is repainted)
         if (wait > 0 && !_cdTimer) _cdTimer = setInterval(() => { if (!panelEl || hubRefreshWait() <= 0) { clearInterval(_cdTimer); _cdTimer = null; } paintHubHeader(); }, 1000);
@@ -3102,6 +3200,12 @@
             html += `<div class="tcd-hb red" role="alert">${ICON_WARN}<div style="min-width:0"><b>Collection problem</b>${escapeHTML(w.text)}</div>
                 ${hubViewing() && keyBad ? '' : `<button class="tcd-btn ghost" id="${keyBad ? 'tcd-bar-signin' : 'tcd-bar-pull'}">${keyBad ? 'Sign in again' : 'Update HUB'}</button>`}</div>`;
         }
+        // 0.13.0: the live refresh - no key on this desktop yet, or what went wrong
+        if (state.liveMsg && liveOwn()) {
+            html += state.liveMsg === 'NO_KEY'
+                ? `<div class="tcd-hb amber" role="status">${ICON_CLOCK}<div style="min-width:0"><b>Live refresh needs your API key</b>Add it once in Settings; it stays on this device and is only sent to Torn. Until then the refresh shows the Hub's latest reading.</div><button class="tcd-btn ghost" id="tcd-bar-key">Add key</button></div>`
+                : `<div class="tcd-hb amber" role="status">${ICON_CLOCK}<div style="min-width:0"><b>Live refresh</b>${escapeHTML(state.liveMsg)}</div><button class="tcd-btn ghost" id="tcd-bar-liveok">OK</button></div>`;
+        }
         // Viewing the saved copy, and why.
         if (state.cachedWhy && state.data) {
             html += `<div class="tcd-hb amber" role="status">${ICON_CLOCK}<div style="min-width:0"><b>Showing saved data</b>The Hub didn't answer (${escapeHTML(state.cachedWhy)}), so this is the copy saved on this device from ${escapeHTML(dayWord(state.fetchedAt) + ' ' + TCT(state.fetchedAt))}. Tap refresh to try again.</div></div>`;
@@ -3113,10 +3217,15 @@
         const sw = box.querySelector('#tcd-bar-switch'); if (sw) sw.addEventListener('click', () => { ui.more = false; ui.tab = 'settings'; store.set('tab', ui.tab); render(); });
         const okb = box.querySelector('#tcd-bar-ok'); if (okb) okb.addEventListener('click', () => { state.viewMsg = ''; paintHubBars(); });
         const stb = box.querySelector('#tcd-bar-stock'); if (stb) stb.addEventListener('click', () => { store.set('stockAlertSeen', saSig); paintHubBars(); });
+        const kb = box.querySelector('#tcd-bar-key'); if (kb) kb.addEventListener('click', () => { ui.more = false; ui.tab = 'settings'; store.set('tab', ui.tab); render(); });
+        const lo = box.querySelector('#tcd-bar-liveok'); if (lo) lo.addEventListener('click', () => { state.liveMsg = ''; paintHubBars(); });
     }
     async function hubRefresh() {
         if (state.loading || hubRefreshWait() > 0) { paintHubHeader(); return; }
         store.set('hubRefreshAt', Date.now());
+        // 0.13.0: the director's own company -> live from Torn (sent to the Hub); a shared company -> the Hub again
+        if (liveOwn() && liveKey()) { await liveRefresh('button'); if (state.liveMsg) store.del('hubRefreshAt'); paintHubHeader(); return; }
+        if (liveOwn()) state.liveMsg = 'NO_KEY';
         try { await loadData(true); } catch (err) { /* surfaced by render */ }
         // A refresh that didn't reach the Hub doesn't start the cooldown, so "Tap refresh to try again" works at once.
         if (state.cachedWhy || (state.error && !state.data)) { store.del('hubRefreshAt'); paintHubHeader(); }
@@ -3135,8 +3244,8 @@
             const r = await hubApi('pull', {});
             if (r.ok) {
                 const c = (r.result && r.result.company) || '', st = (r.result && r.result.staff) || '';
-                msg = c === 'done' ? 'Today\'s record is stored.'
-                    : st === 'done' ? 'Employees and trains updated.'
+                msg = c === 'done' || st === 'day' ? 'Today\'s record is stored.'
+                    : st === 'done' ? 'The Hub read the company from Torn.'
                     : c === 'notyet' ? 'Torn is still showing yesterday\'s figures. Try again in a few minutes.'
                     : (c.indexOf('fail') === 0 || st.indexOf('fail') === 0) ? 'Torn didn\'t answer: ' + (c.indexOf('fail') === 0 ? c : st).slice(6)
                     : 'Nothing new.';
@@ -3148,7 +3257,8 @@
         render();
     }
 
-    // SIGNED OUT: sign in to the Hub with a Torn API key. The key is sent to the Hub once and not kept here.
+    // SIGNED OUT: sign in to the Hub with a Torn API key. The key is sent to the Hub; 0.13.0: a director's desktop keeps it
+    // on this device for the live refresh.
     function signInHTML() {
         const pda = !!pdaKey();
         return `<div style="padding:4px 2px;max-width:520px;margin:0 auto;">
@@ -5957,7 +6067,7 @@
             // [Hub API call - TornCompanyDirector] the Hub's rankings (snapshot + 18:00 band read)
             const r = await hubApi('rankings', {});
             // [Hub API call - TornCompanyDirector] star thresholds per Sunday report
-            const st = r && r.ok && r.on ? await hubApi('stars', { weeks: 5 }) : null;
+            const st = r && r.ok ? await hubApi('stars', { weeks: 2 }) : null;   // 0.13.0: always (rankings have no on/off any more)
             if (gen !== _viewGen) return null;
             if (!r || !r.ok) throw new Error((r && r.error) || 'The Hub refused the request.');
             _rkMem = { key, at: Date.now(), r, st: st && st.ok ? st : null }; _rkErr = '';
@@ -5971,6 +6081,55 @@
         const up = now < was;
         return ` <span style="color:${up ? '#4ade80' : '#f87171'};">${up ? '▲' : '▼'}${Math.abs(now - was)}</span>`;
     }
+    // 0.13.0 (Dec 25 2026) RANKINGS REWORK - the same simplified layout as the Hub's Rankings tab (user: "2. Yes" to the
+    // script getting it). User: "I want the rankings tab to be easier to read. Some data is repeating its self in charts
+    // and not necessary, some data is confusing to read." / "Standings filters should be removed. Simply show all
+    // standings." / "Rankings should sort by the rank #, basically resetting it to normal with the option of
+    // ascending/descending." / "Your Company should always remain centered." Refresh: "Require a manual refresh to
+    // update the rankings information" - 2-minute cooldown, directors only (op rank_refresh on the Hub, with the stored
+    // key). The star estimate sits under the Sunday re-rank (op rerank: estimate). Role composition: Roster › Suggested
+    // roster (unchanged in the script) - on the Hub it moved to Employees. Removed: Today so far, the 18:00 settings
+    // line, rival history, the Last Sunday tile, the week-before column, the re-rank's company table.
+    let _rkRefMsg = '';
+    async function rkRefresh(btn) {
+        if (btn) { btn.disabled = true; btn.textContent = 'Refreshing…'; }
+        try {
+            // [Hub API call - TornCompanyDirector] Refresh rankings: the Hub reads your type from Torn with the stored key
+            const r = await hubApi('rank_refresh', {});
+            _rkRefMsg = r.ok ? 'Rankings refreshed: ' + fmt(r.result && r.result.updated) + ' of ' + fmt(r.result && r.result.total) + ' companies have today\'s report.'
+                : r.retry_in ? 'Rankings can be refreshed again in ' + Math.ceil(r.retry_in / 1000) + ' s.' : (r.error || 'Couldn\'t refresh the rankings.');
+        } catch (e) { _rkRefMsg = 'The Hub couldn\'t be reached (' + e.message + ').'; }
+        _rkMem = null; _rrMem = null; render();
+    }
+    function rkSundayHTML() {
+        const R = rerankData();
+        if (!R) {
+            if (!_rrBusy && !_rrErr) loadRerank().then(() => { if (ui.tab === 'advisor' || ui.tab === 'rankings') render(); });
+            return `<div class="tcd-note">${_rrErr ? escapeHTML(_rrErr) : '<span class="tcd-spin"></span>Loading…'}</div>`;
+        }
+        if (!R.ready || !R.me) return `<div class="tcd-note">${escapeHTML(R.note || 'Your company isn\'t in the Hub\'s company list yet.')}</div>`;
+        const M = R.me, B = R.band, E = R.estimate;
+        let est = '';
+        if (E && E.ready) {
+            const col = E.call === 'up' ? '#4ade80' : E.call === 'down' ? '#f87171' : '#f0a020';
+            const ln = [];
+            if (E.aboveDrop != null) ln.push(moneyShort(E.aboveDrop) + ' above the drop line (the bottom ' + E.dropShare + '% of ' + E.rating + '★ usually drops)');
+            if (E.belowHold != null) ln.push(moneyShort(E.belowHold) + ' short of the lowest ' + E.rating + '★ company that keeps its star');
+            if (E.toUp != null && E.toUp > 0) ln.push(moneyShort(E.toUp) + ' more to reach the up line' + (E.perDay != null ? ', about ' + moneyShort(E.perDay) + ' a day' : ''));
+            else if (E.call === 'up') ln.push('Above the up line: top ' + E.upShare + '% of ' + E.rating + '★ and above the lowest ' + (E.rating + 1) + '★ that holds');
+            const rec = E.record || [];
+            est = `<div style="border-top:1px solid #2a2a31;margin-top:8px;padding-top:8px;">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;"><span class="tcd-note">Estimated stars</span><b style="font-size:20px;color:${col} !important;">${E.est}★</b><span style="color:${col} !important;font-size:12px;">${E.call === 'up' ? 'likely up one' : E.call === 'down' ? 'likely down one' : 'likely stays'}</span></div>
+                ${ln.map(x => `<div style="font-size:12.5px;margin-top:3px;">${escapeHTML(x)}</div>`).join('')}
+                <div class="tcd-note" style="margin-top:4px;">Based on how stars moved on ${E.sundays} Sunday${E.sundays === 1 ? '' : 's'} across every company type. Stars move at most one a week; going up is the less certain call.${rec.length ? ' This estimate: right ' + rec.filter(x => x.right).length + ' of the last ' + rec.length + ' Sunday' + (rec.length === 1 ? '' : 's') + '.' : ''}</div></div>`;
+        }
+        return `<div class="tcd-cards" style="grid-template-columns:repeat(2,1fr);">
+                <div class="tcd-card"><div class="k">Projected weekly</div><div class="v">${moneyShort(M.projected)}</div></div>
+                <div class="tcd-card"><div class="k">Projected place</div><div class="v amber">${M.place} of ${fmt(R.total)}</div><div class="k" style="margin-top:2px;">${B ? B.place + ' of ' + B.size + ' at ' + B.rating + '★' : ''}</div></div>
+            </div>${est}
+            ${R.gap ? `<div style="font-size:12.5px;margin-top:6px;">To pass ${escapeHTML(R.gap.name || 'the next company')} (${M.place - 1}): ${moneyShort(R.gap.amount)} more by Sunday${R.gap.perDay != null ? ', about ' + moneyShort(R.gap.perDay) + ' a day' : ''}.</div>` : ''}
+            <div class="tcd-note" style="margin-top:4px;">${R.knownDays} of 7 days reported; the other ${R.leftDays} at each company's own pace.</div>`;
+    }
     function renderRankings(body) {
         const D = rkData();
         if (!D) {
@@ -5983,63 +6142,71 @@
             return;
         }
         const R = D.r, C = R.cost;
+        // a refresh's read is used when it is for a newer report day than the snapshot (only the same day is compared)
+        const Bd = R.band && R.band.rows && R.band.rows.length && R.band.me && R.band.day > (R.day || '') ? R.band : null;
         const lv = C && C.levels && C.levels.length ? C.levels[0] + '–' + C.levels[C.levels.length - 1] + '★' : '';
-        const setLine = `<div class="tcd-note" style="margin-bottom:8px;">Rankings on the Hub: <b style="color:${R.on ? '#4ade80' : '#a6a6b0'};">${R.on ? 'On' : 'Off'}</b>`
-            + (R.on && C ? ` · 18:00 reads: ${R.mode === 'all' ? 'all ' + escapeHTML(R.typeName || 'of your type') + ' (≤' + C.all.max + ' calls)' : 'within your range ' + lv + ' (≤' + C.range.max + ' calls)'}` : '')
-            + ` · <a href="${HUB_URL}/#rankings" target="_blank" rel="noopener" style="color:#f0a020;">change on the Hub</a></div>`;
-        if (!R.on) {
-            body.innerHTML = setLine + `<div class="tcd-empty">Rankings are off for this company.<div class="tcd-note" style="max-width:440px;margin:8px auto;">The director turns them on in the Hub's Rankings tab (it needs the Hub sign-in, so the Hub reads every day at 18:00 TCT with the stored key). Then every company of your type is ranked from Torn's midnight snapshot, plus the 18:00 read of the companies around you.</div></div>`;
-            return;
-        }
-        if (!R.day || !R.me) { body.innerHTML = setLine + `<div class="tcd-empty">${R.day ? 'This company isn\'t in the ' + histDM(R.day) + ' report yet - it appears after the next midnight snapshot.' : 'The Hub has no company list for your type yet.'}</div>`; return; }
-        const M = R.me, B = R.band, S0 = (R.sundays || [])[0];
-        const status = `<div class="tcd-note" style="margin-bottom:8px;"><span class="tcd-flag warn" style="margin-left:0;">${histDM(R.day)} report</span> `
-            + (B ? `Today's ${B.mode === 'all' ? 'read' : 'band'}: ${fmt(B.updated)} of ${fmt(B.total)} updated${B.unconfirmed ? ' · ' + B.unconfirmed + ' unconfirmed' : ''} · ` : '')
-            + (R.late ? 'the midnight snapshot is late.' : 'everyone\'s next report day arrives ~00:00 TCT.') + '</div>';
-        const tiles = `<div class="tcd-cards">
-            <div class="tcd-card"><div class="k">Your place · your type</div><div class="v amber">${M.place} <span style="font-size:12px;color:#a6a6b0;">of ${fmt(R.total)}</span></div><div class="k" style="margin-top:2px;">ahead of ${M.ahead}%${M.prevPlace != null ? rkArrow(M.place, M.prevPlace) + ' since ' + histDM(M.prevDay) : ''}</div></div>
-            <div class="tcd-card"><div class="k">At ${M.rating}★</div><div class="v">${M.starPlace} <span style="font-size:12px;color:#a6a6b0;">of ${M.starSize}</span></div><div class="k" style="margin-top:2px;">${M.sunStarPlace != null ? rkArrow(M.starPlace, M.sunStarPlace) + ' since Sun ' + histDM(M.sunDay) : 'your star level'}</div></div>
-            <div class="tcd-card"><div class="k">Weekly income</div><div class="v">${moneyShort(M.weekly)}</div><div class="k" style="margin-top:2px;">daily ${moneyShort(M.daily)}</div></div>
-            <div class="tcd-card"><div class="k">Last Sunday</div><div class="v">${S0 && S0.place ? S0.place + ' · ' + S0.rating + '★' : '—'}</div><div class="k" style="margin-top:2px;">${S0 ? 'Sun ' + histDM(S0.day) + ' report' : 'no Sunday report yet'}</div></div>
+        const top = `<div class="tcd-note" style="margin-bottom:6px;"><span class="tcd-flag warn" style="margin-left:0;">${Bd ? histDM(Bd.day) : R.day ? histDM(R.day) : 'No'} report</span> `
+            + (Bd ? 'Refreshed ' + TCT(Bd.last) + ' · ' + fmt(Bd.updated) + ' of ' + fmt(Bd.total) + ' companies have it' : 'Midnight snapshot · next one ~00:00 TCT') + '</div>'
+            + (R.canRefresh && C && C.stars != null ? `<div class="tcd-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
+                <div class="tcd-seg" style="margin-bottom:0;"><button class="tcd-btn ${R.mode === 'all' ? '' : 'ghost'}" id="rk-m-all">All · ${fmt(C.all.companies)}</button><button class="tcd-btn ${R.mode === 'range' ? '' : 'ghost'}" id="rk-m-range">Within your range · ${lv}</button></div>
+                <button class="tcd-btn" id="rk-refresh">Refresh rankings</button></div>
+                <div class="tcd-note" style="margin-bottom:6px;">${escapeHTML(_rkRefMsg || ('Refresh reads today\'s figures from Torn: about ' + C.all.calls + ' calls (All) or ' + C.range.calls + ' (your range) · once every 2 minutes · directors only.'))}</div>` : '');
+        if (!R.day || !R.me) { body.innerHTML = top + `<div class="tcd-empty">${R.day ? 'This company isn\'t in the ' + histDM(R.day) + ' report yet - it appears after the next midnight snapshot.' : 'The Hub has no company list for your type yet.'}</div>`; wireRk(body); return; }
+        const M = R.me, BM = Bd ? Bd.me : null;
+        const tiles = `<div class="tcd-cards tcd-cards3">
+            <div class="tcd-card"><div class="k">Your place</div><div class="v amber">${Bd ? Bd.mePlace + ' of ' + fmt(Bd.size) : M.place + ' of ' + fmt(R.total)}</div><div class="k" style="margin-top:2px;">${Bd ? 'among those with today\'s report' : M.prevPlace != null ? rkArrow(M.place, M.prevPlace) + ' since ' + histDM(M.prevDay) : ''}</div></div>
+            <div class="tcd-card"><div class="k">Among ${BM ? BM.rating : M.rating}★ companies</div><div class="v">${BM ? BM.starPlace + ' of ' + BM.starSize : M.starPlace + ' of ' + M.starSize}</div><div class="k" style="margin-top:2px;">${!Bd && M.sunStarPlace != null ? rkArrow(M.starPlace, M.sunStarPlace) + ' since Sun ' + histDM(M.sunDay) : ''}</div></div>
+            <div class="tcd-card"><div class="k">Weekly income</div><div class="v">${moneyShort(BM ? BM.weekly : M.weekly)}</div><div class="k" style="margin-top:2px;">daily ${moneyShort(BM ? BM.daily : M.daily)}</div></div>
         </div>`;
         const me = ' style="background:#1c1a12;color:#f0a020 !important;"';
-        const standing = `<div class="tcd-h">1 · Standing <span class="tcd-note">${histDM(R.day)} report · companies around you</span></div>
+        // everyone, by rank #, your company in the middle; ascending or descending
+        const all = Bd ? Bd.rows : (R.near || []);
+        let rows = all.slice(); const mi = rows.findIndex(r => r.mine);
+        if (mi >= 0) { const k = Math.min(mi, rows.length - 1 - mi); rows = rows.slice(mi - k, mi + k + 1); }
+        const desc = store.get('rkDesc', false) === true; if (desc) rows.reverse();
+        const ab = all[mi - 1], be = all[mi + 1], mw = all[mi] ? all[mi].weekly : null;
+        const standing = `<div class="tcd-h">Standing <span class="tcd-note">companies around you</span></div>
+            <div class="tcd-seg"><button class="tcd-btn ${desc ? 'ghost' : ''}" id="rk-asc"># ascending</button><button class="tcd-btn ${desc ? '' : 'ghost'}" id="rk-desc"># descending</button></div>
             <table class="tcd-tbl"><thead><tr><th class="num">#</th><th>Company</th><th class="num">★</th><th class="num">Weekly</th><th class="num">Daily</th><th class="num">Staff</th></tr></thead><tbody>
-            ${R.near.map(r => `<tr${r.mine ? me : ''}><td class="num">${r.place}</td><td>${escapeHTML(r.name)}${r.mine ? ' (you)' : ''}</td><td class="num">${r.rating}</td><td class="num">${moneyShort(r.weekly)}</td><td class="num">${moneyShort(r.daily)}</td><td class="num">${r.hired == null ? '—' : r.hired + '/' + r.capacity}</td></tr>`).join('')}
+            ${rows.map(r => `<tr${r.mine ? me : ''}><td class="num">${r.place}</td><td>${escapeHTML(r.name)}${r.mine ? ' (you)' : ''}</td><td class="num">${r.rating}</td><td class="num">${moneyShort(r.weekly)}</td><td class="num">${moneyShort(r.daily)}</td><td class="num">${r.hired == null ? '—' : r.hired + '/' + r.capacity}</td></tr>`).join('')}
             </tbody></table>
-            <div class="tcd-note" style="margin-top:4px;">${R.gapAbove != null ? 'Gap: ' + moneyShort(R.gapAbove) + ' to the company above' : 'Top of your type'}${R.gapBelow != null ? ', ' + moneyShort(R.gapBelow) + ' ahead of the one below' : ''}. Staff counted around midnight.</div>`;
-        const today = B && B.rows && B.rows.length ? `<div class="tcd-h">Today so far <span class="tcd-note">${histDM(B.day)} · ${B.mode === 'all' ? 'every company of your type' : 'your range only'} · ${fmt(B.updated)} of ${fmt(B.total)} updated</span></div>
-            <table class="tcd-tbl"><thead><tr><th class="num">#</th><th>Company</th><th class="num">★</th><th class="num">Weekly</th><th class="num">Daily</th></tr></thead><tbody>
-            ${B.rows.map(r => `<tr${r.mine ? me : ''}><td class="num">${r.place}</td><td>${escapeHTML(r.name)}${r.mine ? ' (you)' : ''}${r.status === 'unconfirmed' ? '<span class="tcd-flag">unconfirmed</span>' : ''}${r.snap_diff === 1 ? '<span class="tcd-flag warn">snapshot differed</span>' : ''}</td><td class="num">${r.rating}</td><td class="num">${moneyShort(r.weekly)}</td><td class="num">${moneyShort(r.daily)}</td></tr>`).join('')}
-            </tbody></table><div class="tcd-note" style="margin-top:4px;">Ranked only among the companies the 18:00 read has seen updated today${B.mePlace ? ' (you: ' + B.mePlace + ' of ' + B.size + ')' : ''}. Not mixed with the report day above.</div>` : '';
+            <div class="tcd-note" style="margin-top:4px;">${ab ? moneyShort(ab.weekly - mw) + ' behind the company above' : 'Top of the list'}${be ? ' · ' + moneyShort(mw - be.weekly) + ' ahead of the one below' : ''}.</div>`;
         const MV = R.movement || [];
-        const move = `<div class="tcd-h">2 · Movement <span class="tcd-note">same report days only</span></div>
-            <table class="tcd-tbl"><thead><tr><th>Report day</th><th class="num">Place</th><th class="num">Weekly</th><th class="num">Above you</th><th class="num">Below you</th></tr></thead><tbody>
-            ${MV.slice(0, ui.rkAll ? MV.length : 10).map((m, i) => `<tr><td>${weekdayOf(m.day)} ${histDM(m.day)}</td><td class="num">${m.place}${MV[i + 1] ? rkArrow(m.place, MV[i + 1].place) : ''}</td><td class="num">${moneyShort(m.weekly)}</td><td class="num">${m.above == null ? '—' : '+' + moneyShort(m.above)}</td><td class="num">${m.below == null ? '—' : '−' + moneyShort(m.below)}</td></tr>`).join('')}
-            </tbody></table>${MV.length > 10 ? `<button class="tcd-btn ghost" id="rk-all" style="margin-top:6px;">${ui.rkAll ? 'Show the last 10 days' : 'Show the month (' + MV.length + ' days)'}</button>` : ''}`;
-        const W = D.st && D.st.weeks ? D.st.weeks.filter(Boolean) : [], w0 = W[0], w1 = W[1], prevR = {};
-        (w1 ? w1.ratings : []).forEach(r => { prevR[r.rating] = r; });
-        const stars = `<div class="tcd-h">3 · Star decisions <span class="tcd-note">${w0 ? 'Sun ' + histDM(w0.day) + ' report' : 'Sunday reports'}</span></div>`
-            + (w0 ? `<table class="tcd-tbl"><thead><tr><th>Stars</th><th class="num">Lowest weekly</th><th class="num">Highest</th><th class="num">Lowest vs week before</th></tr></thead><tbody>
-            ${w0.ratings.map(r => { const mine = w0.mine && w0.mine.rating === r.rating, p = prevR[r.rating], d = p ? r.low - p.low : null;
-                return `<tr${mine ? me : ''}><td>${r.rating}★${mine ? ' (you)' : ''}</td><td class="num">${moneyShort(r.low)}</td><td class="num">${moneyShort(r.high)}</td><td class="num" style="color:${d == null ? '#a6a6b0' : d >= 0 ? '#4ade80' : '#f87171'};">${d == null ? '—' : (d >= 0 ? '+' : '−') + moneyShort(Math.abs(d))}</td></tr>`; }).join('')}
-            </tbody></table>` : '<div class="tcd-note">No Sunday report stored yet.</div>')
-            + ((R.sundays || []).length ? `<table class="tcd-tbl" style="margin-top:6px;"><thead><tr><th>Sunday</th><th class="num">Your place</th><th class="num">Stars</th><th class="num">Moved up</th><th class="num">Moved down</th></tr></thead><tbody>
-            ${R.sundays.map(x => `<tr><td>${histDM(x.day)}</td><td class="num">${x.place == null ? '—' : x.place}</td><td class="num">${x.rating == null ? '—' : x.rating + '★'}</td><td class="num" style="color:#4ade80;">${x.up == null ? '—' : x.up}</td><td class="num" style="color:#f87171;">${x.down == null ? '—' : x.down}</td></tr>`).join('')}
-            </tbody></table>` : '');
-        const rr = rerankHTML().replace('>Re-rank forecast<', '>4 · Re-rank forecast <span class="tcd-note">same known days for every company</span><');
-        const days = [...new Set((R.rivals || []).flatMap(r => r.days.map(d => d.day)))].sort().slice(-5);
-        const rivals = `<div class="tcd-h">5 · Rival history <span class="tcd-note">just above and below you on ${histDM(R.day)} · weekly income</span></div>
-            <table class="tcd-tbl"><thead><tr><th>Company</th>${days.map(d => `<th class="num">${histDM(d)}</th>`).join('')}<th class="num">Trend</th></tr></thead><tbody>
-            ${(R.rivals || []).map(rv => { const by = {}; rv.days.forEach(d => { by[d.day] = d.weekly; }); const f = by[days[0]], l = by[days[days.length - 1]], pc = f && l != null ? Math.round((l - f) / f * 1000) / 10 : null;
-                return `<tr${rv.mine ? me : ''}><td>${rv.mine ? 'You' : escapeHTML(rv.name)}${rv.rel === 'above' ? ' ▲' : rv.rel === 'below' ? ' ▼' : ''}</td>${days.map(d => `<td class="num">${by[d] == null ? '—' : moneyShort(by[d])}</td>`).join('')}<td class="num" style="color:${pc == null ? '#a6a6b0' : pc >= 0 ? '#4ade80' : '#f87171'};">${pc == null ? '—' : (pc >= 0 ? '+' : '') + pc + '%'}</td></tr>`; }).join('')}
-            </tbody></table>`;
-        const comp = `<div class="tcd-h">6 · Role composition <span class="tcd-note">6 companies just above you on ${histDM(R.day)}</span></div>
-            <div class="tcd-note">Compare your role mix with the companies ranked above you in <b>Roster › Suggested roster</b> (Benchmark vs higher-rated companies).</div>
-            <button class="tcd-btn ghost" id="rk-comp" style="margin-top:6px;">Open the benchmark</button>`;
-        body.innerHTML = setLine + status + tiles + standing + today + move + stars + rr + rivals + comp;
-        const ab = body.querySelector('#rk-all'); if (ab) ab.addEventListener('click', () => { ui.rkAll = !ui.rkAll; render(); });
-        const cb = body.querySelector('#rk-comp'); if (cb) cb.addEventListener('click', () => { ui.tab = 'roster'; ui.rosterView = 'suggested'; store.set('tab', 'roster'); store.set('rosterView', 'suggested'); render(); });
+        const move = `<div class="tcd-h">${ui.rkAll ? 'The last month' : 'Last 7 report days'}</div>
+            <table class="tcd-tbl"><thead><tr><th>Day</th><th class="num">Place</th><th class="num">Weekly</th><th class="num">To the one above</th></tr></thead><tbody>
+            ${MV.slice(0, ui.rkAll ? MV.length : 7).map((m, i) => `<tr><td>${weekdayOf(m.day)} ${histDM(m.day)}</td><td class="num">${m.place}${MV[i + 1] ? rkArrow(m.place, MV[i + 1].place) : ''}</td><td class="num">${moneyShort(m.weekly)}</td><td class="num">${m.above == null ? '—' : moneyShort(m.above)}</td></tr>`).join('')}
+            </tbody></table>${MV.length > 7 ? `<button class="tcd-btn ghost" id="rk-all" style="margin-top:6px;">${ui.rkAll ? 'Show the last 7 days' : 'Show the month'}</button>` : ''}`;
+        const RR = rerankData();
+        const sunday = `<div class="tcd-h">Sunday re-rank${RR && RR.week ? ' <span class="tcd-note">' + histDM(RR.week) + '</span>' : ''}</div>` + rkSundayHTML();
+        // last Sunday's stars: your level and the two above it (all on request)
+        const W = D.st && D.st.weeks ? D.st.weeks.filter(Boolean) : [], w0 = W[0], mine = w0 && w0.mine ? w0.mine.rating : null;
+        const rs = w0 ? (ui.rkStarsAll || mine == null ? w0.ratings : w0.ratings.filter(r => r.rating >= mine && r.rating <= mine + 2)) : [];
+        const S0 = (R.sundays || [])[0], ord = n => n + (n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th');
+        const stars = `<div class="tcd-h">Last Sunday's stars${w0 ? ' <span class="tcd-note">Sun ' + histDM(w0.day) + ' report</span>' : ''}</div>`
+            + (w0 ? `<table class="tcd-tbl"><thead><tr><th>Stars</th><th class="num">Lowest weekly</th><th class="num">Highest weekly</th></tr></thead><tbody>
+            ${rs.map(r => `<tr${r.rating === mine ? me : ''}><td>${r.rating}★${r.rating === mine ? ' (you)' : ''}</td><td class="num">${moneyShort(r.low)}</td><td class="num">${moneyShort(r.high)}</td></tr>`).join('')}
+            </tbody></table>
+            ${S0 && S0.day === w0.day && S0.place != null ? `<div class="tcd-note" style="margin-top:4px;">You finished ${ord(S0.place)} at ${S0.rating}★ · ${fmt(S0.up)} companies went up a star, ${fmt(S0.down)} went down. Ranges overlap, so a weekly figure alone doesn't decide a star.</div>` : ''}
+            ${mine != null && (w0.ratings.length > rs.length || ui.rkStarsAll) ? `<button class="tcd-btn ghost" id="rk-stars" style="margin-top:6px;">${ui.rkStarsAll ? 'Show fewer' : 'Show all star levels'}</button>` : ''}` : '<div class="tcd-note">No Sunday report stored yet.</div>');
+        body.innerHTML = top + tiles + standing + move + sunday + stars;
+        wireRk(body);
+    }
+    function wireRk(body) {
+        const on = (id, f) => { const b = body.querySelector('#' + id); if (b) b.addEventListener('click', f); };
+        on('rk-all', () => { ui.rkAll = !ui.rkAll; render(); });
+        on('rk-stars', () => { ui.rkStarsAll = !ui.rkStarsAll; render(); });
+        on('rk-asc', () => { store.set('rkDesc', false); render(); });
+        on('rk-desc', () => { store.set('rkDesc', true); render(); });
+        const rb = body.querySelector('#rk-refresh'); if (rb) rb.addEventListener('click', () => rkRefresh(rb));
+        const setMode = async (mode, b) => {
+            b.disabled = true;
+            // [Hub API call - TornCompanyDirector] "All" / "Within your range" for the refresh (the director's own setting)
+            try { const r = await hubApi('rank_set', { mode }); if (!r.ok) _rkRefMsg = r.error || 'Couldn\'t change it.'; } catch (e) { _rkRefMsg = 'The Hub couldn\'t be reached (' + e.message + ').'; }
+            _rkMem = null; render();
+        };
+        const ma = body.querySelector('#rk-m-all'), mr = body.querySelector('#rk-m-range');
+        if (ma) ma.addEventListener('click', () => setMode('all', ma));
+        if (mr) mr.addEventListener('click', () => setMode('range', mr));
     }
 
     let _stockMem = null, _stockBusy = null, _stockErr = '';   // { key, at, d } - one answer per company, record day and alert settings
@@ -6771,6 +6938,7 @@
         const after = async (msg) => { if (msg) setMsg(msg); _setData = null; await settingsLoadHubData(true).catch(() => {}); hubSyncHistory().catch(() => {}); render(); };
         const leave = () => { hubClearLocal(); state.error = 'NO_SESSION'; _setData = null; render(); };
         const pb = body.querySelector('#set-pull'); if (pb) pb.addEventListener('click', () => hubPullData(pb));
+        wireLiveKey(body);   // 0.13.0
         // 0.8.0: switch between the player's own company and the companies shared with them
         const cs = body.querySelector('#set-company');
         if (cs) cs.addEventListener('change', () => { _setShowAll = false; hubSetView(Number(cs.value) || 0); });
@@ -6979,6 +7147,26 @@
         return { inText: Math.floor(m / 60) + 'h ' + (m % 60) + 'm', at: fmtDate(t.getTime()).replace(/ \d{4}$/, '') + ', 18:05' };
     }
 
+    // 0.13.0: the live refresh's key on this device (desktop; Torn PDA uses its own key)
+    function liveKeyHTML() {
+        if (pdaKey()) return '<div class="tcd-note" style="margin-top:6px;">Live refresh: Torn PDA\'s own key reads Torn on this device.</div>';
+        const has = !!store.get('tornKey', '');
+        return `<div style="margin-top:8px;border-top:1px solid #2a2a31;padding-top:8px;">
+            <div style="font-weight:700;font-size:12.5px;margin-bottom:4px;">Live refresh key ${has ? '<span class="tcd-flag" style="background:#16301f;color:#6ee7a0 !important;">On this device</span>' : '<span class="tcd-flag" style="background:#33270f;color:#f0a020 !important;">Not set</span>'}</div>
+            <div class="tcd-note" style="margin-bottom:6px;">The refresh button reads your company from Torn with this key (one call) and sends the reading to the Hub. The key stays on this device and is only sent to Torn.</div>
+            ${has ? '<button class="tcd-btn ghost" id="tcd-lk-del">Remove the key from this device</button>'
+                  : '<div class="tcd-row"><input class="tcd-input" id="tcd-lk-in" type="password" placeholder="Torn API key (16 characters)" maxlength="16" autocomplete="off" spellcheck="false" style="flex:1;min-height:38px;"><button class="tcd-btn" id="tcd-lk-save" style="min-height:38px;">Save</button></div><div class="tcd-note" id="tcd-lk-msg" style="min-height:14px;"></div>'}
+        </div>`;
+    }
+    function wireLiveKey(body) {
+        const del = body.querySelector('#tcd-lk-del'); if (del) del.addEventListener('click', () => { store.del('tornKey'); render(); });
+        const sv = body.querySelector('#tcd-lk-save'), inp = body.querySelector('#tcd-lk-in'), msg = body.querySelector('#tcd-lk-msg');
+        if (!sv || !inp) return;
+        const go = () => { const k = String(inp.value || '').trim();
+            if (!/^[A-Za-z0-9]{16}$/.test(k)) { if (msg) msg.innerHTML = '<span style="color:#f87171;">Torn API keys are exactly 16 letters and numbers.</span>'; return; }
+            store.set('tornKey', k); inp.value = ''; state.liveMsg = ''; render(); };
+        sv.addEventListener('click', go); inp.addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+    }
     function renderSettings(body) {
         const signed = !!hubSession();
         const m = hubMe();
@@ -7023,7 +7211,8 @@
                     ${tile('Stored key', keyTxt, me && me.key.state === 'ok' ? 'good' : 'bad')}
                     ${tile('Key access', lvl)}
                 </div>
-                <div class="tcd-note" style="margin-top:6px;">Your key is stored encrypted on the Hub and used only by the Hub. Log-out options are at the bottom of this tab.</div>` : `<div class="tcd-cards" style="margin-top:8px;">
+                <div class="tcd-note" style="margin-top:6px;">Your key is stored encrypted on the Hub for its daily records and hourly backups. Log-out options are at the bottom of this tab.</div>
+                ${liveKeyHTML()}` : `<div class="tcd-cards" style="margin-top:8px;">
                     ${tile('Signed in since', fmtDate(me && me.since))}
                     ${tile('Stored key', 'None', 'good', 'not stored')}
                 </div>
@@ -7032,7 +7221,7 @@
             ${coPick}
 
             <div class="tcd-h" data-meta="${escapeAttr(m && m.today_captured ? 'Collected ' + TCT(m.today_captured) : on ? 'Next run ' + nr.inText : 'Paused')}">Hub collection</div>
-            <div class="tcd-note" style="margin-bottom:6px;">${V ? 'The Hub reads ' + escapeHTML(c.name) + ' with its director\'s key' : 'The Hub reads your company'} from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates ${V ? 'the' : 'your'} employees and trains every 15 minutes until no trains are left.${m && m.today_trains_left != null ? ' Trains left at the last update: ' + m.today_trains_left + (m.today_staff_at ? ' (' + TCT(m.today_staff_at) + ')' : '') + '.' : ''}</div>
+            <div class="tcd-note" style="margin-bottom:6px;">${V ? 'The Hub reads ' + escapeHTML(c.name) + ' with its director\'s key' : 'The Hub reads your company'} from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then keeps an hourly backup of ${V ? 'the' : 'your'} company (skipped when ${V ? 'the director\'s' : 'your'} script has sent a newer reading). A day's record stays as it was; changes show in the next one.${m && m.today_trains_left != null ? ' Trains left at the last reading: ' + m.today_trains_left + (m.today_staff_at ? ' (' + TCT(m.today_staff_at) + ')' : '') + '.' : ''}</div>
             <div class="tcd-cards tcd-cards3">
                 ${tile("Today's record", m && m.today_captured ? 'Collected' : 'Not yet', m && m.today_captured ? 'good' : 'warn', m && m.today_captured ? TCT(m.today_captured) + (m.today_source && SRC_LABEL[m.today_source] ? ' · ' + SRC_LABEL[m.today_source] : '') : 'report day ' + (m ? m.day : ''))}
                 ${tile('Last timed run', m && m.last_run ? (m.last_run.ok ? 'OK' : 'Had a problem') : 'None yet', m && m.last_run ? (m.last_run.ok ? 'good' : 'bad') : '', m && m.last_run ? fmtDate(m.last_run.at) + ', ' + TCT(m.last_run.at) : 'first run at 18:05 TCT')}
@@ -7040,7 +7229,7 @@
             </div>
             <div class="tcd-row" style="margin-top:8px;gap:10px;align-items:center;flex-wrap:wrap;">
                 <button class="tcd-btn ghost" id="set-pull" ${on ? '' : 'disabled'}>Update HUB</button>
-                <div class="tcd-note" style="flex:1;min-width:180px;">${escapeHTML(state.pullMsg || (m && m.today_captured ? 'Today\'s record is stored; this updates ' + (V ? 'the' : 'your') + ' employees and trains from Torn now. Once a minute.' : 'Asks the Hub to read today\'s report from Torn now. Once a minute.') + (V ? ' Uses the director\'s stored key on the Hub.' : ''))}</div>
+                <div class="tcd-note" style="flex:1;min-width:180px;">${escapeHTML(state.pullMsg || (m && m.today_captured ? 'Today\'s record is stored; this has the Hub read ' + (V ? 'the' : 'your') + ' company from Torn now. Once a minute.' : 'Asks the Hub to read today\'s report from Torn now. Once a minute.') + (V ? ' Uses the director\'s stored key on the Hub.' : ''))}</div>
             </div>
 
             <div class="tcd-h" data-meta="${escapeAttr(d ? d.days.length + ' day' + (d.days.length === 1 ? '' : 's') + ' · ' + fmtSize(d.bytes) : '')}">${V ? escapeHTML(c.name) + '\'s data on the Hub' : 'Your company\'s data on the Hub'}</div>
@@ -7251,6 +7440,7 @@
         injectCSS();
         if (ui.collapsed) showLauncher(); else openPanel();
         try { watchEmployeesPage(); } catch (e) { logErr("employees page", e); }   // TCD 0.7.0 trains / stats from Torn's Employees tab
+        setInterval(() => { try { liveTick(); } catch (e) { logErr('live tick', e); } }, 60 * 1000);   // 0.13.0: the 18:05 window reads (see LIVE REFRESH)
         // Deferred so it never competes with the first paint or the Torn API call.
         setTimeout(() => { checkForUpdate(false); }, 8000);
         // v1.86.0: the Hiring background collector — does nothing unless switched on.

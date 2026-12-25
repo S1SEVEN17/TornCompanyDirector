@@ -73,6 +73,21 @@ const PAGE = 100;                 // Torn's company search page size
 const MAX_PAGES = 40;             // safety cap: 4,000 companies of one type
 const TORN_GAP_MS = 350;          // pause between Torn calls made with the same key
 const MANUAL_GAP_MS = 60 * 1000;   // Update HUB ("pull now"): once per minute per player (user, Dec 19 2026: "Update Hub cooldown should be once per minute."; was 10 minutes)
+// DATA REWORK (Dec 25 2026). User: "I want to HUB to serve as a regularly updated backup, while the script provides
+// real-time updates when refreshed. Ensure when the script updates the HUB, information for each daily update like
+// Income/Expenses/Employee Roles/etc are retained for that day. Changes should reflect the next company update, while
+// maintaining the previous historical data." Their answers: 1 A (the script calls Torn itself on refresh and sends the
+// reading here - op push), 2 "Hourly all day for the users company" (runHourly), 3 "Yes, use the daily sales log to
+// verify that the day has successfully completed if necessary" (reportProcessed), 4 "Latest" (only the newest live
+// reading is kept - company_day.staff on the newest stored day), 5 "Yes, star-ratings should update to the most
+// recently reported value" (fixRating from every reading), 6 "Yes, update both to 1 minute". Then: "Remove value
+// watch. This isnt necessary anymore." and "Combine all the API calls where possible" (COMPANY_SEL: the daily record,
+// the hourly backup, Update HUB and the script refresh are each ONE Torn call; BUS2110 comes with the sign-in profile).
+// A STORED DAY IS NEVER CHANGED by a live reading (only its star rating, which Torn sets a few minutes after the
+// report): the next daily record carries the changes.
+const COMPANY_SEL = "profile,detailed,employees,stock,applications,news";   // everything about the company, one call
+const LIVE_GAP_MS = 55 * 60 * 1000;   // hourly backup: skipped when a reading (script or Hub) is newer than this
+const PUSH_GAP_MS = 20 * 1000;        // a script reading at most every 20 s per player (its own refresh waits 1 minute)
 const REPORT_HOUR = 18;           // Torn's daily company report (TCT = UTC)
 // DAILY READ WINDOW (user, Dec 7 2026: "move the hub read to 18:05 with reads every 5 minutes until a new record is
 // captured. Once captured, no more polls. Sometimes Torn takes 15-30 minutes to fully process all company updates,
@@ -100,7 +115,8 @@ const COMP_MAX = 8;               // rivals per compositions request (the Consol
 const CHECK_MAX = 10;             // players per Hiring check request
 const CHECK_GAP_MS = 10000;       // one check request per 10 s per director
 const SETTINGS_MAX = 100000;     // synced settings JSON at most
-const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Update HUB", import: "imported from Company Console"};
+const SOURCES = {signin: "first sign-in", timer: "timer", retry: "retry", pull: "Update HUB", import: "imported from Company Console",
+  hourly: "hourly backup", script: "script refresh"};   // Dec 25 2026: + hourly backup, script refresh
 
 const enc = new TextEncoder();
 const b64u = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -212,7 +228,6 @@ const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "breake
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
   // read Torn with the DIRECTOR's stored key on the Hub (the key never leaves it) and share the director's cooldowns.
   "pull", "check", "stock", "rerank",
-  "valuewatch",
   "breakdown",
   "rankings"]);   // Dec 19 2026: the Rankings tab (read-only; rank_set is the director's own)   // Dec 18 2026: daily income / expenses breakdown (read-only)   // Dec 18 2026: the employee value watch (read-only)
 // Still refused for a viewer, because they change or hand out the director's stored records/settings rather than
@@ -263,7 +278,9 @@ async function doLogin(env, ctx, req) {
   const key = String(b.key || "").trim();
   if (!/^[A-Za-z0-9]{16}$/.test(key)) return fail("That doesn't look like a Torn API key (16 letters/numbers).");
   let prof, info = null;
-  try { prof = await torn(`https://api.torn.com/user/?selections=profile&key=${encodeURIComponent(key)}`); }
+  // Dec 25 2026 ("Combine all the API calls where possible"): + education in the same call - the HR Management (BUS2110)
+  // check then needs no call of its own (hrmFromCompleted, after the user row is stored)
+  try { prof = await torn(`https://api.torn.com/user/?selections=profile,education&key=${encodeURIComponent(key)}`); }
   catch (e) { return fail(e.code ? "Torn said: " + e.message : "Couldn't reach Torn just now - try again in a minute.", e.code ? 403 : 502); }
   // access level (best effort - a failure here doesn't block the sign-in)
   try { info = await torn(`https://api.torn.com/key/?selections=info&key=${encodeURIComponent(key)}`); } catch (e) { info = null; }
@@ -296,6 +313,7 @@ async function doLogin(env, ctx, req) {
     .bind(pid, String(prof.name || ""), await sealKey(env, key), info ? num(info.access_level) : null,
           cid, cid ? String(job.company_name || "") : null, cid ? num(job.company_type) : null, director ? 1 : 0, now).run();
   const u = await env.DB.prepare("SELECT * FROM users WHERE pid = ?").bind(pid).first();
+  ctx.waitUntil(hrmFromCompleted(env, u, completedCourses(prof), key).catch(() => {}));   // Dec 25 2026: BUS2110 from the sign-in read
   // start collecting straight away instead of waiting for 19:00 (only what today is still missing)
   ctx.waitUntil(collectFor(env, u, "signin").catch(() => {}));
   const session = await makeSession(env, pid);
@@ -594,46 +612,59 @@ async function pullFailed(env, u, why) {
 }
 
 // One director's own company for today's report day. Returns "done" | "have" | "notyet" | "skip" | "fail: …".
-// source = where the day came from (see SOURCES): signin | timer | retry | pull.
+// source = where the day came from (see SOURCES): signin | timer | retry | pull | hourly | script.
 // ROLLOVER CHECK (Dec 7 2026): the 18:05 read can come before Torn has processed this company's report (the user:
-// "Sometimes Torn takes 15-30 minutes"). If today's daily income, daily customers AND weekly income all equal the
-// previous stored day's, Torn is still showing yesterday's figures: nothing is stored ("notyet") and the next
-// 5-minute read tries again. A stored day is never re-read ("Records never change once they are processed.") - the
-// `force` argument is gone; Update HUB on a day that is already stored does a staff update instead (op pull).
-async function pullCompany(env, u, source) {
-  if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
-  const day = hubDay();
-  const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
-  if (have) return "have";
-  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { await pullFailed(env, u, "stored key unreadable"); return "fail: stored key unreadable"; }
-  let d;
-  try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees,stock&key=${encodeURIComponent(key)}`); }
-  catch (e) {
-    // 7 = "incorrect ID-entity relation": no longer the director of a company. Directors only -> their stored key is
-    // removed (collection stops, signed out everywhere); the company's stored days are kept.
-    if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
-    await keyFailed(env, u, e);
-    const why = e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : e.message;
-    await pullFailed(env, u, why);
-    await clog(env, u.company_id, "daily", 0, "Daily read failed (" + why + ")");
-    return "fail: " + (e.code ? "Torn " + e.code : e.message);
+// "Sometimes Torn takes 15-30 minutes"). A stored day is never re-read ("Records never change once they are
+// processed.") - Update HUB on a day that is already stored reads the live state instead (op pull).
+// Dec 25 2026: ONE Torn call (COMPANY_SEL) - profile, detailed, employees, stock, applications and news together (was
+// three: v1 company + v2 applications + v2 news). The answer is turned into the same stored shape as before
+// (normReading), so every tab and the script read it unchanged.
+// v1 applications {id: {userID, name, level, stats, message, expires, status}} -> applications_v2 [{player, message,
+// status, expires_at}] (the shape the script's Hiring tab reads); v1 news {id: {news, timestamp}} -> news_v2 [{id,
+// text, timestamp}] newest first, tags stripped (the v2 read asked for striptags=true).
+function normReading(d) {
+  if (!d || typeof d !== "object") return d;
+  if (d.applications !== undefined) {
+    const a = d.applications;
+    d.applications_v2 = Array.isArray(a) ? a : a && typeof a === "object" ? Object.keys(a).map(k => { const v = a[k] || {};
+      return {player: {id: num(v.userID) || num(k), name: v.name || null, level: num(v.level), stats: v.stats || null}, message: v.message || "",
+        status: v.status || "", expires_at: num(v.expires)}; }) : [];
+    delete d.applications;
   }
+  if (d.news !== undefined) {
+    const n = d.news, strip = t => String(t || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+    d.news_v2 = (Array.isArray(n) ? n : n && typeof n === "object" ? Object.keys(n).map(k => Object.assign({id: k}, n[k])) : [])
+      .map(x => ({id: x.id, text: strip(x.text || x.news), timestamp: num(x.timestamp)})).sort((x, y) => (y.timestamp || 0) - (x.timestamp || 0));
+    delete d.news;
+  }
+  return d;
+}
+// only what the Hub keeps of a reading (a script reading carries nothing else onto the Hub)
+function keepReading(d) {
+  return {company: d.company || null, company_detailed: d.company_detailed || null, company_employees: d.company_employees || null,
+    company_stock: d.company_stock || null, applications_v2: Array.isArray(d.applications_v2) ? d.applications_v2 : null, news_v2: Array.isArray(d.news_v2) ? d.news_v2 : null};
+}
+async function readCompany(key) {
+  // [Torn API call - TornCompanyDirector] the whole company in one call (daily record, hourly backup, Update HUB)
+  return keepReading(normReading(await torn(`https://api.torn.com/company/?selections=${COMPANY_SEL}&key=${encodeURIComponent(key)}`)));
+}
+// HAS TORN PROCESSED THIS DAY'S REPORT? The company news carries Torn's daily sales report ("Thursday report: We had a
+// total of N customers and made a gross income of $X.") - user, Dec 25 2026: "use the daily sales log to verify that the
+// day has successfully completed if necessary". When the news has sales reports, the newest must be from this report
+// day (18:00 TCT on) - that also catches a Hub that missed a day, where the figures differ from the last stored day
+// even before Torn has processed the new one. Without sales reports in the news: the Dec 7 check (today's daily
+// income, daily customers and weekly income all equal to the last stored day's = not processed yet).
+async function reportProcessed(env, cid, day, d) {
+  const from = Date.parse(day + "T18:00:00Z") / 1000;
+  const rep = (d.news_v2 || []).filter(n => /report\s*:/i.test(n.text || "") && /gross income/i.test(n.text || "")).map(n => n.timestamp || 0);
+  if (rep.length) return Math.max(...rep) >= from;
   const c = d.company || {};
-  const cid = num(c.ID) || u.company_id;
-  // the rollover check comes before the two v2 calls, so a "not processed yet" read costs one Torn call, not three
   const prev = await env.DB.prepare("SELECT daily_income, daily_customers, weekly_income FROM company_day WHERE company_id = ? AND day < ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, day).first();
-  if (prev && prev.daily_income === num(c.daily_income) && prev.daily_customers === num(c.daily_customers) && prev.weekly_income === num(c.weekly_income)) {
-    await pullFailed(env, u, "Torn was still showing yesterday's figures");
-    await clog(env, cid, "daily", 0, "Torn hadn't processed today's report yet");
-    return "notyet";
-  }
-  // v2 applications + news (non-fatal: the day is still stored without them). The script turns this raw answer into
-  // the same shape the Company Console built from Torn, so every tab reads it unchanged.
-  try { await sleep(TORN_GAP_MS); const a = await torn(`https://api.torn.com/v2/company/applications?key=${encodeURIComponent(key)}`); d.applications_v2 = Array.isArray(a && a.applications) ? a.applications : []; }
-  catch (e) { d.applications_v2 = null; }
-  try { await sleep(TORN_GAP_MS); const n = await torn(`https://api.torn.com/v2/company/news?striptags=true&limit=100&sort=DESC&cat=all&key=${encodeURIComponent(key)}`);
-    const list = n && (n.news || n.company_news); d.news_v2 = Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map(k => Object.assign({id: k}, list[k])) : null; }
-  catch (e) { d.news_v2 = null; }
+  return !(prev && prev.daily_income === num(c.daily_income) && prev.daily_customers === num(c.daily_customers) && prev.weekly_income === num(c.weekly_income));
+}
+// store a processed reading as the day's record (never overwritten: ON CONFLICT DO NOTHING)
+async function storeDay(env, u, cid, day, d, source) {
+  const c = d.company || {};
   const trains = num(d.company_detailed && d.company_detailed.trains_available);
   const sum = summarize(d);
   await env.DB.prepare(`INSERT INTO company_day (company_id, day, captured, by_pid, rating, weekly_income, daily_income, weekly_customers, daily_customers, employees, data, source, trains_left, summary)
@@ -644,13 +675,82 @@ async function pullCompany(env, u, source) {
   await clog(env, cid, "daily", 1, "Today's record stored (" + (SOURCES[source] || source) + ") · income $" + (num(c.daily_income) || 0).toLocaleString("en-US") + " · " + (trains ?? "?") + " trains");
   await env.DB.prepare("UPDATE users SET last_pull = ?, pull_err = NULL, pull_err_at = NULL, company_id = ?, company_name = ?, company_type = ? WHERE pid = ?")
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
-  // Dec 18 2026: the employee value watch reads straight after every daily read (notices a new secretary)
-  await sleep(TORN_GAP_MS); await readValues(env, u, "daily").catch(() => {});
-  // Dec 22 2026: HR Management (BUS2110) from the API until verified (then never again), then the efficiency check
-  // (C) on the record just stored - no Torn call
-  await sleep(TORN_GAP_MS); await hrmCheck(env, Object.assign({}, u, {company_id: cid}), key).catch(() => {});
+  // Dec 22 2026: the efficiency check (C) on the record just stored - no Torn call
   await effCheck(env, Object.assign({}, u, {company_type: num(c.company_type) || u.company_type}), cid, day, d).catch(() => {});
+}
+// LIVE READING (Dec 25 2026, answer 4 "Latest"): the newest reading after the report - from the hourly backup, Update HUB
+// or the script's refresh - kept next to the NEWEST stored day (company_day.staff / staff_at / trains_left; the column
+// keeps its old name). It replaces the one before; the day's record itself is never changed. Before today's report is
+// processed, the newest stored day is yesterday's, and the reading belongs there (it still shows yesterday's report).
+// Star rating (answer 5): the newest reported rating is written onto that day (fixRating).
+async function storeLive(env, u, cid, d, source) {
+  const row = await env.DB.prepare("SELECT day FROM company_day WHERE company_id = ? AND day <= ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(cid, hubDay()).first();
+  if (!row) return "skip";
+  const trains = num(d.company_detailed && d.company_detailed.trains_available), at = Date.now();
+  const live = Object.assign({at, source, trains_left: trains, trains_available: trains}, keepReading(d));
+  await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?").bind(JSON.stringify(live), at, trains, cid, row.day).run();
+  await clog(env, cid, "staff", 1, "Live reading (" + (SOURCES[source] || source) + ") · " + (trains ?? "?") + " trains left");
+  await fixRating(env, cid, row.day, num(d.company && d.company.rating), SOURCES[source] || source).catch(() => {});
   return "done";
+}
+// a Torn read failed: the same handling everywhere (7 = no longer a director -> key removed; dead keys marked)
+async function readFailed(env, u, e, kind) {
+  if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
+  await keyFailed(env, u, e);
+  const why = e.code ? "Torn " + e.code + (e.message ? ": " + e.message : "") : e.message;
+  if (kind === "daily") await pullFailed(env, u, why);
+  await clog(env, u.company_id, kind, 0, (kind === "daily" ? "Daily read" : "Live reading") + " failed (" + why + ")");
+  return "fail: " + (e.code ? "Torn " + e.code : e.message);
+}
+async function pullCompany(env, u, source) {
+  if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
+  const day = hubDay();
+  const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
+  if (have) return "have";
+  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { await pullFailed(env, u, "stored key unreadable"); return "fail: stored key unreadable"; }
+  let d;
+  try { d = await readCompany(key); } catch (e) { return await readFailed(env, u, e, "daily"); }
+  const c = d.company || {};
+  const cid = num(c.ID) || u.company_id;
+  if (!(await reportProcessed(env, cid, day, d))) {
+    await pullFailed(env, u, "Torn was still showing yesterday's figures");
+    await clog(env, cid, "daily", 0, "Torn hadn't processed today's report yet");
+    await storeLive(env, u, cid, d, source).catch(() => {});   // still the company as it is now (yesterday's report)
+    return "notyet";
+  }
+  await storeDay(env, u, cid, day, d, source);
+  // Dec 22 2026: HR Management (BUS2110) until verified (then never again) - at most once an hour, one call
+  await sleep(TORN_GAP_MS); await hrmCheck(env, Object.assign({}, u, {company_id: cid}), key).catch(() => {});
+  return "done";
+}
+// LIVE READ (hourly backup, Update HUB on a stored day): one call; if today's report turns out to be processed and not
+// stored yet, the reading becomes today's record instead.
+async function pullLive(env, u, source) {
+  if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
+  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return "fail: stored key unreadable"; }
+  let d;
+  try { d = await readCompany(key); } catch (e) { return await readFailed(env, u, e, "staff"); }
+  const cid = num(d.company && d.company.ID) || u.company_id, day = hubDay();
+  const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(cid, day).first();
+  if (!have && await reportProcessed(env, cid, day, d)) { await storeDay(env, u, cid, day, d, source); return "day"; }
+  return await storeLive(env, u, cid, d, source);
+}
+// HOURLY BACKUP (answer 2 "Hourly all day for the users company"): at every :00 except 18:00 (the daily read's hour),
+// one live read per director's company - skipped when the newest reading (a script refresh, Update HUB or the daily
+// record) is under LIVE_GAP_MS old. A company whose day is still missing gets the daily read instead.
+async function runHourly(env) {
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL AND director = 1 AND company_id IS NOT NULL").all()).results || [];
+  const seen = new Set(), now = Date.now(); let done = 0, skip = 0, bad = 0;
+  for (const u of users) {
+    if (seen.has(u.company_id)) continue; seen.add(u.company_id);
+    const row = await env.DB.prepare("SELECT captured, staff_at FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(u.company_id).first();
+    if (row && now - Math.max(row.captured || 0, row.staff_at || 0) < LIVE_GAP_MS) { skip++; continue; }
+    const today = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first();
+    const r = today ? await pullLive(env, u, "hourly") : await pullCompany(env, u, "hourly");
+    if (r === "done" || r === "day" || r === "notyet") done++; else if (String(r).startsWith("fail")) bad++;
+    await sleep(TORN_GAP_MS);
+  }
+  if (done || bad) await log(env, "staff", bad === 0, `hourly backup | ${done} read, ${skip} skipped (newer reading), ${bad} failed`);
 }
 
 // RETIRED Dec 17 2026 - no longer called. The hourly company snapshot (pullSnapshot, below) replaced it: user, Dec 17
@@ -741,31 +841,75 @@ async function fixRating(env, cid, day, rating, from) {
   await clog(env, cid, "rating", 1, "Star rating updated after the report: " + (r.rating == null ? "?" : r.rating) + "★ → " + rating + "★ (" + from + ")");
   return true;
 }
-async function pullStaff(env, u) {
-  if (!u.director || !u.company_id || u.key_state !== "ok" || !u.key_sealed) return "skip";
-  const day = hubDay();
-  const row = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
-  if (!row) return "skip";
-  let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return "fail: stored key unreadable"; }
-  let d;
-  // Dec 20 2026: + profile in the same request (no extra call) - the company's star rating, which Torn changes a minute or
-  // two after the Sunday report (fixRating, above)
-  try { d = await torn(`https://api.torn.com/company/?selections=profile,detailed,employees&key=${encodeURIComponent(key)}`); }
-  catch (e) {
-    if (e.code === 7) { await env.DB.prepare("UPDATE users SET director = 0, key_sealed = NULL, key_state = 'none', key_err = NULL WHERE pid = ?").bind(u.pid).run(); return "skip"; }
-    await keyFailed(env, u, e);
-    await clog(env, u.company_id, "staff", 0, "Staff update failed (" + (e.code ? "Torn " + e.code : e.message) + ")");
-    return "fail: " + (e.code ? "Torn " + e.code : e.message);
+// RETIRED Dec 25 2026: the 15-minute staff update (pullStaff / runStaff) - replaced by the hourly backup and the
+// script's refresh (pullLive / runHourly / op push), user: "Hourly all day for the users company".
+// =====================================================================================================
+// STAR ESTIMATE (Dec 25 2026) - user: '"Sunday Rerank" should be an estimated star level based on your potential weekly
+// income. Brainstorm how this could be achieved relatively accurately.' -> "Yes build the star estimate under the Sunday
+// Rerank". What the stored snapshots showed (tools/starcheck.mjs, every Saturday -> Sunday in field_day, 15,906
+// companies on Dec 6/13/20 2026): stars move at most ONE level a Sunday; rank in the whole type does not decide it (23%
+// right); rank AMONG THE COMPANIES AT THE SAME STAR does - every one of the 820 companies that dropped a star was in the
+// bottom of its own star group (7-13% of each group), and 87% of those that went up were at or above the next star's
+// hold line (the lowest company there that kept its star), 69% in the top of their own group. Moving up has a factor
+// the snapshots don't show, so "up" is the less certain call.
+// So: every company of your type projected to Sunday (the re-rank forecast's projection), then within your star group
+//   - bottom D% (D = the share of that star that dropped, from every stored Sunday, all types) -> likely DOWN a star
+//   - top U% (U = the share that went up) AND at/above the next star's hold line -> likely UP a star
+//   - otherwise -> stays
+// plus the margins: $ above the drop line, $ more to the up line. Each week's estimate is kept (kv starest:<company>:
+// <sunday>) and compared with the Sunday snapshot's real star - the track record shown with it. No Torn calls.
+// =====================================================================================================
+async function starShares(env) {
+  const last = await env.DB.prepare("SELECT MAX(day) d FROM field_run WHERE complete = 1 AND CAST(strftime('%w', day) AS INTEGER) = 0").first();
+  const lastSun = last && last.d; if (!lastSun) return null;
+  const hit = await kvRead(env, "starshares");
+  if (hit && hit.sun === lastSun) return hit;
+  const suns = ((await env.DB.prepare("SELECT DISTINCT day FROM field_run WHERE complete = 1 AND CAST(strftime('%w', day) AS INTEGER) = 0 ORDER BY day DESC LIMIT 8").all()).results || []).map(r => r.day);
+  const per = {}; let n = 0;
+  for (const sun of suns) {
+    const rows = (await env.DB.prepare(`SELECT b.rating r, COUNT(*) n, SUM(CASE WHEN a.rating > b.rating THEN 1 ELSE 0 END) up, SUM(CASE WHEN a.rating < b.rating THEN 1 ELSE 0 END) down
+        FROM field_day a JOIN field_day b ON b.type = a.type AND b.day = ? AND b.company_id = a.company_id
+        WHERE a.type IN (SELECT type FROM field_run WHERE day = ? AND complete = 1) AND a.day = ? GROUP BY b.rating`).bind(addDays(sun, -1), sun, sun).all()).results || [];   // (type IN … keeps it on the primary key)
+    if (!rows.length) continue; n++;
+    rows.forEach(x => { const P = per[x.r] || (per[x.r] = {n: 0, up: 0, down: 0}); P.n += x.n; P.up += x.up || 0; P.down += x.down || 0; });
   }
-  const trains = num(d.company_detailed && d.company_detailed.trains_available);
-  const at = Date.now();
-  const staff = {at, trains_left: trains, company_employees: d.company_employees || null, trains_available: trains};
-  await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?")
-    .bind(JSON.stringify(staff), at, trains, u.company_id, day).run();
-  await clog(env, u.company_id, "staff", 1, "Employees and trains updated · " + (trains ?? "?") + " trains left" + (trains === 0 ? " - updates stop until the next daily read" : ""));
-  await fixRating(env, u.company_id, day, num(d.company && d.company.rating), "staff update").catch(() => {});
-  return "done";
+  const out = {sun: lastSun, sundays: n, per};
+  await kvWrite(env, "starshares", out);
+  return out;
 }
+async function starEstimate(env, cid, list, me, wk, snapDay, left) {
+  const S = await starShares(env); if (!S || !S.sundays) return {ready: false};
+  const r = me.rating, P = S.per[r], Pu = S.per[r + 1];
+  const grp = list.filter(c => c.rating === r), n = grp.length, pos = grp.findIndex(c => c.id === me.id) + 1;
+  const D = P && P.n ? P.down / P.n : 0, U = P && P.n ? P.up / P.n : 0;
+  const kd = Math.round(n * D), ku = Math.max(r >= 10 ? 0 : 1, Math.round(n * U));
+  // drop line: the lowest company that keeps its star (everyone below it is in the dropping share)
+  const holdHere = kd > 0 && n - kd - 1 >= 0 ? grp[n - kd - 1].projected : null;
+  const down = kd > 0 && pos > n - kd;
+  // up: the top share of your group, and the next star's hold line
+  const up1 = list.filter(c => c.rating === r + 1), nu = up1.length, kdu = Pu && Pu.n ? Math.round(nu * Pu.down / Pu.n) : 0;
+  const holdNext = nu ? up1[Math.max(0, nu - kdu - 1)].projected : null;
+  const topLine = r < 10 && ku > 0 && grp[ku - 1] ? grp[ku - 1].projected : null;
+  const inTop = r < 10 && pos <= ku, aboveNext = holdNext == null ? r < 10 : me.projected >= holdNext;
+  const est = down ? Math.max(0, r - 1) : (inTop && aboveNext && r < 10) ? r + 1 : r;
+  const upLine = r >= 10 ? null : Math.max(topLine || 0, holdNext || 0) || null;
+  const out = {ready: true, rating: r, est, call: est > r ? "up" : est < r ? "down" : "stay", group: n, pos, dropShare: Math.round(D * 1000) / 10, upShare: Math.round(U * 1000) / 10,
+    aboveDrop: down || holdHere == null ? null : me.projected - holdHere, belowHold: down && holdHere != null ? holdHere - me.projected : null,
+    toUp: est > r || upLine == null ? null : Math.max(0, upLine - me.projected), perDay: null, sundays: S.sundays, week: wk};
+  if (out.toUp && left > 0) out.perDay = Math.round(out.toUp / left);
+  // the track record: keep this week's estimate until its Sunday snapshot exists, then compare
+  if (snapDay < wk) await kvWrite(env, "starest:" + cid + ":" + wk, {est, from: r, at: Date.now()});
+  const hist = ((await env.DB.prepare("SELECT k, v FROM kv WHERE k LIKE ? ORDER BY k DESC LIMIT 12").bind("starest:" + cid + ":%").all()).results) || [];
+  out.record = [];
+  for (const h of hist) {
+    const sun = h.k.split(":").pop(); if (sun >= wk) continue;
+    let e = null; try { e = JSON.parse(h.v); } catch (x) { e = null; } if (!e) continue;
+    const a = await env.DB.prepare("SELECT rating FROM field_day WHERE day = ? AND company_id = ?").bind(sun, cid).first();
+    if (a && a.rating != null) out.record.push({sun, est: e.est, actual: a.rating, right: e.est === a.rating});
+  }
+  return out;
+}
+
 // =====================================================================================================
 // HR MANAGEMENT BONUS + EFFICIENCY CHECK (Dec 22 2026)
 // User, Dec 22 2026 (after the efficiency check of every stored record - tools/effcheck.mjs): "A, with C running as a
@@ -813,6 +957,29 @@ function completedCourses(d) {
 async function wsBonus(env, pid) {
   const h = pid ? await kvRead(env, "hrm:" + pid) : null;
   return {m: h && h.verified ? WS_BONUS_M : 1, verified: !!(h && h.verified), checked: h ? (h.at || h.checked || null) : null, err: h && !h.verified ? h.err || null : null};
+}
+// Dec 25 2026: the sign-in read carries the player's completed courses (user/?selections=profile,education), so the
+// check needs no call of its own there - only Torn's course list, once ever (cached in 'ref:edu_hrm').
+async function hrmFromCompleted(env, u, done, key) {
+  if (!u || !u.pid || !u.director || !Array.isArray(done)) return "skip";
+  const h = await kvRead(env, "hrm:" + u.pid);
+  if (h && h.verified) return "verified";
+  let cid = num((await kvRead(env, "ref:edu_hrm") || {}).id);
+  if (!cid) {
+    try {
+      // [Torn API call - TornCompanyDirector] the course list, once ever (cached for good)
+      cid = hrmCourseId(await torn(`https://api.torn.com/v2/torn/education?key=${encodeURIComponent(key)}`));
+    } catch (e) { return "fail"; }
+    if (!cid) return "fail: course not found";
+    await kvWrite(env, "ref:edu_hrm", {id: cid, code: HRM_CODE});
+  }
+  if (done.includes(cid)) {
+    await kvWrite(env, "hrm:" + u.pid, {verified: true, at: Date.now()});
+    if (u.company_id) await clog(env, u.company_id, "education", 1, "HR Management (BUS2110) verified from Torn: working stats now count the 20% bonus");
+    return "verified";
+  }
+  await kvWrite(env, "hrm:" + u.pid, {verified: false, checked: Date.now(), err: null});
+  return "not completed";
 }
 async function hrmCheck(env, u, key) {
   if (!u || !u.pid || !key) return "skip";
@@ -1015,21 +1182,6 @@ async function valueWatch(env, cid) {
 // THE 15-MINUTE STAFF RUNS: every company whose today's record is stored and still has trains left, at most once per
 // STAFF_GAP_MS. Stops for the day when Torn shows 0 trains; the next daily read (with the new day's trains) starts
 // it again. A company with no stored record yet (18:00 until its daily read) is not read.
-async function runStaff(env) {
-  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL AND director = 1 AND company_id IS NOT NULL").all()).results || [];
-  const day = hubDay(), now = Date.now(), seen = new Set();
-  let done = 0, bad = 0;
-  for (const u of users) {
-    if (seen.has(u.company_id)) continue;
-    seen.add(u.company_id);
-    const row = await env.DB.prepare("SELECT captured, staff_at, trains_left FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, day).first();
-    if (!row || row.trains_left === 0 || row.trains_left === null) continue;
-    if (now - (row.staff_at || row.captured) < STAFF_GAP_MS) continue;
-    const r = await pullStaff(env, u);
-    if (r === "done") { done++; await sleep(TORN_GAP_MS); } else if (r.startsWith("fail")) bad++;
-  }
-  if (done || bad) await log(env, "staff", bad === 0, `day ${day} | staff updates: ${done} read, ${bad} failed`);
-}
 
 // =====================================================================================================
 // RANKINGS (Dec 19 2026). The user's decisions: a Rankings tab on the Hub (and its own tab in the script, replacing the
@@ -1049,7 +1201,8 @@ async function runStaff(env) {
 // report day in the snapshot (Torn processes companies one by one from 18:00); at the 19:00 try any company still
 // showing the day before's figures is kept as UNCONFIRMED. The midnight snapshot then verifies each row (band_day.snap_diff).
 // =====================================================================================================
-const RANK_READS = 9;                      // 18:05, 18:10, ... 18:40 and 19:00
+const RANK_READS = 9;
+const RANK_REFRESH_MS = 2 * 60 * 1000;   // Dec 25 2026: "2 minute cooldown on rankings refresh."                      // 18:05, 18:10, ... 18:40 and 19:00
 const rankCfgDefault = () => ({on: false, mode: "range"});
 async function rankCfg(env, cid) {
   const r = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind("rank:" + cid).first();
@@ -1073,6 +1226,8 @@ async function rankCost(env, type, cid) {
   return {day, stars, levels, range: {companies: rc, calls: rp, max: rp * RANK_READS}, all: {companies: ac, calls: ap, max: ap * RANK_READS}};
 }
 // THE 18:00 BAND READ - one run (called by the timer at 18:05-18:40 every 5 minutes and at 19:00)
+// RETIRED SCHEDULE Dec 25 2026: runBand (every 5 minutes 18:05-18:40 + 19:00) is no longer called - user: "Require a
+// manual refresh to update the rankings information." Kept for bandType's history; op rank_refresh reads one type.
 async function runBand(env, final) {
   const day = hubDay(), prevDay = addDays(day, -1), sunday = new Date(day + "T12:00:00Z").getUTCDay() === 0;
   const users = (await env.DB.prepare("SELECT * FROM users WHERE director = 1 AND key_state = 'ok' AND key_sealed IS NOT NULL AND company_id IS NOT NULL AND company_type IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
@@ -1085,17 +1240,25 @@ async function runBand(env, final) {
     if (c.mode === "all") t.all = true; cost.levels.forEach(l => t.levels.add(l));
     byType.set(u.company_type, t);
   }
-  for (const [type, t] of byType) {
+  for (const [type, t] of byType) await bandType(env, type, t, final, false);
+}
+// ONE BAND READ of one company type (Dec 25 2026: split out of runBand for the manual "Refresh rankings" - op
+// rank_refresh; the scheduled 18:05-19:00 reads are no longer run). t = {u: the director whose key reads, all: true for
+// every company of the type / false for t.levels (star levels)}. manual = a refresh: always reads (no "done" / Sunday
+// wait), and never marks unchanged companies "unconfirmed" (the midnight snapshot settles those).
+async function bandType(env, type, t, final, manual) {
+  const day = hubDay(), prevDay = addDays(day, -1), sunday = new Date(day + "T12:00:00Z").getUTCDay() === 0;
+  {
     const sk = "band:" + type + ":" + day;
     const sr = await env.DB.prepare("SELECT v FROM kv WHERE k = ?").bind(sk).first();
     let st = null; try { st = sr ? JSON.parse(sr.v) : null; } catch (e) { st = null; }
     st = st || {reads: 0, calls: 0, total: 0, updated: 0, unconfirmed: 0, done: false};
-    if (st.done) continue;
+    if (st.done && !manual) return st;
     // Dec 20 2026 (user chose "1-3" for rivals' star ratings): on a SUNDAY report day Torn changes a company's stars a
     // minute or two after its report, so the evening doesn't end when every company has updated - it waits for the 19:00
     // read (sundayWait), which re-reads them all once every star change has landed
-    if (st.sundayWait && !final) continue;
-    let key; try { key = await openKey(env, t.u.key_sealed); } catch (e) { continue; }
+    if (st.sundayWait && !final && !manual) return st;
+    let key; try { key = await openKey(env, t.u.key_sealed); } catch (e) { return {error: "stored key unreadable"}; }
     // the previous report day's figures (snapshot) to tell an updated company from one Torn hasn't processed yet
     const prev = new Map((((await env.DB.prepare("SELECT company_id, weekly_income, daily_income, weekly_customers, daily_customers FROM field_day WHERE type = ? AND day = ?").bind(type, prevDay).all()).results) || []).map(r => [r.company_id, r]));
     const have = new Set((((await env.DB.prepare("SELECT company_id FROM band_day WHERE type = ? AND day = ? AND status = 'updated'").bind(type, day).all()).results) || []).map(r => r.company_id));
@@ -1148,8 +1311,9 @@ async function runBand(env, final) {
     if (!err && total > 0 && updated >= total && sunday && !final) st.sundayWait = true;
     stm.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(sk, now, JSON.stringify(st)));
     await env.DB.batch(stm);
-    await log(env, "band", !err, `type ${type} day ${day} | ${t.all ? "all" : "range " + st.levels.join(",") + "★"} | ${calls} calls | ${updated} of ${total} updated`
+    await log(env, "band", !err, `type ${type} day ${day} | ${manual ? "refresh · " : ""}${t.all ? "all" : "range " + st.levels.join(",") + "★"} | ${calls} calls | ${updated} of ${total} updated`
       + (unc.length ? `, ${unc.length} unconfirmed` : "") + (err ? " | stopped: " + err : "") + (st.done ? " | done" : ""));
+    return st;
   }
 }
 // MIDNIGHT-ONLY SNAPSHOT (Dec 19 2026) - the user: "Snapshot checks at midnight." + asked whether they need to recur
@@ -1403,7 +1567,7 @@ async function doApi(env, ctx, req) {
       // Dec 14 2026: the companies shared with this player, and (with `company`) the shared company being read
       shared: await sharedWith(env, pid), viewing,
       today_staff_at: today ? today.staff_at || null : null, today_trains_left: today ? today.trains_left : null,
-      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); staff every 15 minutes until 0 trains; company list every 30 minutes"});
+      schedule: "18:05 TCT daily, every 5 minutes until Torn has processed the day (last try 19:00); an hourly backup of your company (skipped after a newer script reading); company list at midnight"});
   }
 
   if (op === "pull") {
@@ -1412,20 +1576,14 @@ async function doApi(env, ctx, req) {
     await env.DB.prepare("UPDATE users SET last_manual = ? WHERE pid = ?").bind(Date.now(), u.pid).run();   // a viewer's Update HUB counts as the director's
     // UPDATE HUB (Dec 7 2026): today missing -> the daily read now (with the rollover check); today stored -> a staff
     // update (employees + trains) - a stored day's figures never change.
+    // Dec 25 2026: one call either way - today stored -> a live reading (pullLive, which also stores the day if it turns
+    // out to be processed); today missing -> the daily read
     const stored = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(u.company_id, hubDay()).first();
-    const r = stored ? {company: "have", staff: await pullStaff(env, u), field: "skip"} : await collectFor(env, u, "pull");
-    // Dec 18 2026: Update HUB also reads the employee value watch (when the day was stored already - a new daily read does it itself)
-    if (stored) r.values = await readValues(env, u, "pull").catch(e => "fail: " + (e && e.message));
-    // Dec 22 2026: HR Management (BUS2110) - asked only while not verified, at most once an hour (a new daily read asks itself)
-    if (stored) { let k = null; try { k = await openKey(env, u.key_sealed); } catch (e) { k = null; } if (k) r.education = await hrmCheck(env, u, k).catch(() => "fail"); }
+    const r = stored ? {company: "have", staff: await pullLive(env, u, "pull")} : await collectFor(env, u, "pull");
     return json({ok: true, result: r, day: hubDay()});
   }
 
-  // Dec 18 2026: the employee value watch (Employees › Value watch on the Hub page)
-  if (op === "valuewatch") {
-    const no = directorOnly(); if (no) return no;
-    return json(await valueWatch(env, u.company_id));
-  }
+  // Dec 25 2026: op valuewatch removed with the value watch (user: "Remove value watch. This isnt necessary anymore.")
 
   // DAILY INCOME / EXPENSES BREAKDOWN (Dec 18 2026) - user: "Give a breakdown of the income/expenses each day for the
   // total profit." Their choices: on the Hub's Days tab and Overview; lines = income, wages (each employee's wage),
@@ -1488,7 +1646,11 @@ async function doApi(env, ctx, req) {
   if (op === "rankings") {
     if (!u.company_type || !u.company_id) return fail("No company on record for you.", 404);
     const type = u.company_type, cid = u.company_id, cfg = await rankCfg(env, cid), cost = await rankCost(env, type, cid);
-    const out = {ok: true, on: !!cfg.on, mode: cfg.mode, canEdit: !u.viewer, cost, hub_day: hubDay()};
+    // Dec 25 2026: rankings always show (from the midnight snapshot); there's no on/off any more - only the director's
+    // manual refresh (op rank_refresh) reads Torn. canRefresh / refresh_in: the director's own button and its wait.
+    const lastRef = await kvRead(env, "rkref:" + cid);
+    const out = {ok: true, on: true, mode: cfg.mode, canEdit: !u.viewer, canRefresh: !u.viewer && u.key_state === "ok", cost, hub_day: hubDay(),
+      refresh_in: lastRef ? Math.max(0, RANK_REFRESH_MS - (Date.now() - lastRef.at)) : 0, refreshed_at: lastRef ? lastRef.at : null};
     // the company type's name for the "All <type>" toggle (Torn's public company list, cached on the Hub)
     try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
       const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
@@ -1497,7 +1659,6 @@ async function doApi(env, ctx, req) {
     out.snap_day = sd ? sd.v : null;
     const hNow = new Date(Date.now()).getUTCHours();
     out.late = !!(out.snap_day && hNow >= 2 && hNow < 18 && out.snap_day < hubDay());
-    if (!cfg.on) return json(out);
     const day = cost && cost.day; out.day = day;
     if (!day) return json(out);
     const rows = (((await env.DB.prepare(`SELECT company_id AS id, name, rating, weekly_income AS weekly, daily_income AS daily, weekly_customers AS wc,
@@ -1548,12 +1709,7 @@ async function doApi(env, ctx, req) {
             FROM field_day f WHERE f.type = ? AND f.day = ? AND f.company_id = ?`).bind(type, d, cid).first();
         if (r) out.movement.push({day: d, place: r.place, total: r.total, rating: r.rating, weekly: r.w, above: r.above == null ? null : r.above - r.w, below: r.below == null ? null : r.w - r.below});
       }
-      // rival history: the companies just above and below you on this report day, weekly income over the month
-      const riv = [rows[i - 1], me, rows[i + 1]].filter(Boolean);
-      const hist = ((await env.DB.prepare(`SELECT day, company_id, weekly_income FROM field_day WHERE type = ? AND day >= ? AND company_id IN (${riv.map(() => "?").join(",")}) ORDER BY day`)
-        .bind(type, since, ...riv.map(r => r.id)).all()).results) || [];
-      out.rivals = riv.map(r => ({id: r.id, name: r.name, mine: r.id === cid, rel: r.place < me.place ? "above" : r.place > me.place ? "below" : "you",
-        days: hist.filter(h => h.company_id === r.id && runs.includes(h.day)).map(h => ({day: h.day, weekly: h.weekly_income}))}));
+      // Dec 25 2026: rival history removed (user: "Some data is repeating its self in charts and not necessary")
     }
     // star decisions: each Sunday report in the month - your final place/stars and how many companies changed stars
     const sundays = (((await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 AND day >= ? AND CAST(strftime('%w', day) AS INTEGER) = 0 ORDER BY day DESC").bind(type, addDays(day, -35)).all()).results) || []).map(r => r.day);
@@ -1573,11 +1729,32 @@ async function doApi(env, ctx, req) {
           FROM band_day WHERE type = ? AND day = ? ORDER BY weekly_income DESC, company_id`).bind(type, hubDay()).all()).results) || []);
       br.forEach((r, k) => { r.place = k + 1; r.mine = r.id === cid; });
       const bm = br.find(r => r.mine);
-      out.band = Object.assign({}, band, {day: hubDay(), rows: bm ? br.slice(Math.max(0, bm.place - 6), bm.place + 5) : br.slice(0, 11), mePlace: bm ? bm.place : null, size: br.length});
+      // Dec 25 2026: + your place among the companies at your star level in the refreshed read
+      const bs2 = bm ? br.filter(r => r.rating === bm.rating) : [];
+      out.band = Object.assign({}, band, {day: hubDay(), rows: bm ? br.slice(Math.max(0, bm.place - 6), bm.place + 5) : br.slice(0, 11), mePlace: bm ? bm.place : null, size: br.length,
+        me: bm ? {weekly: bm.weekly, daily: bm.daily, rating: bm.rating, starPlace: bs2.findIndex(r => r.mine) + 1, starSize: bs2.length} : null});
     }
     return json(out);
   }
-  // Rankings on/off + "Within your range" / "All" - the director's own (a shared member can't change it)
+  // REFRESH RANKINGS (Dec 25 2026) - user: "Require a manual refresh to update the rankings information. Outside of manual
+  // refreshes, use the midnight snapshots to provide rankings." + "2 minute cooldown on rankings refresh." + "Directors
+  // only." One band read of your type in your chosen mode (All: ~10 calls for 973 companies; Within your range: the
+  // star levels next to yours), with your stored key. Not a viewer op.
+  if (op === "rank_refresh") {
+    const no = directorOnly(); if (no) return no;
+    if (u.viewer) return fail("Only the director can refresh the rankings.", 403);
+    if (u.key_state !== "ok") return keyGone();
+    if (!u.company_type) return fail("No company on record for you.", 404);
+    const lk = "rkref:" + u.company_id, last = await kvRead(env, lk);
+    if (last && Date.now() - last.at < RANK_REFRESH_MS) return fail("Rankings can be refreshed every 2 minutes.", 429, {retry_in: RANK_REFRESH_MS - (Date.now() - last.at)});
+    await kvWrite(env, lk, {at: Date.now(), by: u.pid});
+    const cfg = await rankCfg(env, u.company_id), cost = await rankCost(env, u.company_type, u.company_id);
+    if (!cost) return fail("The Hub has no company list for your type yet (it comes with the midnight snapshot).", 409);
+    const st = await bandType(env, u.company_type, {u, all: cfg.mode === "all", levels: new Set(cost.levels)}, false, true);
+    if (st && st.error && !st.total) return json({ok: false, error: "Torn didn't answer: " + st.error});
+    return json({ok: true, result: {updated: st.updated, total: st.total, calls: st.calls, error: st.error || null}});
+  }
+  // "Within your range" / "All" - the director's own (a shared member can't change it); Dec 25 2026: the on/off is gone
   if (op === "rank_set") {
     const no = directorOnly(); if (no) return no;
     if (u.viewer) return fail("Only the director can change this.", 403);
@@ -1674,16 +1851,42 @@ async function doApi(env, ctx, req) {
     return json({ok: true});
   }
 
-  if (op === "latest") {
-    const no = directorOnly(); if (no) return no;
+  // latest: the newest stored day + its newest live reading (`staff` - Dec 25 2026: the whole company as last read,
+  // shown by the script over the day's record; the record's own figures stay the day's)
+  const latestAnswer = async extra => {
     const r = await env.DB.prepare("SELECT day, captured, source, data, staff, staff_at, trains_left FROM company_day WHERE company_id = ? AND (source IS NULL OR source <> 'import') ORDER BY day DESC LIMIT 1").bind(u.company_id).first();
-    if (!r) return json({ok: true, day: null, data: null});
+    if (!r) return json(Object.assign({ok: true, day: null, data: null}, extra || {}));
     let data = null; try { data = JSON.parse(r.data); } catch (e) { data = null; }
     let staff = null; try { staff = r.staff ? JSON.parse(r.staff) : null; } catch (e) { staff = null; }
-    // staff = the newest 15-minute staff update (employees + trains), shown by the script over the day's record
     // Dec 22 2026: ws_bonus = the HR Management multiplier for the equation (the efficiency check stays on the Hub)
-    return json({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left,
-      ws_bonus: await wsBonus(env, u.pid)});
+    return json(Object.assign({ok: true, day: r.day, captured: r.captured, source: r.source, data, staff, staff_at: r.staff_at || null, trains_left: r.trains_left,
+      ws_bonus: await wsBonus(env, u.pid), hub_day: hubDay()}, extra || {}));
+  };
+  if (op === "latest") {
+    const no = directorOnly(); if (no) return no;
+    return latestAnswer();
+  }
+  // SCRIPT READING (Dec 25 2026, answer 1 "A"): the director's own script read Torn with their key on their device (the
+  // key never comes here) and sends the answer. Only the director's own company is accepted; it is stored exactly like
+  // a Hub read: the day's record when today's report is processed and not stored yet (answer 3: checked against the
+  // daily sales report in the news), otherwise the live reading. Answers like `latest`, so the script paints at once.
+  // Not a viewer op (VIEW_OPS): a shared member's script shows the Hub's data.
+  if (op === "push") {
+    const no = directorOnly(); if (no) return no;
+    if (u.viewer) return fail("Only the director's own script sends readings.", 403);
+    const d0 = b && b.data;
+    if (!d0 || typeof d0 !== "object" || !d0.company) return fail("No company reading was sent.", 400);
+    const cid = num(d0.company.ID);
+    if (!cid || cid !== u.company_id) return fail("That reading isn't your company's.", 409);
+    const last = await kvRead(env, "push:" + u.pid);
+    if (last && Date.now() - last.at < PUSH_GAP_MS) return fail("Sent too quickly.", 429, {retry_in: PUSH_GAP_MS - (Date.now() - last.at)});
+    await kvWrite(env, "push:" + u.pid, {at: Date.now()});
+    const d = keepReading(normReading(d0)), day = hubDay();
+    const have = await env.DB.prepare("SELECT 1 FROM company_day WHERE company_id = ? AND day = ?").bind(cid, day).first();
+    let result;
+    if (!have && await reportProcessed(env, cid, day, d)) { await storeDay(env, u, cid, day, d, "script"); result = "day"; }
+    else result = await storeLive(env, u, cid, d, "script");
+    return latestAnswer({result});
   }
 
   // FULL RECORDS FOR SEVERAL DAYS - the script keeps a History cache on the device and asks only for the days it
@@ -1831,6 +2034,7 @@ async function doApi(env, ctx, req) {
           top: band[0] ? band[0].projected : null, bottom: band[band.length - 1] ? band[band.length - 1].projected : null},
         near: list.slice(Math.max(0, i - 2), i + 3).map(pick),
         gap: above ? {name: above.name, amount: above.projected - me.projected, perDay: left > 0 ? Math.round((above.projected - me.projected) / left) : null} : null});
+      out.estimate = await starEstimate(env, u.company_id, list, me, wk, L.day, left);
     }
     return json(out);
   }
@@ -2053,6 +2257,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("effchk:" + u.company_id).run();   // Dec 22 2026: the efficiency check
+      await env.DB.prepare("DELETE FROM kv WHERE k = ? OR k LIKE ?").bind("rkref:" + u.company_id, "starest:" + u.company_id + ":%").run();   // Dec 25 2026: rankings refresh + star estimates
     }
     return json({ok: true});
   }
@@ -2111,6 +2316,7 @@ async function doApi(env, ctx, req) {
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("ev:" + u.company_id).run();
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("be:" + u.company_id).run();   // Dec 20 2026: break-even settings
       await env.DB.prepare("DELETE FROM kv WHERE k = ?").bind("effchk:" + u.company_id).run();   // Dec 22 2026: the efficiency check
+      await env.DB.prepare("DELETE FROM kv WHERE k = ? OR k LIKE ?").bind("rkref:" + u.company_id, "starest:" + u.company_id + ":%").run();   // Dec 25 2026: rankings refresh + star estimates
       await env.DB.prepare("DELETE FROM shares WHERE company_id = ?").bind(u.company_id).run();   // Dec 14 2026: its shares too
     }
     // the opt-in synced settings are this player's data too
@@ -2364,7 +2570,7 @@ return {n:ds.length,income:s("income"),profit:s("profit"),customers:s("customers
    Overview revamp; the Overview is now drawn by ovTiles / ovBreakdown below) */
 function logRows(n){const box=el("div","rows");const L=(OV.log||[]).slice(0,n);if(!L.length)box.append(el("div","row dim","Nothing yet. The first entry appears at the next read."));
 L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||""),chk=!x.ok&&(x.kind==="effcheck"||x.kind==="education");   /* Dec 22 2026: + efficiency check / education entries (a difference is a note, not a failed read) */
-const KL={staff:"staff update",rating:"star rating",effcheck:"efficiency check",education:"education"};
+const KL={staff:"live reading",rating:"star rating",effcheck:"efficiency check",education:"education"};
 h.append(el("b",x.ok?"ok":wait||chk?"amber":"bad",x.ok?"OK":wait?"Waiting":chk?"Note":"Problem"),el("span","dim"," "+(KL[x.kind]||"daily read")+" · "+DT(x.at)+", "+T(x.at)));
 m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
 // the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
@@ -2493,21 +2699,30 @@ if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.ap
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
 ({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
+/* SUNDAY RE-RANK + STAR ESTIMATE (Dec 25 2026): projected weekly income and place at Sunday's re-rank (op rerank), and
+   the estimated star level (estimate - starEstimate on the Hub: your place among the companies at your star, the share
+   of each star that drops / goes up on a Sunday, the next star's hold line). */
 function rerankCard(){const c=el("div","card");if(!RR){c.append(el("p","dim","Loading…"));if(!RRLOAD){RRLOAD=true;api("rerank").then(r=>{RR=r;RRLOAD=false;if(TAB==="overview"||TAB==="rankings")draw()})}return c}
 if(!RR.ok||!RR.ready||!RR.me){c.append(el("p","dim",RR.error||RR.note||"Your company isn't in the Hub's company list yet."));return c}
-const M=RR.me,B=RR.band;const g=el("div","grid g3");
-g.append(tile("Projected weekly",ms(M.projected),"amber","at Sun "+md(RR.week)+" re-rank"),tile("Place",M.place+" of "+RR.total,"",(M.pct<=50?"top "+M.pct+"%":"bottom "+Math.round((100-M.pct+100/RR.total)*10)/10+"%")+" of your type"),
-tile("Among "+B.rating+"★",B.place+" of "+B.size,"",B.size<2?"the only one at your rating":B.place===1?"highest at your rating":B.place===B.size?"lowest at your rating":(B.pct<=50?"top "+B.pct+"%":"bottom "+Math.round((100-B.pct+100/B.size)*10)/10+"%")+" at your rating"));c.append(g);
-if(RR.gap)c.append(el("p","",RR.gap.perDay!=null?"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more by Sunday, about "+ms(RR.gap.perDay)+" a day.":"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more."));
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Place</th><th style='text-align:left'>Company</th><th>Stars</th><th>Projected</th></tr>";
-RR.near.forEach(x=>{const tr=el("tr");if(x.mine)tr.style.background="#1c1a12";const nm=el("td",x.mine?"amber":"",x.name||("#"+x.id));nm.style.textAlign="left";tr.append(el("td",x.mine?"amber":"",String(x.place)),nm,el("td","",x.rating+"★"),el("td","",ms(x.projected)));t.append(tr)});w.append(t);c.append(w);
-c.append(el("p","dim",RR.knownDays+" of 7 days reported this week; the other "+RR.leftDays+" at each company's own pace (weekly income ÷ 7). Torn doesn't publish how stars move, and companies at the same rating overlap widely, so this shows where you'll stand, not your next stars."));return c}
+const M=RR.me,B=RR.band,E=RR.estimate;const g=el("div","grid two");g.style.margin="0 0 8px";
+g.append(tile("Projected weekly",ms(M.projected),""),tile("Projected place",M.place+" of "+fmt(RR.total),"amber",B?B.place+" of "+B.size+" at "+B.rating+"★":""));c.append(g);
+if(E&&E.ready){const eb=el("div","estbox");eb.style.cssText="border-top:1px solid #2a2a31;margin-top:4px;padding-top:10px";
+const head=el("div");head.style.cssText="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap";
+head.append(el("span","dim","Estimated stars"),el("b",E.call==="up"?"ok":E.call==="down"?"bad":"amber",E.est+"★"),el("span",E.call==="up"?"ok":E.call==="down"?"bad":"dim",E.call==="up"?"likely up one":E.call==="down"?"likely down one":"likely stays"));
+head.querySelector("b").style.fontSize="22px";eb.append(head);
+const ln=[];if(E.aboveDrop!=null)ln.push(ms(E.aboveDrop)+" above the drop line (the bottom "+E.dropShare+"% of "+E.rating+"★ usually drops)");
+if(E.belowHold!=null)ln.push(ms(E.belowHold)+" short of the lowest "+E.rating+"★ company that keeps its star");
+if(E.toUp!=null&&E.toUp>0)ln.push(ms(E.toUp)+" more to reach the up line"+(E.perDay!=null?", about "+ms(E.perDay)+" a day":""));else if(E.call==="up")ln.push("Above the up line: top "+E.upShare+"% of "+E.rating+"★ and above the lowest "+(E.rating+1)+"★ that holds");
+ln.forEach(x=>eb.append(el("p","",x)));
+const rec=E.record||[];eb.append(el("p","s","Based on how stars moved on "+E.sundays+" Sunday"+(E.sundays===1?"":"s")+" across every company type. Stars move at most one a week; going up is the less certain call."+(rec.length?" This estimate: right "+rec.filter(x=>x.right).length+" of the last "+rec.length+" Sunday"+(rec.length===1?"":"s")+".":"")));c.append(eb)}
+if(RR.gap)c.append(el("p","",RR.gap.perDay!=null?"To pass "+RR.gap.name+" ("+(M.place-1)+"): "+ms(RR.gap.amount)+" more by Sunday, about "+ms(RR.gap.perDay)+" a day.":"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more."));
+c.append(el("p","s",RR.knownDays+" of 7 days reported; the other "+RR.leftDays+" at each company's own pace."));return c}
 /* THE SCRIPT (Dec 16 2026: "Add a download link to the HUB for the script. This should inform new users about the script
    that works in connection with the hub." -> "hidden behind the login page, only for users who have logged in" -> "on the
    main page of the HUB after you login, not hidden on the account tab."): a strip at the top of the main page (Overview,
    or the "nothing shared" screen a player without a company lands on). Greasy Fork listing 609468. */
 function scriptStrip(){const s=el("div","strip getscript");const t=el("div");t.style.flex="1";t.style.minWidth="0";
-t.append(el("b","amber","Torn Company Director script"),el("div","dim","Shows these records inside Torn: roster, training, wages, hiring, finance, stock and history. It reads from this Hub (no Torn API calls; your key isn't stored in it). Desktop browsers with Tampermonkey or Violentmonkey, and Torn PDA. Sign in to it with the same key."));
+t.append(el("b","amber","Torn Company Director script"),el("div","dim","Shows these records inside Torn: roster, training, wages, hiring, finance, stock and history. It reads from this Hub, and its refresh reads Torn with your own key on that device (sent nowhere else) and keeps the Hub up to date. Desktop browsers with Tampermonkey or Violentmonkey, and Torn PDA. Sign in to it with the same key."));
 const a=el("a","dl","Install from Greasy Fork");a.href="https://greasyfork.org/en/scripts/609468";a.target="_blank";a.rel="noopener";s.append(t,a);return s}
 /* ===== DAILY INCOME / EXPENSES BREAKDOWN (Dec 18 2026) - user: "Give a breakdown of the income/expenses each day for
    the total profit." Choices: Days tab + Overview; lines: income, wages (each employee), ads, profit, + stock bought,
@@ -2523,15 +2738,17 @@ let BK={};
 async function loadBK(days){const need=days.filter(d=>!BK[d]);if(!need.length)return;need.forEach(d=>{BK[d]={loading:true}});
 try{const r=await api("breakdown",{days:need});if(r.ok)(r.days||[]).forEach(x=>{BK[x.day]=x});need.forEach(d=>{if(BK[d]&&BK[d].loading)BK[d]={missing:true}})}
 catch(e){need.forEach(d=>{BK[d]={missing:true}})}draw()}
-/* star thresholds per Sunday report (op stars, the last 5 weeks): lowest and highest weekly income at each star level */
-let STR=null,STRLOAD=false;
-function starTable(){const box=el("div");if(!STR){box.append(el("p","dim","Loading…"));if(!STRLOAD){STRLOAD=true;api("stars",{weeks:5}).then(r=>{STR=r;STRLOAD=false;if(TAB==="rankings")draw()})}return box}
+/* LAST SUNDAY'S STARS (op stars): lowest and highest weekly income at each star level on the last Sunday report. Dec 25
+   2026: your level and the two above it, "Show all star levels" for the rest; how you finished; no week-before column. */
+let STR=null,STRLOAD=false,STRALL=false;
+function starTable(){const box=el("div");if(!STR){box.append(el("p","dim","Loading…"));if(!STRLOAD){STRLOAD=true;api("stars",{weeks:2}).then(r=>{STR=r;STRLOAD=false;if(TAB==="rankings")draw()})}return box}
 const W=(STR.weeks||[]).filter(Boolean);if(!W.length){box.append(el("p","dim","No Sunday report stored yet."));return box}
-const a=W[0],b=W[1],mine=a.mine&&a.mine.rating,prev={};(b?b.ratings:[]).forEach(r=>{prev[r.rating]=r});
-box.append(el("p","s","Sun "+md(a.day)+" report"+(b?" · change vs Sun "+md(b.day):"")));
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Stars</th><th>Lowest weekly</th><th>Highest</th><th class='hide-s'>Lowest vs week before</th></tr>";
-a.ratings.forEach(r=>{const tr=el("tr"),me=r.rating===mine,p=prev[r.rating];tr.append(el("td","l"+(me?" amber":""),r.rating+"★"+(me?" (you)":"")),el("td",me?"amber":"",ms(r.low)),el("td","",ms(r.high)));
-const d=p?r.low-p.low:null;tr.append(el("td","hide-s "+(d==null?"dim":d>=0?"ok":"bad"),d==null?"—":(d>=0?"+":"−")+ms(Math.abs(d))));t.append(tr)});w.append(t);box.append(w);return box}
+const a=W[0],mine=a.mine&&a.mine.rating;box.append(el("p","s","Sun "+md(a.day)+" report"));
+const rs=STRALL||mine==null?a.ratings:a.ratings.filter(r=>r.rating>=mine&&r.rating<=mine+2);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Stars</th><th>Lowest weekly</th><th>Highest weekly</th></tr>";
+rs.forEach(r=>{const tr=el("tr"),me=r.rating===mine;if(me)tr.style.background="#2a2110";tr.append(el("td","l"+(me?" amber":""),r.rating+"★"+(me?" (you)":"")),el("td",me?"amber":"",ms(r.low)),el("td","",ms(r.high)));t.append(tr)});w.append(t);box.append(w);
+const S0=RK&&(RK.sundays||[])[0];if(S0&&S0.day===a.day&&S0.place!=null)box.append(el("p","s","You finished "+S0.place+(S0.place%10===1&&S0.place%100!==11?"st":S0.place%10===2&&S0.place%100!==12?"nd":S0.place%10===3&&S0.place%100!==13?"rd":"th")+" at "+S0.rating+"★ · "+fmt(S0.up)+" companies went up a star, "+fmt(S0.down)+" went down. Ranges overlap, so a weekly figure alone doesn't decide a star."));
+if(mine!=null&&a.ratings.length>rs.length||STRALL){const b=el("button","b5",STRALL?"Show fewer":"Show all star levels");b.type="button";b.style.marginTop="4px";b.onclick=()=>{STRALL=!STRALL;draw()};box.append(b)}return box}
 /* ===== RANKINGS TAB (Dec 19 2026) - op rankings / rank_set. The user's decisions: its own tab; everyone of your type;
    all six sections; one month; only the same report day is ever compared; 18:00 band reads with a toggle "Within your
    range (calls)" / "All (calls)", on/off on the Hub with the Hub key (the script can't switch it on); the midnight
@@ -2622,68 +2839,56 @@ app.append(el("p","dim","Upgrade costs are Torn's: company size 10% of the start
 async function loadRK(){RKLOAD=true;try{RK=await api("rankings")}catch(e){RK={ok:false,error:"Couldn't load the rankings."}}RKLOAD=false;if(TAB==="rankings")draw()}
 async function rkSet(o,btn){if(btn)btn.disabled=true;const r=await api("rank_set",o);if(!r.ok)say(r.error||"Couldn't change it.",false);RK=null;RR=null;STR=null;draw()}
 const rkDelta=(now,was,lowerIsBetter)=>{if(now==null||was==null||now===was)return el("span","dim",now==null||was==null?"":" –");const up=lowerIsBetter?now<was:now>was;return el("span",up?"ok":"bad"," "+(up?"▲":"▼")+Math.abs(now-was))};
-function rkCard(){const R=RK,c=el("div","card");c.style.marginBottom="14px";const top=el("div");top.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap";
-const t=el("div");t.append(el("b","","Rankings"),el("span","tag "+(R.on?"ok":""),R.on?"On":"Off"));t.querySelector(".tag").style.marginLeft="6px";
-t.append(el("div","s",R.on?"Runs on the Hub with your stored API key every day, 18:05–19:00 TCT. Needs a Hub sign-in; the script can't switch it on.":"Turn on to rank your company against every company of your type. The Hub reads at 18:00 TCT with your stored API key and checks the midnight snapshot. Nothing is read while it's off."));top.append(t);
-if(R.canEdit){const b=el("button",R.on?"b3":"b1",R.on?"Turn off":"Turn on");b.type="button";b.onclick=()=>rkSet({on:!R.on},b);top.append(b)}c.append(top);
-const C=R.cost;c.append(el("h2","","18:00 reads"));
-if(!C||C.stars==null){c.append(el("p","dim","Waiting for the Hub's company list to include your company (the midnight snapshot)."));return c}
-const lv=C.levels.length?C.levels[0]+"–"+C.levels[C.levels.length-1]+"★":"";const sg=el("div","seg");
-[["range","Within your range · "+lv+" · ≤"+C.range.max+" calls"],["all","All "+(R.typeName||"of your type")+" · ≤"+C.all.max+" calls"]].forEach(x=>{const b=el("button",R.mode===x[0]?"on":"",x[1]);b.type="button";b.disabled=!R.canEdit;b.onclick=()=>{if(R.mode!==x[0])rkSet({mode:x[0]},b)};sg.append(b)});c.append(sg);
-c.append(el("p","s","One read every 5 minutes from 18:05, stopping as soon as every company has updated (last try 19:00). Within your range: "+fmt(C.range.companies)+" companies, "+C.range.calls+" call"+(C.range.calls===1?"":"s")+" a read. All: "+fmt(C.all.companies)+" companies, "+C.all.calls+" calls a read. Anything not read by 19:00 comes from the midnight snapshot (1 call)."+(R.canEdit?"":" Only the director can change this.")));
-return c}
+/* RANKINGS (Dec 25 2026 rework). User: "I want the rankings tab to be easier to read. Some data is repeating its self in
+   charts and not necessary, some data is confusing to read." From the examples: role composition moved to Employees;
+   "Standings filters should be removed. Simply show all standings." "Rankings should sort by the rank #, basically
+   resetting it to normal with the option of ascending/descending." "Your Company should always remain centered."
+   Refresh: "Require a manual refresh to update the rankings information. Outside of manual refreshes, use the midnight
+   snapshots to provide rankings." - "2 minute cooldown", "Directors only", no greyed-out state. Star estimate under the
+   Sunday re-rank (starEstimate on the Hub). Removed: the "Today so far" table (a refresh now feeds Standing), the 18:00
+   reads card, rival history, the Last Sunday tile, the "Lowest vs week before" column, Cust/day and $/cust, the
+   re-rank's five-company table, the "Below you" column. Only the same report day is ever compared: after a refresh the
+   standing is the NEW report day among the companies that already have it (as Torn showed them). */
+let RKDESC=false;try{RKDESC=localStorage.getItem("tcd_rank_desc")==="1"}catch(e){}
+async function rkRefresh(btn){btn.disabled=true;btn.textContent="Refreshing…";let r;try{r=await api("rank_refresh")}catch(e){r={ok:false,error:"Couldn't reach the Hub."}}
+if(r.ok){const x=r.result||{};say("Rankings refreshed: "+fmt(x.updated)+" of "+fmt(x.total)+" companies have today's report"+(x.error?" (stopped: "+x.error+")":"")+".",true)}
+else say(r.retry_in?"Rankings can be refreshed again in "+Math.ceil(r.retry_in/1000)+" s.":(r.error||"Couldn't refresh the rankings."),false);RK=null;RR=null;STR=null;draw()}
 function drawRankings(){if(!RK){app.append(el("p","dim","Loading the rankings…"));if(!RKLOAD)loadRK();return}
 if(!RK.ok){app.append(el("p","bad",RK.error||"Couldn't load the rankings."));return}
-const R=RK;
-/* status line: which report day, and today's band read */
-if(R.on&&R.day){const s=el("div","strip");s.append(el("span","tag am",md(R.day)+" report"+(R.snap_day&&R.snap_day>=R.day?" · from the midnight snapshot":"")));
-const B=R.band;s.append(el("span","dim",(B?"Today's "+(B.mode==="all"?"read":"band")+": "+fmt(B.updated)+" of "+fmt(B.total)+" updated"+(B.last?" at "+T(B.last):"")+(B.unconfirmed?" · "+B.unconfirmed+" unconfirmed":"")+(B.error?" · stopped: "+B.error:"")+" · ":"")+(R.late?"The midnight snapshot is late - still on "+md(R.day)+".":"Everyone's next report day arrives ~00:00 TCT.")));app.append(s)}
-app.append(rkCard());if(!R.on)return;
+const R=RK,C=R.cost,Bd=R.band&&R.band.rows&&R.band.rows.length&&R.band.me&&R.band.day>(R.day||"")?R.band:null;
+/* top bar: which report, mode, Refresh rankings (directors) */
+const bar=el("div","strip");bar.style.justifyContent="space-between";const bl=el("div");bl.style.cssText="display:flex;gap:8px;align-items:center;flex-wrap:wrap";
+bl.append(el("span","tag am",(Bd?md(Bd.day):R.day?md(R.day):"No")+" report"),el("span","dim",Bd?"Refreshed "+T(Bd.last)+" · "+fmt(Bd.updated)+" of "+fmt(Bd.total)+" companies have it":"Midnight snapshot · next one ~00:00 TCT"));bar.append(bl);
+if(R.canEdit&&C&&C.stars!=null){const br=el("div");br.style.cssText="display:flex;gap:8px;align-items:center;flex-wrap:wrap";const sg=el("div","seg");
+const lv=C.levels.length?C.levels[0]+"–"+C.levels[C.levels.length-1]+"★":"";
+[["all","All · "+fmt(C.all.companies)],["range","Within your range · "+lv]].forEach(x=>{const b=el("button",R.mode===x[0]?"on":"",x[1]);b.type="button";b.onclick=()=>{if(R.mode!==x[0])rkSet({mode:x[0]},b)};sg.append(b)});br.append(sg);
+if(R.canRefresh){const rb=el("button","b1","Refresh rankings");rb.type="button";rb.onclick=()=>rkRefresh(rb);br.append(rb)}bar.append(br)}
+app.append(bar);
+if(R.canEdit&&C&&C.stars!=null)app.append(el("p","s","Refresh reads today's figures from Torn: about "+C.all.calls+" calls (All) or "+C.range.calls+" (your range) · once every 2 minutes · directors only."));
 if(!R.day||!R.me){app.append(el("p","dim",R.day?"This company isn't in the "+md(R.day)+" report yet - it appears after the next midnight snapshot.":"The Hub has no company list for your type yet."));return}
-const M=R.me,g=el("div","grid g4");
+const M=R.me,BM=Bd?Bd.me:null,g=el("div","grid");
 const sub=(t,txt)=>{let e=t.querySelector(".s");if(!e){e=el("div","s",txt||"");t.append(e)}return e};
-const t1=tile("Your place · everyone of your type",M.place+" of "+fmt(R.total),"amber","ahead of "+M.ahead+"%");if(M.prevPlace!=null)sub(t1).append(rkDelta(M.place,M.prevPlace,true),el("span","dim"," since "+md(M.prevDay)));
-const t2=tile("At "+M.rating+"★",M.starPlace+" of "+M.starSize,"");if(M.sunStarPlace!=null)sub(t2).append(rkDelta(M.starPlace,M.sunStarPlace,true),el("span","dim"," since Sun "+md(M.sunDay)));else sub(t2,"your star level");
-const S0=(R.sundays||[])[0];g.append(t1,t2,tile("Weekly income",ms(M.weekly),"","daily "+ms(M.daily)),tile("Last Sunday",S0&&S0.place?S0.place+" · "+S0.rating+"★":"—","",S0?"Sun "+md(S0.day)+" report":"no Sunday report yet"));app.append(g);
+const t1=tile("Your place",(Bd?Bd.mePlace+" of "+fmt(Bd.size):M.place+" of "+fmt(R.total)),"amber");if(!Bd&&M.prevPlace!=null)sub(t1).append(rkDelta(M.place,M.prevPlace,true),el("span","dim"," since "+md(M.prevDay)));else if(Bd)sub(t1,"among those with today's report");
+const rt=BM?BM.rating:M.rating,t2=tile("Among "+rt+"★ companies",BM?BM.starPlace+" of "+BM.starSize:M.starPlace+" of "+M.starSize,"");if(!Bd&&M.sunStarPlace!=null)sub(t2).append(rkDelta(M.starPlace,M.sunStarPlace,true),el("span","dim"," since Sun "+md(M.sunDay)));
+g.append(t1,t2,tile("Weekly income",ms(BM?BM.weekly:M.weekly),"","daily "+ms(BM?BM.daily:M.daily)));app.append(g);
 const cols=el("div","cols c2"),L=el("div"),Rt=el("div");
-/* 1 standing - with the Dec 19 2026 filters (everyone / same stars / higher stars / same + higher), remembered on this browser */
-const h1=el("h2","","1 · Standing ");h1.append(el("span","dim",md(R.day)+" report · companies around you"));L.append(h1);
-const SF=[["all","Everyone"],["same",M.rating+"★"],["higher","Above "+M.rating+"★"],["both",M.rating+"★ and above"]];
-let fk="all";try{fk=localStorage.getItem("tcd_rank_filter")||"all"}catch(e){}if(!R.standings||!R.standings[fk])fk="all";
-const fs=el("div","seg");fs.style.marginBottom="8px";SF.forEach(x=>{const bt=el("button",fk===x[0]?"on":"",x[1]);bt.type="button";bt.onclick=()=>{try{localStorage.setItem("tcd_rank_filter",x[0])}catch(e){}draw()};fs.append(bt)});L.append(fs);
-const SD=(R.standings&&R.standings[fk])||{near:R.near,gapAbove:R.gapAbove,gapBelow:R.gapBelow,place:M.place,size:R.total,others:R.total-1,ahead:M.ahead};
-L.append(el("p","s",SD.others?"You: "+SD.place+" of "+fmt(SD.size)+(fk==="higher"?" (ranked among the "+fmt(SD.others)+" companies rated above you)":"")+" · ahead of "+(SD.ahead==null?"—":SD.ahead+"%"):"No "+(fk==="higher"?"companies rated above you":"other companies")+" on this report day."));
-let w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Cust/day</th><th class='hide-s'>$ / cust</th><th>Staff</th></tr>";
-SD.near.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""));nm.append(r.mine?el("b","",r.name+" (you)"):document.createTextNode(r.name));
-tr.append(el("td","l"+(r.mine?" amber":""),String(r.list||r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.dc==null?"—":fmt(r.dc)),el("td","hide-s",r.dc?ms(Math.round(r.daily/r.dc)):"—"),el("td","",r.hired==null?"—":r.hired+"/"+r.capacity));t.append(tr)});w.append(t);L.append(w);
-L.append(el("p","s",(SD.gapAbove!=null?"Gap: "+ms(SD.gapAbove)+" to the company above":"Top of this list")+(SD.gapBelow!=null?", "+ms(SD.gapBelow)+" ahead of the one below":"")+". Staff counted around midnight."));
-/* today's band read, on its own */
-if(R.band&&R.band.rows&&R.band.rows.length){const hb=el("h2","","Today so far ");hb.append(el("span","dim",md(R.band.day)+" · "+(R.band.mode==="all"?"every company of your type":"your range only")+" · "+fmt(R.band.updated)+" of "+fmt(R.band.total)+" updated"));L.append(hb);
-w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Read</th></tr>";
-R.band.rows.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""),r.name+(r.mine?" (you)":""));if(r.status==="unconfirmed")nm.append(el("span","tag","unconfirmed"));if(r.snap_diff===1)nm.append(el("span","tag am","snapshot differed"));
-tr.append(el("td","l",String(r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.snap_diff===0?"verified":"18:xx"));t.append(tr)});w.append(t);L.append(w);
-L.append(el("p","s","Ranked only among the companies the 18:00 read has seen updated today"+(R.band.mePlace?" (you: "+R.band.mePlace+" of "+R.band.size+")":"")+". Not mixed with the report day above."))}
-/* 2 movement */
-const h2=el("h2","","2 · Movement ");h2.append(el("span","dim","same report days only"));L.append(h2);
-w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>Report day</th><th>Place</th><th>Weekly</th><th class='hide-s'>Above you</th><th class='hide-s'>Below you</th></tr>";
-const MV=R.movement||[];MV.slice(0,RKALL?MV.length:10).forEach((m,i)=>{const tr=el("tr"),pl=el("td","",String(m.place)),nx=MV[i+1];if(nx)pl.append(rkDelta(m.place,nx.place,true));tr.append(el("td","l",wd(m.day)+" "+md(m.day)),pl,el("td","",ms(m.weekly)),el("td","hide-s",m.above==null?"—":"+"+ms(m.above)),el("td","hide-s",m.below==null?"—":"−"+ms(m.below)));t.append(tr)});
-w.append(t);L.append(w);if(MV.length>10){const mb=el("button","b5",RKALL?"Show the last 10 days":"Show the month ("+MV.length+" days)");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{RKALL=!RKALL;draw()};L.append(mb)}
-/* 5 rival history */
-const h5=el("h2","","5 · Rival history ");h5.append(el("span","dim","just above and below you on "+md(R.day)+" · weekly income"));L.append(h5);
-const days=[...new Set((R.rivals||[]).flatMap(r=>r.days.map(d=>d.day)))].sort().slice(-7);w=el("div","tw");t=el("table");
-const hr=el("tr");hr.append(el("th","l","Company"));days.forEach((d,i)=>hr.append(el("th",i<days.length-3?"hide-s":"",md(d))));hr.append(el("th","","Trend"));t.append(hr);
-(R.rivals||[]).forEach(rv=>{const tr=el("tr"),by={};rv.days.forEach(d=>{by[d.day]=d.weekly});tr.append(el("td","l"+(rv.mine?" amber":""),(rv.mine?"You":rv.name)+(rv.rel==="above"?" ▲":rv.rel==="below"?" ▼":"")));
-days.forEach((d,i)=>tr.append(el("td",i<days.length-3?"hide-s":"",by[d]==null?"—":ms(by[d]))));const f=by[days[0]],l=by[days[days.length-1]],pc=f&&l!=null?Math.round((l-f)/f*1000)/10:null;tr.append(el("td",pc==null?"dim":pc>=0?"ok":"bad",pc==null?"—":(pc>=0?"+":"")+pc+"%"));t.append(tr)});
-w.append(t);L.append(w);
-/* 3 star decisions */
-const h3=el("h2","","3 · Star decisions ");h3.append(el("span","dim","Sunday reports"));Rt.append(h3);Rt.append(starTable());
-if((R.sundays||[]).length){w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>Sunday</th><th>Your place</th><th>Stars</th><th class='hide-s'>Moved up</th><th class='hide-s'>Moved down</th></tr>";
-R.sundays.forEach(x=>{const tr=el("tr");tr.append(el("td","l",md(x.day)),el("td","",x.place==null?"—":String(x.place)),el("td","",x.rating==null?"—":x.rating+"★"),el("td","hide-s ok",x.up==null?"—":String(x.up)),el("td","hide-s bad",x.down==null?"—":String(x.down)));t.append(tr)});w.append(t);Rt.append(w)}
-/* 4 re-rank forecast */
-const h4=el("h2","","4 · Re-rank forecast ");h4.append(el("span","dim","same known days for every company"));Rt.append(h4,rerankCard());
-if(new Date().getUTCDay()===0&&new Date().getUTCHours()>=18)Rt.append(el("p","s amber","Sunday evening: the final standing for this week arrives with Monday's 00:00 snapshot."));
-/* 6 role composition */
-const h6=el("h2","","6 · Role composition ");h6.append(el("span","dim","6 companies just above you on "+md(R.day)));Rt.append(h6,benchCard());
+/* Standing: everyone, by rank #, ascending or descending, your company in the middle */
+const h1=el("div");h1.style.cssText="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap";const hh=el("h2","","Standing ");hh.append(el("span","dim","companies around you"));
+const so=el("div","seg");[[false,"# ascending"],[true,"# descending"]].forEach(x=>{const b=el("button",RKDESC===x[0]?"on":"",x[1]);b.type="button";b.onclick=()=>{RKDESC=x[0];try{localStorage.setItem("tcd_rank_desc",x[0]?"1":"0")}catch(e){}draw()};so.append(b)});h1.append(hh,so);L.append(h1);
+let rows=(Bd?Bd.rows:R.near).slice();const mi=rows.findIndex(r=>r.mine);if(mi>=0){const k=Math.min(mi,rows.length-1-mi);rows=rows.slice(mi-k,mi+k+1)}if(RKDESC)rows.reverse();
+let w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>#</th><th class='l'>Company</th><th>★</th><th>Weekly</th><th class='hide-s'>Daily</th><th class='hide-s'>Staff</th></tr>";
+rows.forEach(r=>{const tr=el("tr");if(r.mine)tr.style.background="#2a2110";const nm=el("td","l"+(r.mine?" amber":""));nm.append(r.mine?el("b","",r.name+" (you)"):document.createTextNode(r.name));
+tr.append(el("td","l"+(r.mine?" amber":""),String(r.place)),nm,el("td","",String(r.rating)),el("td",r.mine?"amber":"",ms(r.weekly)),el("td","hide-s",ms(r.daily)),el("td","hide-s",r.hired==null?"—":r.hired+"/"+r.capacity));t.append(tr)});w.append(t);L.append(w);
+const ix=(Bd?Bd.rows:R.near).findIndex(r=>r.mine),all=Bd?Bd.rows:R.near,ab=all[ix-1],be=all[ix+1],mw=all[ix]?all[ix].weekly:null;
+L.append(el("p","s",(ab?ms(ab.weekly-mw)+" behind the company above":"Top of the list")+(be?" · "+ms(mw-be.weekly)+" ahead of the one below":"")+"."));
+/* the last report days (snapshots) */
+L.append(el("h2","",RKALL?"The last month":"Last 7 report days"));
+w=el("div","tw");t=el("table");t.innerHTML="<tr><th class='l'>Day</th><th>Place</th><th>Weekly</th><th class='hide-s'>To the one above</th></tr>";
+const MV=R.movement||[];MV.slice(0,RKALL?MV.length:7).forEach((m,i)=>{const tr=el("tr"),pl=el("td","",String(m.place)),nx=MV[i+1];if(nx)pl.append(rkDelta(m.place,nx.place,true));tr.append(el("td","l",wd(m.day)+" "+md(m.day)),pl,el("td","",ms(m.weekly)),el("td","hide-s",m.above==null?"—":ms(m.above)));t.append(tr)});
+w.append(t);L.append(w);if(MV.length>7){const mb=el("button","b5",RKALL?"Show the last 7 days":"Show the month");mb.type="button";mb.style.marginTop="8px";mb.onclick=()=>{RKALL=!RKALL;draw()};L.append(mb)}
+/* Sunday re-rank + star estimate; last Sunday's stars */
+const h4=el("h2","","Sunday re-rank ");if(RR&&RR.week)h4.append(el("span","dim",md(RR.week)));Rt.append(h4,rerankCard());
+const h3=el("h2","","Last Sunday's stars ");Rt.append(h3,starTable());
 cols.append(L,Rt);app.append(cols)}
 /* OVERVIEW (Dec 19 2026 revamp - user: "make it much easier to read while removing guesses and only reporting accurate
    information." Asked for: daily income / expenses / net, weekly income / expenses / net, up/down markers against
@@ -2871,7 +3076,7 @@ const hw=el("h2","","Weeks ");hw.append(el("span","dim","Monday – Sunday, newe
    Hub's company list (default rating filter, dormant ones left out), their rosters read by op compositions (cached a
    day on the Hub); the last benchmark is kept on this browser (localStorage tcd_bench_<company>) to show changes. */
 const AS_STEP=0.2;
-let EV="current";try{const v=localStorage.getItem("tcd_emp_view");if(v==="suggested"||v==="value")EV=v}catch(e){}
+let EV="current";try{const v=localStorage.getItem("tcd_emp_view");if(v==="suggested")EV=v}catch(e){}   /* Dec 25 2026: the value watch view is gone */
 let AS=null,ASLOAD=false,ASMSG="";
 const asViewer=()=>!!(ME&&ME.viewing);
 function asReq(p){const ws=p.working_stats||{},q=ws.required||p.required||p.requirement||p.requirements||p.stats||{};
@@ -2984,13 +3189,13 @@ pk.forEach(c=>{const tr=el("tr"),nm=el("td","l",c.name);nm.append(el("span","sub
 tr.append(nm,el("td","hide-s l",c.from),el("td","amber l",c.to),el("td","hide-s",String(c.now)),el("td","",String(c.after)),dl);t2.append(tr)});w2.append(t2);box.append(w2)}}
 const r=el("div","asbtns");r.style.alignItems="center";r.append(fb,el("span","dim","from "+b.rosters.map(x=>x.name).slice(0,4).join(", ")+(b.rosters.length>4?" +"+(b.rosters.length-4)+" more":"")+" · fetched "+agoS(b.at)+" ago"));box.append(r);
 box.append(el("p","s","Rival work stats are usually hidden, so this compares role mix only; move suggestions are scored against your own employees' stats."));return box}
-function empSwitch(){const s=el("div","seg");[["current","Current roster"],["suggested","Suggested roster"],["value","Value watch"]].forEach(x=>{const b=el("button",EV===x[0]?"on":"",x[1]);b.type="button";
+function empSwitch(){const s=el("div","seg");[["current","Current roster"],["suggested","Suggested roster"]].forEach(x=>{const b=el("button",EV===x[0]?"on":"",x[1]);b.type="button";
 b.onclick=()=>{EV=x[0];try{localStorage.setItem("tcd_emp_view",x[0])}catch(e){}draw()};s.append(b)});return s}
 function drawSuggested(){if(!AS){app.append(el("p","dim","Loading position requirements…"));if(!ASLOAD)asLoad();return}
 if(AS.err){app.append(el("p","dim",AS.err));return}
 const ps=asOrder();if(!ps.length){app.append(el("p","dim","No position requirements for this company type yet."));return}
 const c=asCfg(),plan=asBuild(),cur={};OV.employees.forEach(e=>{cur[e.position]=(cur[e.position]||0)+1});
-const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am",L.staff_from==="staff"?"Staff update "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),
+const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am",L.staff_from==="staff"?"Live reading "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),
 el("span","dim",asViewer()?"Plan: "+ME.viewing.owner_name+"'s (changes here are only tried, never saved).":AS.plan?"Plan: your synced plan.":"Plan: none saved yet. Slots follow your current roster."));app.append(s0);
 if(plan&&plan.rows.length){const mv=plan.rows.filter(r=>r.to&&r.to!==r.from),gain=plan.totalNew-plan.totalNow,g=el("div","grid g4");
 g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Total eff now",fmt(plan.totalNow)),tile("Total eff suggested",fmt(plan.totalNew),"ok"),tile("Change",(gain>=0?"+":"")+fmt(gain),gain>=0?"ok":"bad"));app.append(g);
@@ -3027,94 +3232,31 @@ mi.onclick=()=>{const pl=asPlanCopy();pl.slots={};ps.forEach(p=>{pl.slots[p]=cur
 rs.onclick=()=>{if(!confirm("Reset the roster plan (slots, priority order, forced roles)?"))return;asSave(null)};
 bt.append(ap,mi,rs);right.append(bt);cols.append(right,left);app.append(cols);
 app.append(el("p","s","Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan. Set a role in the To column to force that employee; leave it on auto to let the solver choose. Management bonus is held at each employee's current value: Torn derives it from whoever holds the manager roles, which the API doesn't show, so a manager swap's knock-on effect isn't modelled."))}
-/* ===== VALUE WATCH (Dec 18 2026) - Employees > Value watch. User: "when a secretary is eventually selected, I will
-   select a single employee to change roles. I want to measure what that change does to our overall
-   production/sales/efficiency/etc."; choices: automatic once a secretary is in place, always ongoing (each move is
-   compared until the next one - no fixed windows), other factors FLAGGED not excluded, every measurement, Hub only.
-   Data: op valuewatch (the Hub's employee readings + moves + daily records). Predicted work stats use the same
-   equation as the Suggested roster (effPerStat / modelWs, position requirements from asLoad).
-   "Adjusted" effectiveness = the change in total minus the changes in addiction, inactivity and settled in. */
-let VW=null,VWLOAD=false;
-async function loadVW(){VWLOAD=true;try{VW=await api("valuewatch")}catch(e){VW={ok:false,error:"Couldn't load the value watch."}}VWLOAD=false;if(TAB==="employees")draw()}
-/* phones: compact figures ($33.5m) so the before/after tables fit a narrow screen */
-const vSm=()=>window.innerWidth<600,vShort=v=>{const a=Math.abs(v),f=(x,u)=>(Math.round(x*10)/10)+u;return a>=1e9?f(v/1e9,"b"):a>=1e6?f(v/1e6,"m"):a>=1e4?f(v/1e3,"k"):fmt(v)};
-const vNum=v=>v==null?"—":(vSm()?vShort(v):fmt(v)),vMoney=v=>v==null?"—":(vSm()?(v<0?"-$":"$")+vShort(Math.abs(v)):money(v));
-function vDelta(a,b,isMoney){if(a==null||b==null)return el("td","dim","—");const d=b-a;return el("td",d>0?"ok":d<0?"bad":"dim",d===0?"0":(d>0?"+":"−")+(isMoney?vMoney(Math.abs(d)):vNum(Math.abs(d))))}
-function vRow(t,label,a,b,isMoney,extra){const tr=el("tr");tr.append(el("td","l",label),el("td","",isMoney?vMoney(a):vNum(a)));const af=el("td","",isMoney?vMoney(b):vNum(b));if(extra)af.append(el("span","sub",extra));tr.append(af,vDelta(a,b,isMoney));t.append(tr)}
-const vSum=(rows,f)=>{const x=rows.filter(r=>r[f]!=null);return x.length?x.reduce((t,r)=>t+r[f],0):null};
-const vAvg=(rows,f)=>{const x=rows.filter(r=>r[f]!=null);return x.length?Math.round(x.reduce((t,r)=>t+r[f],0)/x.length):null};
-const vWd=d=>["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(d+"T12:00:00Z").getUTCDay()];
-function vTable(head){const w=el("div","tw vw"),t=el("table");t.innerHTML=head;w.append(t);return [w,t]}
-function moveCard(m){const box=el("div","card");box.style.marginBottom="12px";
-const h=el("div");h.style.cssText="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px";h.append(el("b","",(m.name||"Employee")+": "),el("span","",(m.from||"—")+" → "),el("b","amber",m.to||"—"),el("span","tag "+(m.next_at?"":"am"),m.next_at?"until "+T(m.next_at):"ongoing"));box.append(h);
-box.append(el("p","s","Seen "+T(m.at)+(m.prev_at?" (changed between "+T(m.prev_at)+" and "+T(m.at)+")":"")+". "+(m.first_after&&m.first_after.value!=null?"First value after the move: "+fmt(m.first_after.value)+" at "+T(m.first_after.at)+".":"No secretary value after the move yet.")));
-const B=new Map((m.before||[]).map(r=>[r.emp_id,r])),A=new Map((m.after||[]).map(r=>[r.emp_id,r])),b0=B.get(m.emp_id),a0=A.get(m.emp_id);
-/* the employee who moved */
-box.append(el("h2","","Employee"));let [w,t]=vTable("<tr><th class='l'>Measure</th><th>Before</th><th>After</th><th>Change</th></tr>");
-if(b0&&a0){vRow(t,"Secretary value",b0.value,a0.value);vRow(t,"Effectiveness (total)",b0.eff_total,a0.eff_total);
-const adj=(a0.eff_total!=null&&b0.eff_total!=null)?(a0.eff_total-b0.eff_total)-((a0.eff_addict||0)-(b0.eff_addict||0))-((a0.eff_inact||0)-(b0.eff_inact||0))-((a0.eff_settled||0)-(b0.eff_settled||0)):null;
-const tr=el("tr"),lb=el("td","l","Adjusted effectiveness");lb.append(el("span","sub","without addiction, inactivity and settled in changes"));tr.append(lb,el("td","dim","—"),el("td","dim","—"),adj==null?el("td","dim","—"):el("td",adj>0?"ok":adj<0?"bad":"dim",(adj>0?"+":adj<0?"−":"")+fmt(Math.abs(adj))));t.append(tr);
-let pred=null;if(AS&&!AS.err){pred=modelWs({man:b0.st_man,int:b0.st_int,end:b0.st_end},m.to)}
-vRow(t,"Work stats part",b0.eff_ws,a0.eff_ws,false,pred==null?null:"predicted "+fmt(pred)+" by the equation");
-vRow(t,"Management",b0.eff_mgmt,a0.eff_mgmt);vRow(t,"Settled in",b0.eff_settled,a0.eff_settled);vRow(t,"Addiction",b0.eff_addict,a0.eff_addict);vRow(t,"Inactivity",b0.eff_inact,a0.eff_inact);vRow(t,"Wage",b0.wage,a0.wage,true)}
-else t.append(el("tr","",""));box.append(w);if(!(b0&&a0))box.append(el("p","dim",a0?"No reading from before the move.":"They are no longer in the company."));
-/* everyone else */
-const oth=(m.after||[]).filter(r=>r.emp_id!==m.emp_id&&B.has(r.emp_id));
-if(oth.length){box.append(el("h2","","Everyone else"));[w,t]=vTable("<tr><th class='l'>Employee</th><th class='hide-s l'>Position</th><th>Value</th><th>Δ value</th><th>Δ eff</th><th class='hide-s'>Δ mgmt</th></tr>");
-oth.forEach(a=>{const b=B.get(a.emp_id),tr=el("tr"),nm=el("td","l",a.name);nm.append(el("span","sub show-s",a.position));const vv=el("td","",vNum(a.value));tr.append(nm,el("td","hide-s l",a.position),vv,vDelta(b.value,a.value),vDelta(b.eff_total,a.eff_total));const mg=vDelta(b.eff_mgmt,a.eff_mgmt);mg.classList.add("hide-s");tr.append(mg);t.append(tr)});
-const tb=(m.before||[]).filter(r=>A.has(r.emp_id)),ta=(m.after||[]).filter(r=>B.has(r.emp_id));box.append(w)}
-/* the company */
-box.append(el("h2","","Company"));const D=(VW.days||[]),bd=D.filter(d=>d.captured<m.at).slice(-1),ad=D.filter(d=>d.captured>=m.at&&(!m.next_at||d.captured<m.next_at));
-[w,t]=vTable("<tr><th class='l'>Measure</th><th>Before</th><th>After</th><th>Change</th></tr>");
-vRow(t,"Total secretary value",vSum(m.before||[],"value"),vSum(m.after||[],"value"));vRow(t,"Total effectiveness",vSum(m.before||[],"eff_total"),vSum(m.after||[],"eff_total"));
-const b1=bd[0]||{},nA=ad.length,ex=nA?"avg of "+nA+" day"+(nA===1?"":"s"):"next 18:00 report";
-vRow(t,"Daily income",b1.income,nA?vAvg(ad,"income"):null,true,ex);vRow(t,"Customers",b1.customers,nA?vAvg(ad,"customers"):null,false,ex);
-vRow(t,"Made / received",b1.made,nA?vAvg(ad,"made"):null,false,ex);vRow(t,"Sold",b1.sold,nA?vAvg(ad,"sold"):null,false,ex);vRow(t,"Sold worth",b1.worth,nA?vAvg(ad,"worth"):null,true,ex);
-const ppe=d=>d&&d.made!=null&&d.totEff?Math.round(d.made/d.totEff*1000)/10:null;const pa=ad.map(ppe).filter(v=>v!=null);
-const tr2=el("tr");tr2.append(el("td","l","Made per 100 effectiveness"),el("td","",ppe(b1)==null?"—":String(ppe(b1))));const pc=el("td","",pa.length?String(Math.round(pa.reduce((x,y)=>x+y,0)/pa.length*10)/10):"—");pc.append(el("span","sub","unproven measurement"));tr2.append(pc,el("td","dim",""));t.append(tr2);
-box.append(w);if(bd.length)box.append(el("p","s","Before = the "+md(b1.day)+" report ("+vWd(b1.day)+"). After = "+(nA?ad.map(d=>md(d.day)+" ("+vWd(d.day)+")").join(", "):"no report since the move yet")+"."));
-/* flags: everything else that changed while this comparison ran */
-const fl=[];(m.events||[]).forEach(e=>{const at=" ("+T(e.at)+")";if(e.kind==="move")fl.push("Another move in the same period: "+(e.name||"?")+" "+(e.from||"—")+" → "+(e.to||"—")+at);
-else if(e.kind==="join")fl.push((e.name||"Someone")+" joined"+(e.to?" as "+e.to:"")+at);else if(e.kind==="leave")fl.push((e.name||"Someone")+" left"+(e.from?" ("+e.from+")":"")+at);
-else if(e.kind==="secretary_on")fl.push("Secretary values started"+at);else if(e.kind==="secretary_off")fl.push("Secretary values stopped (no secretary)"+at)});
-(m.after||[]).forEach(a=>{const b=B.get(a.emp_id);if(!b)return;const parts=[];[["eff_addict","addiction"],["eff_inact","inactivity"],["eff_settled","settled in"]].forEach(x=>{const d=(a[x[0]]||0)-(b[x[0]]||0);if(d)parts.push(x[1]+" "+(d>0?"+":"")+d)});
-if(a.st_man!==b.st_man||a.st_int!==b.st_int||a.st_end!==b.st_end)parts.push("stats trained");if(parts.length)fl.push(a.name+": "+parts.join(", "))});
-ad.forEach(d=>{const p=[];Object.keys(d.prices||{}).forEach(n=>{const was=(b1.prices||{})[n],now=d.prices[n];if(was!=null&&now!=null&&was!==now)p.push(n+" price "+money(was)+" → "+money(now))});if(b1.ads!=null&&d.ads!=null&&d.ads!==b1.ads)p.push("ad budget "+money(b1.ads)+" → "+money(d.ads));if(d.out)p.push("sold out");if(d.full)p.push("storage full");if(p.length)fl.push(md(d.day)+": "+p.join(", "))});
-if(bd.length&&ad.length&&ad.some(d=>vWd(d.day)!==vWd(b1.day)))fl.push("Different weekdays before and after - weekday swings can show up as a change.");
-if(fl.length){const f=el("div","warn am");f.style.marginTop="8px";const d=el("div");d.append(el("b","","Other changes during this comparison"));fl.forEach(x=>d.append(el("div","s",x)));f.append(d);box.append(f)}
-else box.append(el("p","s ok","No other changes seen during this comparison."));return box}
-function drawValue(){if(!VW){app.append(el("p","dim","Loading the value watch…"));if(!VWLOAD)loadVW();if(!AS&&!ASLOAD)asLoad();return}
-if(!VW.ok){app.append(el("p","bad",VW.error||"Couldn't load the value watch."));return}
-const s=el("div","strip");s.append(el("span","tag "+(VW.secretary?"ok":""),VW.secretary?"Secretary in place":"No secretary values"),el("span","dim",VW.checked_at?"Employees last read "+T(VW.checked_at)+". "+(VW.secretary?"Read every 15 minutes; each role change is compared automatically.":"Read after each daily report and Update HUB."):"Not read yet - the next daily report or Update HUB reads it."));app.append(s);
-if(!VW.secretary&&!(VW.moves||[]).length)app.append(el("p","dim","Values appear once the company has a secretary. From then on the Hub reads every employee's value every 15 minutes, and whenever someone changes role it compares the employee, everyone else and the company before and after the move - until the next move. Other changes in that time (addiction, inactivity, settled in, trains, joins/leaves, price, ads, sell-outs, full storage) are flagged."));
-const cur=(VW.current||[]);if(cur.length){app.append(el("h2","","Current values"));const [w,t]=vTable("<tr><th class='l'>Employee</th><th class='l'>Position</th><th>Value</th><th>Eff</th><th class='hide-s'>Wage</th></tr>");
-cur.slice().sort((a,b)=>(b.value||0)-(a.value||0)).forEach(r=>{const tr=el("tr");tr.append(el("td","l",r.name),el("td","l",r.position),el("td","amber",vNum(r.value)),el("td","",vNum(r.eff_total)),el("td","hide-s",vMoney(r.wage)));t.append(tr)});
-const tv=vSum(cur,"value"),tr=el("tr");tr.append(el("td","l","Total"),el("td",""),el("td","amber",vNum(tv)),el("td","",vNum(vSum(cur,"eff_total"))),el("td","hide-s",vMoney(vSum(cur,"wage"))));tr.style.fontWeight="700";t.append(tr);app.append(w)}
-const vd=(VW.days||[]).filter(d=>d.valueTotal!=null).slice(-14).reverse();
-if(vd.length){app.append(el("h2","","Value vs daily income"));app.append(el("p","s","Torn doesn't say what the secretary's figure measures. If the employees' total tracks the daily income, it is money per day."));
-const [w,t]=vTable("<tr><th class='l'>Day</th><th>Total value</th><th>Daily income</th><th>Value ÷ income</th></tr>");vd.forEach(d=>{const tr=el("tr");tr.append(el("td","l",md(d.day)+" "+vWd(d.day)),el("td","",vNum(d.valueTotal)),el("td","",vMoney(d.income)),el("td","",d.income?(Math.round(d.valueTotal/d.income*100))+"%":"—"));t.append(tr)});app.append(w)}
-const mv=VW.moves||[];app.append(el("h2","","Role changes"));if(!mv.length)app.append(el("p","dim","No role changes seen yet."));mv.forEach(m=>app.append(moveCard(m)))}
-function drawEmployees(){app.append(empSwitch());if(EV==="suggested"){drawSuggested();return}if(EV==="value"){drawValue();return}
+/* VALUE WATCH removed Dec 25 2026 - user: "Remove value watch. This isnt necessary anymore." (was Employees › Value watch,
+   op valuewatch, the 15-minute secretary reads) */
+function drawEmployees(){app.append(empSwitch());if(EV==="suggested"){drawSuggested();return}
 const L=OV.latest||{};const s=el("div","strip");
-s.append(el("span","tag am",L.staff_from==="staff"?"Staff update "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),el("span","dim",(L.trains_left==null?"":L.trains_left+" trains left · ")+"working stats and effectiveness as Torn showed them then."));app.append(s);
+s.append(el("span","tag am",L.staff_from==="staff"?"Live reading "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),el("span","dim",(L.trains_left==null?"":L.trains_left+" trains left · ")+"working stats and effectiveness as Torn showed them then."));app.append(s);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Eff</th><th class='hide-s'>Manual</th><th class='hide-s'>Intelligence</th><th class='hide-s'>Endurance</th><th>Wage</th><th class='hide-s'>Days</th><th class='hide-s'>Addiction</th><th class='hide-s'>Inactivity</th></tr>";
 OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
 const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s bad";return c};
 tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
 w.append(t);app.append(w);
-const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."))}
+const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."));
+/* Dec 25 2026: role composition moved here from Rankings (user: "Move to Employees tab.") */
+const rh=el("h2","","Role composition ");rh.append(el("span","dim","companies just above you"));app.append(rh,benchCard())}
 function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?!(ME.warning&&(ME.warning.kind==="key"||ME.warning.kind==="level")):m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
 const hg=el("div","grid g3");hg.append(tile("Today's record",ME.today_captured?"Collected":"Not yet",ME.today_captured?"ok":"amber",ME.today_captured?T(ME.today_captured)+(ME.today_source&&SRC[ME.today_source]?" · "+SRC[ME.today_source]:""):"report day "+ME.day),
-tile("Staff updates",ME.today_trains_left===0?"Done for today":ME.today_staff_at?"Last "+T(ME.today_staff_at):ME.today_captured?"Every 15 min":"After the record",ME.today_trains_left===0?"ok":"",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
+tile("Live reading",ME.today_staff_at?"Last "+T(ME.today_staff_at):"Hourly","",ME.today_trains_left==null?"":ME.today_trains_left+" trains left"),
 tile("Next daily read",on?nr.in:"Paused",on?"":"bad",on?nr.at+" TCT":"no usable key"));app.append(hg);
-app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00), then stops. After that it updates your employees and trains every 15 minutes until no trains are left. The list of all companies (Rankings) is checked every 30 minutes."));
+app.append(el("p","dim","The Hub reads your company from 18:05 TCT every 5 minutes until Torn has processed the day (by 19:00). After that it keeps an hourly backup of your company - skipped when your script has sent a newer reading. Each day's record stays as it was; changes show in the next one. Rankings come from Torn's midnight company list; the director's Refresh rankings reads the newest figures."));
 if((V||m.director)&&c&&on){const pb=el("button","b2","Update HUB");pb.type="button";const pn=el("p","dim","");const wait=ME.pull_ready_in||0;
 const idle=ME.today_captured?"Today's record is stored; this updates your employees and trains from Torn now. Once a minute.":"Reads today's report from Torn now. Once a minute.";
 pn.textContent=wait>0?"Available again in "+Math.max(1,Math.ceil(wait/1000))+" s.":idle;if(wait>0){pb.disabled=true;setTimeout(()=>{pb.disabled=false;pn.textContent=idle},wait+300)}   /* Dec 19 2026: 1-minute cooldown, the button comes back by itself */
 pb.onclick=()=>pull(pb);app.append(pb,pn)}
 app.append(el("h2","","Collection log"),logRows(60))}
 async function pull(pb){pb.disabled=true;const old=pb.textContent;pb.textContent="Updating…";const r=await api("pull",{});
-if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done";say(res.company==="done"?"Today's record is stored.":res.staff==="done"?"Employees and trains updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
+if(r.ok){const res=r.result||{};const ok=res.company==="done"||res.staff==="done"||res.staff==="day";say(res.company==="done"||res.staff==="day"?"Today's record is stored.":res.staff==="done"?"Live reading updated.":res.company==="notyet"?"Torn is still showing yesterday's figures. Try again in a few minutes.":(res.company||res.staff||"").startsWith("fail")?"Torn didn't answer: "+(res.company||res.staff).slice(6):"Nothing new.",ok);load()}
 else{say(r.retry_in?"Update HUB can be used again in "+Math.max(1,Math.ceil(r.retry_in/1000))+" s.":(r.error||"Could not update."),false);pb.textContent=old;pb.disabled=false}}
 function drawAccount(){const m=ME.me,c=m.company,d=DATA;const col=el("div","narrowcol");app.append(col);
 // a shared viewer (no company of their own): who they are, what is shared with them, log out
@@ -3291,17 +3433,17 @@ export default {
     const daily = (h === REPORT_HOUR && m >= WINDOW_START_MIN) || (h === WINDOW_LAST_HOUR && m < 5);
     ctx.waitUntil((async () => {
       if (daily) await runDaily(env).catch(e => log(env, "daily", false, "crashed: " + (e && e.message)));
-      await runStaff(env).catch(e => log(env, "staff", false, "crashed: " + (e && e.message)));
-      // Dec 18 2026: the employee value watch, every 15 minutes while a secretary is in place (runValues)
-      await runValues(env).catch(e => log(env, "values", false, "crashed: " + (e && e.message)));
+      // Dec 25 2026: the hourly backup (replaces the 15-minute staff updates; the value watch is removed - user: "Remove
+      // value watch. This isnt necessary anymore.")
+      if (m === 0 && h !== REPORT_HOUR) await runHourly(env).catch(e => log(env, "staff", false, "crashed: " + (e && e.message)));
       // Dec 17 2026: Torn's company snapshot (pullSnapshot); last, so it never delays the above. First hourly; then the
       // user: "Watch the logs and report back to me when a determination exists on if data stops updating, and if that
       // time changes at all each day, and why. Until then, request every 30 minutes, not hourly." -> every :00 and :30.
       // (Back to hourly = drop "|| m === 30" once that is settled.)
       // Dec 19 2026: midnight-only (see snapNeeded) - was every :00 and :30 all day while its timing was being watched
       if ((m === 0 || m === 30) && await snapNeeded(env)) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
-      // Dec 19 2026: Rankings 18:00 band reads - every 5 minutes 18:05-18:40 and a last try at 19:00 (runBand)
-      if ((h === 18 && m >= 5 && m <= 40) || (h === 19 && m === 0)) await runBand(env, h === 19).catch(e => log(env, "band", false, "crashed: " + (e && e.message)));
+      // Dec 25 2026: the scheduled Rankings band reads are gone - user: "Require a manual refresh to update the rankings
+      // information. Outside of manual refreshes, use the midnight snapshots to provide rankings." (op rank_refresh)
     })());
   },
 };

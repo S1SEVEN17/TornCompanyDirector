@@ -16,6 +16,6 @@ workers_dev = true
 # Dec 17 2026 (user): "Run this command hourly" - every :00 also checks Torn's company snapshot; 18:00 was added so
 #   that hour is not skipped.
 [triggers]
-crons = ["0 18 * * *", "5-55/5 18 * * *", "0,15,30,45 0-17,19-23 * * *"]
+crons = ["0 18 * * *", "5-55/5 18 * * *", "0,30 0-17,19-23 * * *"]
 
 # Secret (put by the deploy from the repository secret of the same name): TCD_SECRET
