@@ -63,5 +63,26 @@ if (sundays.length >= 2) {
   const S = samples.filter(s => s.pg != null), up = S.filter(s => mv(s) > 0), dn = S.filter(s => mv(s) < 0);
   const avg = a => a.length ? (a.reduce((t, s) => t + s.pg, 0) / a.length * 100).toFixed(1) : "—";
   console.log(`STARS H3 position within the same-star group (0% = best): up-movers average ${avg(up)}%, down-movers ${avg(dn)}%, stayers ${avg(S.filter(s => !mv(s)))}%`); }
+// H3b (Dec 25 2026, after the first run): is a move decided by rank WITHIN the same-star group of the type? For each
+// group: if k companies moved up, were they exactly its top k by weekly income? (purity = share of up-movers inside
+// the top k; same for down-movers and the bottom k). Also the share of each group that moved, per star.
+{ const byG = new Map(); samples.forEach(s => { const k = s.sun + ":" + s.type + ":" + s.before; if (!byG.has(k)) byG.set(k, []); byG.get(k).push(s); });
+  const per = {}; let upIn = 0, upAll = 0, dnIn = 0, dnAll = 0;
+  byG.forEach(G => { G.sort((a, b) => b.w - a.w); const n = G.length, ku = G.filter(s => mv(s) > 0).length, kd = G.filter(s => mv(s) < 0).length;
+    G.forEach((s, i) => { if (mv(s) > 0) { upAll++; if (i < ku) upIn++; } if (mv(s) < 0) { dnAll++; if (i >= n - kd) dnIn++; } });
+    const P = per[G[0].before] || (per[G[0].before] = {n: 0, up: 0, dn: 0, groups: 0}); P.n += n; P.up += ku; P.dn += kd; P.groups++; });
+  console.log(`STARS H3b rank inside the same-star group: up-movers inside its top-k ${upIn} of ${upAll} (${(upIn / upAll * 100).toFixed(1)}%), down-movers inside its bottom-k ${dnIn} of ${dnAll} (${(dnIn / dnAll * 100).toFixed(1)}%)`);
+  Object.keys(per).sort((a, b) => a - b).forEach(r => { const P = per[r]; console.log(`STARS H3b ${r}★ groups ${P.groups}: ${P.n} companies, up ${(P.up / P.n * 100).toFixed(1)}%, down ${(P.dn / P.n * 100).toFixed(1)}%`); });
+  // a simple rule from it: top U% of each same-star group up, bottom D% down (U/D per star, fitted on one Sunday, tested on another)
+  const rule = (G, U, D) => { G.sort((a, b) => b.w - a.w); const n = G.length; return G.map((s, i) => ({s, pr: i < Math.round(n * U) ? 1 : i >= n - Math.round(n * D) ? -1 : 0})); };
+  for (const [trainD, testD] of [["2026-12-13", "2026-12-20"], ["2026-12-20", "2026-12-13"]]) {
+    const UD = {}; Object.keys(per).forEach(r => { let u = 0, d = 0, n = 0; byG.forEach((G, k) => { if (!k.startsWith(trainD) || String(G[0].before) !== r) return; n += G.length; u += G.filter(s => mv(s) > 0).length; d += G.filter(s => mv(s) < 0).length; }); UD[r] = n ? {U: u / n, D: d / n} : null; });
+    let ok = 0, tot = 0, okMov = 0, mvTot = 0;
+    byG.forEach((G, k) => { if (!k.startsWith(testD)) return; const ud = UD[G[0].before]; if (!ud) return; rule(G, ud.U, ud.D).forEach(({s, pr}) => { tot++; if (pr === mv(s)) ok++; if (mv(s)) { mvTot++; if (pr === mv(s)) okMov++; } }); });
+    console.log(`STARS H3b rule (top U% up / bottom D% down per star, from ${trainD}) on ${testD}: ${ok} of ${tot} right (${(ok / tot * 100).toFixed(1)}%), of the real moves ${okMov} of ${mvTot} caught (${mvTot ? (okMov / mvTot * 100).toFixed(1) : "—"}%)`);
+  }
+  // excluding 0-star (mostly inactive) companies
+  const S1 = samples.filter(s => s.before > 0); console.log(`STARS without 0★: ${S1.length} companies, baseline "no change" ${(S1.filter(s => !mv(s)).length / S1.length * 100).toFixed(1)}%`);
+}
 // baseline: predict "no change"
 console.log(`STARS baseline "no change": ${(samples.filter(s => !mv(s)).length / samples.length * 100).toFixed(1)}% right`);
