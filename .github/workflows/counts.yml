@@ -1,0 +1,31 @@
+# One-off call counts (Dec 25 2026): how many Torn calls the Hub's schedule made per day. PUBLIC REPOSITORY - counts only.
+name: Call counts
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  counts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Counts
+        working-directory: hub
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          npm install --no-save --silent wrangler@4 >/dev/null 2>&1
+          D1=$(npx wrangler d1 list --json 2>/dev/null | python3 -c "import json,sys
+          try: print(next((d.get('uuid') or d.get('id')) for d in json.load(sys.stdin) if d.get('name')=='tcd-hub'))
+          except Exception: pass")
+          cp wrangler.toml wrangler.deploy.toml
+          printf '\n[[d1_databases]]\nbinding = "DB"\ndatabase_name = "tcd-hub"\ndatabase_id = "%s"\n' "$D1" >> wrangler.deploy.toml
+          q() { npx wrangler d1 execute tcd-hub --remote -y -c wrangler.deploy.toml --json --command "$1" 2>/dev/null | python3 -c "import json,sys
+          for r in json.load(sys.stdin)[0]['results']: print('  ', r)"; }
+          echo "COUNTS directors with a key:"; q "SELECT COUNT(*) n FROM users WHERE director = 1 AND key_state = 'ok'"
+          echo "COUNTS per company per day (daily read tries, ok, staff updates, value reads):"; q "SELECT date(at/1000,'unixepoch') d, SUM(kind='daily') daily_tries, SUM(kind='daily' AND ok=1) daily_ok, SUM(kind='staff') staff, SUM(kind='values') vals FROM collect_log WHERE at > (strftime('%s','now')-8*86400)*1000 GROUP BY company_id, d ORDER BY d DESC"
+          echo "COUNTS snapshot tries per day:"; q "SELECT date(at/1000,'unixepoch') d, COUNT(*) tries FROM run_log WHERE kind='snapshot' AND at > (strftime('%s','now')-8*86400)*1000 GROUP BY d ORDER BY d DESC"
+          echo "COUNTS band reads per day (calls, reads):"; q "SELECT substr(k, -10) d, json_extract(v,'$.calls') calls, json_extract(v,'$.reads') reads, json_extract(v,'$.total') companies, json_extract(v,'$.mode') mode FROM kv WHERE k LIKE 'band:%' ORDER BY d DESC LIMIT 10"
+          echo "COUNTS run log kinds per day:"; q "SELECT date(at/1000,'unixepoch') d, kind, COUNT(*) n FROM run_log WHERE at > (strftime('%s','now')-4*86400)*1000 GROUP BY d, kind ORDER BY d DESC, kind"
