@@ -112,6 +112,13 @@ const BODY_MAX = 1000000;         // request size limit (an import batch is the 
 const REF_TTL = 7 * 864e5;        // torn/companies reference data: re-read weekly
 const COMP_TTL = 864e5;           // a rival's roster: re-read daily
 const COMP_MAX = 8;               // rivals per compositions request (the Console compared the 8 closest above)
+// BENCHMARK (Dec 25 2026). User, on which companies the Roster benchmark compares against: "2 and 3." = the top
+// BENCH_N by weekly income per employee, at your star level and the next one up, among companies within BENCH_SIZE
+// staff of your own size. Picking them is free (the midnight snapshot already has every company's stars, weekly
+// income and staff count); only their staff lists cost a Torn call each. Those are saved for BENCH_TTL (role mixes
+// change slowly) and read when the director presses Refresh rankings - no separate button - at most BENCH_READS per
+// press, oldest first. The same saved lists (kv comp:<id>) are shared with op compositions and every director.
+const BENCH_N = 10, BENCH_SIZE = 2, BENCH_TTL = 7 * 864e5, BENCH_READS = 10;
 const CHECK_MAX = 10;             // players per Hiring check request
 const CHECK_GAP_MS = 10000;       // one check request per 10 s per director
 const SETTINGS_MAX = 100000;     // synced settings JSON at most
@@ -222,7 +229,7 @@ const publicUser = u => ({
 // and reads the company on the Hub and in the script, read-only. Table shares (company_id, viewer_pid).
 const SHARES_MAX = 20;            // players one company can be shared with
 // what a viewer may ask for, with `company` = the shared company (everything else is refused as read-only)
-const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "breakeven", "data", "settings_get", "reference", "compositions",
+const VIEW_OPS = new Set(["me", "latest", "history", "days", "overview", "breakeven", "data", "settings_get", "reference", "compositions", "bench",
   "field", "field_days", "stars",   // read-only; the type's company list is Hub data too (Rankings)
   // Dec 15 2026 (user: "Allow actions that are restricted to directors to shared members. None of these actions actually
   // change anything related to the business, so its all already read-only."): Update HUB and Hiring checks too. They
@@ -1246,6 +1253,53 @@ async function runBand(env, final) {
 // rank_refresh; the scheduled 18:05-19:00 reads are no longer run). t = {u: the director whose key reads, all: true for
 // every company of the type / false for t.levels (star levels)}. manual = a refresh: always reads (no "done" / Sunday
 // wait), and never marks unchanged companies "unconfirmed" (the midnight snapshot settles those).
+// the benchmark's companies, from the latest complete snapshot day for the type (no Torn calls)
+async function benchTargets(env, cid, type) {
+  const run = await env.DB.prepare("SELECT day FROM field_run WHERE type = ? AND complete = 1 ORDER BY day DESC LIMIT 1").bind(type).first();
+  if (!run) return null;
+  const me = await env.DB.prepare("SELECT rating, hired FROM field_day WHERE type = ? AND day = ? AND company_id = ?").bind(type, run.day, cid).first();
+  if (!me || me.rating == null || !(me.hired > 0)) return {day: run.day, me: me || null, list: []};
+  const list = (await env.DB.prepare(`SELECT company_id AS id, name, rating, weekly_income AS weekly, hired FROM field_day
+      WHERE type = ? AND day = ? AND company_id != ? AND rating IN (?, ?) AND hired > 0 AND hired BETWEEN ? AND ? AND weekly_income > 0
+      ORDER BY CAST(weekly_income AS REAL) / hired DESC LIMIT ?`).bind(type, run.day, cid, me.rating, me.rating + 1, me.hired - BENCH_SIZE, me.hired + BENCH_SIZE, BENCH_N).all()).results || [];
+  list.forEach(r => { r.perEmp = Math.round(r.weekly / r.hired); });
+  return {day: run.day, me, list};
+}
+// saved staff lists for those companies: {id: {at, count, comp}} (only lists younger than BENCH_TTL count)
+async function benchSaved(env, ids) {
+  const out = {};
+  for (const id of ids) {
+    const hit = await env.DB.prepare("SELECT at, v FROM kv WHERE k = ?").bind("comp:" + id).first();
+    if (hit && Date.now() - hit.at < BENCH_TTL) { try { out[id] = Object.assign({at: hit.at}, JSON.parse(hit.v)); } catch (e) { /* unreadable: read again */ } }
+  }
+  return out;
+}
+// Refresh rankings: read up to BENCH_READS of the benchmark's missing / out-of-date staff lists with the director's key
+async function benchTopUp(env, u, key) {
+  const T = await benchTargets(env, u.company_id, u.company_type);
+  if (!T || !T.list.length) return {read: 0, missing: 0};
+  const have = await benchSaved(env, T.list.map(c => c.id));
+  const todo = T.list.filter(c => !have[c.id]).slice(0, BENCH_READS);
+  let read = 0;
+  for (const c of todo) {
+    if (read) await sleep(TORN_GAP_MS);
+    try {
+      // [Torn API call - TornCompanyDirector] v2 company/<id>/employees - a benchmark company's staff list (positions only)
+      const r = await torn(`https://api.torn.com/v2/company/${c.id}/employees?striptags=true&key=${encodeURIComponent(key)}`);
+      const lst = r && (r.employees || r.company_employees);
+      const arr = Array.isArray(lst) ? lst : lst && typeof lst === "object" ? Object.keys(lst).map(k => lst[k]) : [];
+      const comp = {};
+      arr.forEach(e => { const pos = (e.position && e.position.name) || e.position || ""; if (pos) comp[pos] = (comp[pos] || 0) + 1; });
+      await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind("comp:" + c.id, Date.now(), JSON.stringify({count: arr.length, comp})).run();
+      read++;
+    } catch (e) {
+      if (await keyFailed(env, u, e)) break;
+      if (e.code === 5) break;    // too many requests: the rest waits for the next press
+      read++;                     // counted as a call made
+    }
+  }
+  return {read, missing: Math.max(0, T.list.filter(c => !have[c.id]).length - todo.length)};
+}
 async function bandType(env, type, t, final, manual) {
   const day = hubDay(), prevDay = addDays(day, -1), sunday = new Date(day + "T12:00:00Z").getUTCDay() === 0;
   {
@@ -1752,7 +1806,11 @@ async function doApi(env, ctx, req) {
     if (!cost) return fail("The Hub has no company list for your type yet (it comes with the midnight snapshot).", 409);
     const st = await bandType(env, u.company_type, {u, all: cfg.mode === "all", levels: new Set(cost.levels)}, false, true);
     if (st && st.error && !st.total) return json({ok: false, error: "Torn didn't answer: " + st.error});
-    return json({ok: true, result: {updated: st.updated, total: st.total, calls: st.calls, error: st.error || null}});
+    // Dec 25 2026: the benchmark's staff lists ride along with this press (same key, same cooldown)
+    let bench = {read: 0, missing: 0};
+    try { const key = u.key_state === "ok" && u.key_sealed ? await openKey(env, u.key_sealed) : null; if (key) bench = await benchTopUp(env, u, key); }
+    catch (e) { bench = {read: 0, missing: 0, error: e.message || String(e)}; }
+    return json({ok: true, result: {updated: st.updated, total: st.total, calls: st.calls + bench.read, error: st.error || null, bench}});
   }
   // "Within your range" / "All" - the director's own (a shared member can't change it); Dec 25 2026: the on/off is gone
   if (op === "rank_set") {
@@ -1924,6 +1982,17 @@ async function doApi(env, ctx, req) {
 
   // RIVAL ROSTERS for the Roster benchmark: per company, how many employees hold each position (Torn v2
   // company/<id>/employees - the same read the Company Console made). Cached a day per company on the Hub.
+  // BENCHMARK (Dec 25 2026): the chosen companies and their saved staff lists - no Torn calls (they are read by Refresh rankings)
+  if (op === "bench") {
+    if (!u.company_type) return json({ok: true, targets: [], have: 0, total: 0});
+    const T = await benchTargets(env, u.company_id, u.company_type);
+    if (!T) return json({ok: true, targets: [], have: 0, total: 0, note: "The Hub has no company list for your type yet."});
+    const saved = await benchSaved(env, T.list.map(c => c.id));
+    const targets = T.list.map(c => Object.assign({}, c, {roster: saved[c.id] || null}));
+    const ats = targets.filter(c => c.roster).map(c => c.roster.at);
+    return json({ok: true, day: T.day, me: T.me, targets, have: ats.length, total: targets.length, oldest: ats.length ? Math.min(...ats) : null,
+      rule: {n: BENCH_N, size: BENCH_SIZE, days: BENCH_TTL / 864e5}});
+  }
   if (op === "compositions") {
     const ids = Array.isArray(b.ids) ? [...new Set(b.ids.map(Number).filter(x => Number.isInteger(x) && x > 0))].slice(0, COMP_MAX) : [];
     const out = {}; let key = null, fresh = 0;
@@ -3148,32 +3217,27 @@ const rows=Object.keys(ps).map(p=>{const sh=(st[p]||0)/n,tr=sh*my;return {pos:p,
 let diff=my-rows.reduce((t,r)=>t+r.target,0);const ord=rows.slice().sort((a,b)=>(b.targetRaw-b.target)-(a.targetRaw-a.target));let gi=0;
 while(diff!==0&&ord.length){const r=ord[gi%ord.length];if(diff>0){r.target++;diff--}else if(r.target>0){r.target--;diff++}gi++;if(gi>400)break}
 rows.forEach(r=>{r.delta=r.target-r.mine});rows.sort((a,b)=>Math.abs(b.delta)-Math.abs(a.delta)||b.target-a.target);
-return {rows,rosters:rec.rosters,myCount:my,at:rec.at,changes:rec.changes||null,firstRun:!!rec.firstRun,prevAt:rec.prevAt||null}}
-async function benchFetch(btn){btn.disabled=true;btn.textContent="Fetching…";
-try{const f=await api("field");if(!f.ok||!f.companies||!f.companies.length)throw new Error(f.error||"The Hub has no company list yet.");
-const me=f.companies.find(c=>c.id===f.mine);if(!me)throw new Error("This company isn't in the Hub's company list yet.");
-const mw=Number(me.weekly_income)||0,mr=Number(me.rating)||0;
-const ab=f.companies.filter(c=>(Number(c.weekly_income)||0)>mw&&(mr>=10?Number(c.rating)<=mr:Number(c.rating)>mr)&&(Number(c.weekly_income)>0||Number(c.daily_income)>0||Number(c.weekly_customers)>0))
-.sort((a,b)=>(Number(a.weekly_income)||0)-(Number(b.weekly_income)||0)).slice(0,6);
-if(!ab.length)throw new Error("No higher-rated companies above you in the Hub's company list.");
-const res=await api("compositions",{ids:ab.map(c=>c.id)});if(!res.ok)throw new Error(res.error||"The Hub could not read the rival rosters.");
-const rosters=[];ab.forEach(t=>{const r=res.rosters&&res.rosters[t.id];if(r&&r.count)rosters.push({id:t.id,name:t.name,rating:t.rating,weekly:t.weekly_income,count:r.count,comp:r.comp})});
-if(!rosters.length)throw new Error("No rival rosters could be read.");
+return {rows,rosters:rec.rosters,total:rec.total||null,myCount:my,at:rec.at,changes:rec.changes||null,firstRun:!!rec.firstRun,prevAt:rec.prevAt||null}}
+async function benchFetch(btn){btn.disabled=true;btn.textContent="Loading…";
+/* Dec 25 2026: the benchmark is the Hub's top companies by weekly income per employee at your star and the next, within 2 staff of your size (op bench) - their staff lists are read by Refresh rankings, so this costs no Torn calls */
+try{const res=await api("bench");if(!res.ok)throw new Error(res.error||"The Hub could not load the benchmark.");
+const rosters=[];(res.targets||[]).forEach(t=>{const r=t.roster;if(r&&r.count)rosters.push({id:t.id,name:t.name,rating:t.rating,weekly:t.weekly,count:r.count,comp:r.comp})});
+if(!rosters.length)throw new Error((res.total?"None of the "+res.total+" benchmark companies have been read yet":"No benchmark companies yet")+" - press Refresh rankings on the Rankings tab.");
 const prev=benchGet(),before=benchCalc(prev),pt={};if(before)before.rows.forEach(r=>{pt[r.pos]=r.target});
-const out={at:Date.now(),rosters,prevTargets:pt,prevAt:prev?prev.at:null,sampled:rosters.length},after=benchCalc(out),ch=[];
+const out={at:Date.now(),rosters,prevTargets:pt,prevAt:prev?prev.at:null,sampled:rosters.length,total:res.total},after=benchCalc(out),ch=[];
 if(after&&before){after.rows.forEach(r=>{const w=pt[r.pos];if(w===undefined&&r.target>0)ch.push({pos:r.pos,from:0,to:r.target});else if(w!==undefined&&w!==r.target)ch.push({pos:r.pos,from:w,to:r.target})});
 Object.keys(pt).forEach(p=>{if(!after.rows.some(r=>r.pos===p)&&pt[p]>0)ch.push({pos:p,from:pt[p],to:0})})}
 out.changes=ch;out.firstRun=!before;try{localStorage.setItem(benchKey(),JSON.stringify(out))}catch(e){}}
 catch(e){say(e.message,false)}if(TAB==="employees"||TAB==="rankings")draw()}
 function benchCard(){const box=el("div","card"),b=benchCalc(benchGet());
-const fb=el("button","b2",b?"Refresh compositions":"Fetch rival compositions");fb.type="button";fb.onclick=()=>benchFetch(fb);
-if(!b){box.append(el("p","dim","Compare your role mix with the companies ranked above you (from the Hub's company list)."));const r=el("div","asbtns");r.append(fb);box.append(r);return box}
+const fb=el("button","b2",b?"Reload benchmark":"Load benchmark");fb.type="button";fb.onclick=()=>benchFetch(fb);
+if(!b){box.append(el("p","dim","Compare your role mix with the top companies by weekly income per employee at your star and the next one, within 2 staff of your size."));const r=el("div","asbtns");r.append(fb);box.append(r);return box}
 const diffs=b.rows.filter(r=>r.delta!==0);
 if(b.firstRun){const t=el("div","tile");t.style.marginBottom="8px";t.append(el("div","k amber","Benchmark captured"),el("div","v","First fetch: "+b.rosters.length+" compan"+(b.rosters.length===1?"y":"ies")+" sampled"),el("div","s","Fetch again later to see whether the typical role mix has shifted."));box.append(t)}
 else if(b.changes&&b.changes.length){const t=el("div","warn am");t.style.marginTop="0";t.style.marginBottom="8px";const d=el("div");d.append(el("b","","Composition changed since last fetch"));
 const l=el("div");b.changes.forEach(c=>{const s=el("span","chg",c.pos+" "+c.from+" → ");s.append(el("b",c.to>c.from?"ok":"bad",String(c.to)));l.append(s)});d.append(l,el("div","s","Higher-rated companies are running a different mix than when you last checked."));t.append(d);box.append(t)}
 else if(b.changes){const t=el("div","tile");t.style.marginBottom="8px";t.append(el("div","k ok","No change since last fetch"),el("div","v ok","Benchmark is stable"),el("div","s","The typical role mix among higher-rated companies is the same as last time"+(b.prevAt?" (checked "+agoS(b.prevAt)+" ago)":"")+"."));box.append(t)}
-const nt=el("p","dim","Averaged across "+b.rosters.length+" compan"+(b.rosters.length===1?"y":"ies")+" ranked above you, scaled to your "+b.myCount+" employees. ");nt.append(el("b",diffs.length?"amber":"ok",diffs.length?diffs.length+" role"+(diffs.length===1?"":"s")+" differ.":"Your mix already matches."));box.append(nt);
+const nt=el("p","dim","Based on "+b.rosters.length+(b.total?" of "+b.total:"")+" compan"+(b.rosters.length===1?"y":"ies")+", scaled to your "+b.myCount+" employees. ");nt.append(el("b",diffs.length?"amber":"ok",diffs.length?diffs.length+" role"+(diffs.length===1?"":"s")+" differ.":"Your mix already matches."));box.append(nt);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>You</th><th>Typical</th><th>Change</th></tr>";
 b.rows.forEach(r=>{const tr=el("tr"),ty=el("td","",String(r.target)),c=(b.changes||[]).find(x=>x.pos===r.pos);if(c)ty.append(el("span","tag am",(c.to>c.from?"▲":"▼")+" was "+c.from));ty.append(el("span","sub",(r.share*100).toFixed(0)+"% of staff"));
 const dl=el("td",r.delta>0?"ok":r.delta<0?"bad":"dim",r.delta>0?"+"+r.delta:r.delta?String(r.delta):"—");if(r.delta)dl.style.fontWeight="700";tr.append(el("td","",r.pos),el("td","",String(r.mine)),ty,dl);t.append(tr)});w.append(t);box.append(w);

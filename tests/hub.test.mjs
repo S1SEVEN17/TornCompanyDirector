@@ -741,13 +741,23 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   calls = []; const rf = await post("/api", {s: rs, op: "rank_refresh"});
   const sc = calls.filter(c => c.startsWith("/v2/company/search"));
   ok(rf.ok && rf.result.updated === 2 && rf.result.total === 77 && sc.length === 3, "Refresh rankings: one search call per star level (6, 7, 8), 2 of 77 have today's report");
+  // Dec 25 2026: the benchmark's staff lists ride along with the press (top 10 by weekly income per employee at your
+  // star and the next one, within 2 staff of your size), and are saved for 7 days
+  const bc = calls.filter(c => /^\/v2\/company\/\d+\/employees/.test(c));
+  ok(rf.result.bench && rf.result.bench.read === bc.length && bc.length > 0 && bc.length <= 10 && rf.result.calls === 3 + bc.length, "Refresh rankings also reads the benchmark's staff lists (up to 10), counted in its calls");
+  const bn = await post("/api", {s: rs, op: "bench"});
+  const me38 = bn.me, per = bn.targets.map(t => t.weekly / t.hired);
+  ok(bn.ok && bn.total === bn.targets.length && bn.total <= 10 && bn.have === bc.length && bn.targets.every(t => (t.rating === me38.rating || t.rating === me38.rating + 1) && Math.abs(t.hired - me38.hired) <= 2)
+     && per.every((v, i) => !i || per[i - 1] >= v) && bn.rule.days === 7, "op bench: your star + the next, within 2 staff, best weekly income per employee first, saved lists marked");
   const rf2 = await post("/api", {s: rs, op: "rank_refresh"});
   ok(rf2.status === 429 && rf2.retry_in > 0 && rf2.retry_in <= 120000, "Refresh rankings: once every 2 minutes");
   let rk = await post("/api", {s: rs, op: "rankings"});
   ok(rk.band && rk.band.updated === 2 && rk.band.rows.some(r => r.mine) && rk.band.me && rk.band.me.starPlace >= 1 && rk.refresh_in > 0, "rankings: the refreshed read, your row + your place at your stars");
   for (let i = 75; i < 105; i++) bandDone.add(1000 + i);
   Date.now = () => d2 + 2 * 60000 + 1000; calls = [];
-  ok((await post("/api", {s: rs, op: "rank_refresh"})).result.updated === 32, "a later refresh: 32 have the report (nothing marked unconfirmed)");
+  const rf3 = await post("/api", {s: rs, op: "rank_refresh"});
+  ok(rf3.result.updated === 32, "a later refresh: 32 have the report (nothing marked unconfirmed)");
+  ok(rf3.result.bench.read === 0 && !calls.some(c => /^\/v2\/company\/\d+\/employees/.test(c)), "a later refresh: the saved staff lists (7 days) aren't read again");
   rk = await post("/api", {s: rs, op: "rankings"});
   ok(rk.band.unconfirmed === 0 && rk.day && rk.band.day > rk.day && rk.me && rk.me.place >= 1 && rk.near.some(r => r.mine), "report day and the refreshed day are kept apart");
   // midnight: the snapshot for that report day verifies the band rows

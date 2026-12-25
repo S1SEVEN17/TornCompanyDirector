@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.13.0
-// @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, wages, hiring, finance, rankings and history. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
+// @version      0.14.0
+// @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, hiring, finance, rankings and stock. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
 // @updateURL    https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.meta.js
@@ -53,6 +53,18 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.14.0 (Dec 25 2026): SIMPLER TABS - one larger UI update the user asked for tab by tab ("I want to make a lot of UI
+ *     changes and push as one larger update."). Advisor: layout A (summary line, three tiles, Needs attention without the
+ *     "better as" tags, This week as two bars, Sunday re-rank in two lines; Role moves removed). Roster: Current = one
+ *     sortable spreadsheet grid with Mgmt always shown; Suggested = Total effectiveness / Role priority toggle, role-slot
+ *     cards with - / + applied straight away and "typical" counts, Use typical, tap an employee to force a role. The
+ *     benchmark = the top 10 by weekly income per employee at your star and the next, within 2 staff of your size, read
+ *     by the Hub with Refresh rankings and kept 7 days (op bench). Stock: Today (Start + Made - Sold = Remaining, storage
+ *     with a days-full upgrade check, inline alerts) and History (Daily / Weekly grid); price testing, production rate,
+ *     averages and the chart removed. History renamed Finance: Daily / Weekly / All time with arrows, two-colour
+ *     comparisons, the company grid, the stock flow and the staff that day; Trends removed; the old Finance tab and the
+ *     Wages tab removed. Training: one grid (+eff per N trains, Train as, Meets requirements, tap for stats). Fix:
+ *     position requirements reload after a company type change (they kept the old type's roles).
  *   - 0.13.0 (Dec 25 2026): DATA REWORK - the refresh reads Torn live (one call, the whole company) and sends the
  *     reading to the Hub (LIVE REFRESH); 1-minute refresh; a 5-minute freshness check on page load / panel opening and
  *     5-minute reads from 18:05 TCT until the day's record exists; the live reading (employees, details, applications,
@@ -242,7 +254,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.13.0';
+        return '0.14.0';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -622,15 +634,19 @@
 
         let positions = co.positions || co.position || [];
         if (!Array.isArray(positions)) positions = Object.keys(positions).map(k => Object.assign({ name: k }, positions[k]));
+        // 0.14.0: the company type's positions REPLACE what was stored (a company that changed type - e.g. Private
+        // Security Firm to Mining Corporation - kept its old roles, so the new ones never loaded and every tab treated
+        // the staff as meeting requirements they didn't have)
+        const fresh = {};
         let count = 0;
         positions.forEach(p => {
             const name = (p.name || p.title || '').trim();
             if (!name) return;
             const r = _extractReq(p);
-            settings.positions[name] = { man: r.man, int: r.int, end: r.end };
+            fresh[name] = { man: r.man, int: r.int, end: r.end };
             count++;
         });
-        if (count) saveSettings();
+        if (count) { settings.positions = fresh; settings.positionsType = typeId || null; saveSettings(); }
         return { ok: count > 0, count, company: co.name || co.company_name || ('type ' + typeId) };
     }
     async function pullRequirementsFromTorn(force) {
@@ -900,9 +916,13 @@
             // History: bring the device's copy of the Hub's stored days up to date (background, never blocks paint).
             hubSyncHistory().then(ch => { if (ch) render(); }).catch(err => logErr('history sync', err));
             // If no requirements are set yet, fill them from torn/companies (through the Hub) once.
-            if (!_reqAutoTried && Object.keys(settings.positions).every(n => {
+            // 0.14.0 (user, Dec 25 2026: "1. Yes"): also when a current employee's role has no requirements stored, or the
+            // stored ones belong to another company type (after a type change)
+            const pfT = state.data && state.data.profile ? Number(state.data.profile.company_type) || 0 : 0;
+            const roleMissing = empList().some(e => e.position && !reqStatsFor(e.position).length && !/^(director|unassigned|none)$/i.test(e.position));
+            if (!_reqAutoTried && (roleMissing || (pfT && settings.positionsType && settings.positionsType !== pfT) || Object.keys(settings.positions).every(n => {
                 const c = settings.positions[n]; return !(c.man || c.int || c.end);
-            })) {
+            }))) {
                 _reqAutoTried = true;
                 pullRequirementsFromTorn(false).then(r => { if (r && r.count) render(); }).catch(() => {});
             }
@@ -2265,6 +2285,7 @@
     #tcd-panel .tcd-select option{background:var(--card) !important;}
     #tcd-panel .tcd-flag{border-radius:9px;padding:1px 7px;font-size:10px;}
     #tcd-panel .tcd-flag.warn{background:#3a2d12 !important;color:var(--acc) !important;border:1px solid #6b4a18;}
+    #tcd-panel .tcd-flag.n{background:#22222a !important;color:#c8c8d0 !important;border:1px solid #34343c;}   /* 0.14.0 neutral tag */
     #tcd-panel .tcd-flag.bad{background:#3a1414 !important;color:var(--bad) !important;border:1px solid #7a2f2f;}
     #tcd-panel .tcd-flag.ok{background:#143a20 !important;color:#8ee6ae !important;border:1px solid #2f7a4c;}
     #tcd-panel .tcd-note{color:var(--mut) !important;}
@@ -2325,6 +2346,30 @@
     #tcd-panel.tcd-narrow .tcd-wktiles .tcd-card > .k:first-child{font-size:8.5px;letter-spacing:.3px;}
     #tcd-panel .good{color:var(--ok) !important;} #tcd-panel .bad{color:var(--bad) !important;} #tcd-panel b.amber{color:var(--acc) !important;}
     #tcd-panel .tcd-dlist{background:var(--card) !important;border:1px solid var(--edge);border-radius:12px;overflow:hidden;}
+    /* 0.14.0 SPREADSHEET GRID (Roster, Stock history, Finance, Training): one shared look. Sideways scroll with the
+       first column pinned on narrow panels (PDA); the sorted column is tinted amber; zeros greyed, penalties red. */
+    #tcd-panel .tcd-sheet-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid #2a2a31;border-radius:8px;}
+    #tcd-panel table.tcd-sheet{border-collapse:separate;border-spacing:0;width:100%;font-size:12px;font-variant-numeric:tabular-nums;}
+    #tcd-panel table.tcd-sheet th{background:#1d1d23 !important;color:#c8c8d0 !important;border:1px solid #2a2a31;padding:6px 5px;font-weight:600;white-space:nowrap;text-align:right;position:sticky;top:0;z-index:2;}
+    #tcd-panel table.tcd-sheet td{background:#1b1b21 !important;border:1px solid #2a2a31;padding:5px 5px;white-space:nowrap;text-align:right;color:#e8e8ea !important;}
+    #tcd-panel table.tcd-sheet tbody tr:nth-child(even) td{background:#17171c !important;}
+    #tcd-panel table.tcd-sheet th.l,#tcd-panel table.tcd-sheet td.l{text-align:left;}
+    #tcd-panel table.tcd-sheet th.pin,#tcd-panel table.tcd-sheet td.pin{position:sticky;left:0;z-index:1;}
+    #tcd-panel table.tcd-sheet th.pin{z-index:3;}
+    #tcd-panel table.tcd-sheet th[data-sk]{cursor:pointer;}
+    #tcd-panel table.tcd-sheet th.on{background:#33270f !important;color:#ffd28a !important;}
+    #tcd-panel table.tcd-sheet tbody tr td.on{background:#221d14 !important;}
+    #tcd-panel table.tcd-sheet tr.tot td{background:#22222a !important;font-weight:700;}
+    #tcd-panel table.tcd-sheet tr.sel td{background:#2a2414 !important;}
+    #tcd-panel table.tcd-sheet tr[data-row]{cursor:pointer;}
+    #tcd-panel table.tcd-sheet .z{color:#5a5a64 !important;}
+    #tcd-panel table.tcd-sheet .neg{color:#f87171 !important;}
+    #tcd-panel table.tcd-sheet .sub{display:block;font-size:10.5px;color:#8a8a94 !important;font-weight:400;}
+    #tcd-panel table.tcd-sheet .clip{display:inline-block;max-width:112px;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom;}
+    #tcd-panel table.tcd-sheet td.clipc{max-width:104px;overflow:hidden;text-overflow:ellipsis;}
+    #tcd-panel table.tcd-sheet td.detail{white-space:normal;text-align:left;background:#221d14 !important;}
+    #tcd-panel .tcd-sheet-detail{position:sticky;left:10px;}
+    #tcd-panel.tcd-narrow .tcd-sheet-detail{max-width:min(320px, 78vw);}
     #tcd-panel .tcd-drow{display:flex;align-items:center;gap:10px;width:100%;padding:8px 10px;background:none !important;border:0;border-top:1px solid var(--line);
         text-align:left;font:inherit;cursor:pointer;touch-action:manipulation;}
     #tcd-panel .tcd-drow:first-child{border-top:0;}
@@ -2443,16 +2488,19 @@
     }
     let panelEl = null, launcherEl = null;
     let ui = { tab: store.get('tab', 'advisor'), collapsed: store.get('collapsed', false), sort: { key: 'total', dir: -1 } };
-    const TAB_LABELS = { advisor: 'Advisor', roster: 'Roster', employee: 'Employee', training: 'Training', wages: 'Wages', applications: 'Hiring', finance: 'Finance', rankings: 'Rankings', stock: 'Stock', history: 'History', settings: 'Settings' };
+    if (ui.tab === 'finance' || ui.tab === 'wages') ui.tab = 'history';   // 0.14.0: those tabs are gone; Finance is the old History
+    // 0.14.0 (user, Dec 25 2026): History is renamed Finance (its key stays 'history' so saved tab orders keep working);
+    // the old Finance tab and the Wages tab are removed ("Wage Breakdown and Wages tabs can be removed.").
+    const TAB_LABELS = { advisor: 'Advisor', roster: 'Roster', employee: 'Employee', training: 'Training', applications: 'Hiring', rankings: 'Rankings', stock: 'Stock', history: 'Finance', settings: 'Settings' };
     // 0.9.0: 'stock' added after Finance (a saved tab order gets it at the end - Edit tabs moves it)
     // 0.11.0: 'rankings' after Finance (its ranking section moved there; a saved tab order gets it at the end - Edit tabs moves it)
-    const TAB_DEFAULT_ORDER = ['advisor', 'roster', 'employee', 'training', 'wages', 'applications', 'finance', 'rankings', 'stock', 'history', 'settings'];
+    const TAB_DEFAULT_ORDER = ['advisor', 'roster', 'employee', 'training', 'applications', 'history', 'rankings', 'stock', 'settings'];
     // TCD 0.4.0 SUITE LOOK (user, Dec 7 2026: "Create a new professional, compact, PDA/Desktop friendly UI. Utilize
     // collapsable areas where necessary, but something that follows closely to the UI of the Suite."). Tabs sit in a
     // bottom bar with an icon over a short label, as in Heart Breakers Suite. A wide panel shows all nine; a compact
     // panel shows the first four of the (drag-reorderable) tab order plus "More", which opens a grid of the rest -
     // the Suite's own pattern.
-    const TAB_ICONS = { advisor: '🧭', roster: '👥', employee: '👤', training: '🏋', wages: '💵', applications: '🤝', finance: '💰', rankings: '🏆', stock: '📦', history: '📜', settings: '⚙', more: '•••' };
+    const TAB_ICONS = { advisor: '🧭', roster: '👥', employee: '👤', training: '🏋', applications: '🤝', rankings: '🏆', stock: '📦', history: '💰', settings: '⚙', more: '•••' };
     const COMPACT_MAIN_TABS = 4;
     function barTabs() {
         const order = tabOrder();
@@ -2912,9 +2960,7 @@
         if (ui.tab === 'roster') renderRoster(body);
         else if (ui.tab === 'training') renderTraining(body);
         else if (ui.tab === 'advisor') renderAdvisor(body);
-        else if (ui.tab === 'finance') renderFinance(body);
         else if (ui.tab === 'employee') renderEmployee(body);
-        else if (ui.tab === 'wages') renderWages(body);
         else if (ui.tab === 'applications') renderHiring(body);
         else if (ui.tab === 'history') renderHistory(body);
         else if (ui.tab === 'rankings') renderRankings(body);   // 0.11.0
@@ -2996,10 +3042,13 @@
                 add(histDM(D0.day) + ': ' + ML().toLowerCase() + ' ' + (made == null ? '—' : qty(made)) + ' · sold ' + (sold == null ? '—' : qty(sold)));
             }
         } else if (tab === 'history') {
-            const h = loadHistory(); const n = Object.keys(h).filter(k => !h[k].weekly).length;
-            if (n) add(n + ' day' + (n === 1 ? '' : 's') + ' on record');
+            // 0.14.0: Finance (the old History tab) - the bank, the latest day's profit and this week's so far
+            const h = loadHistory(); const last = Object.keys(h).filter(k => !h[k].weekly).sort().pop();
+            const bank = det.company_bank ?? det.company_funds;
+            if (bank != null) add('Bank ' + moneyShort(bank));
+            if (last && h[last].netProfit != null) add(histDM(last) + ' profit ' + moneyShort(h[last].netProfit), h[last].netProfit >= 0 ? 'good' : 'bad');
             const wk = weekEndKeyFor(tornDayKey(Date.now())), W = buildWeekly(h, wk);
-            if (W) add('this week ' + moneyShort(W.profitSum) + ' profit so far', W.profitSum >= 0 ? 'good' : 'bad');
+            if (W) add('this week ' + moneyShort(W.profitSum) + ' so far', W.profitSum >= 0 ? 'good' : 'bad');
         } else if (tab === 'settings') {
             // (who is signed in is the first section right below, so the line is about this device instead)
             if (histHubOnly()) add('History not saved on this device');
@@ -3313,6 +3362,35 @@
             : `<div class="tcd-empty">No employees found.<br><br><button class="tcd-btn ghost" id="tcd-refresh">Refresh</button></div>`;
     }
 
+    // ---------- 0.14.0 spreadsheet grid helpers ----------
+    // sheetHTML({cols: [{k, label, left, pin}], rows: [{cells: [html], attrs, cls, detail}], total: [html] | null,
+    //            sortKey, dir, sortable}) -> the shared grid (see the .tcd-sheet styles). Clicking a heading with
+    // data-sk sorts; wireSheetSort(body, state, render) toggles the direction on a second click.
+    function sheetHTML(o) {
+        const cols = o.cols, on = k => o.sortable && o.sortKey === k;
+        const th = cols.map((c, i) => `<th class="${[c.left ? 'l' : '', i === 0 ? 'pin' : '', on(c.k) ? 'on' : ''].join(' ')}"${o.sortable && c.k ? ` data-sk="${escapeAttr(c.k)}"` : ''}>${c.label}${on(c.k) ? (o.dir === 1 ? ' ▲' : ' ▼') : ''}</th>`).join('');
+        const tr = (r, tot) => `<tr${tot ? ' class="tot"' : r.cls ? ` class="${r.cls}"` : ''}${r.attrs || ''}>` + r.cells.map((v, i) =>
+            `<td class="${[cols[i] && cols[i].left ? 'l' : '', cols[i] && cols[i].clip ? 'clipc' : '', i === 0 ? 'pin' : '', !tot && cols[i] && on(cols[i].k) ? 'on' : ''].join(' ')}">${v}</td>`).join('') + '</tr>'
+            + (r.detail ? `<tr class="dt"><td class="detail" colspan="${cols.length}"><div class="tcd-sheet-detail">${r.detail}</div></td></tr>` : '');
+        return `<div class="tcd-sheet-wrap"${o.id ? ` id="${o.id}"` : ''}><table class="tcd-sheet"><thead><tr>${th}</tr></thead><tbody>`
+            + o.rows.map(r => tr(r, false)).join('') + (o.total ? tr({cells: o.total}, true) : '') + '</tbody></table></div>';
+    }
+    // a number cell: zero greyed, negative red, positive with a + sign when `plus`
+    function sheetNum(v, plus) {
+        if (v === null || v === undefined || isNaN(Number(v))) return '<span class="z">—</span>';
+        const n = Number(v);
+        if (n === 0) return '<span class="z">0</span>';
+        if (n < 0) return `<span class="neg">−${fmt(-n)}</span>`;
+        return (plus ? '+' : '') + fmt(n);
+    }
+    function wireSheetSort(body, st, defaults) {
+        body.querySelectorAll('table.tcd-sheet th[data-sk]').forEach(th => th.addEventListener('click', () => {
+            const k = th.dataset.sk;
+            if (st.key === k) st.dir *= -1; else { st.key = k; st.dir = (defaults && defaults[k]) || -1; }
+            render();
+        }));
+    }
+
     // ---------- Roster ----------
     const ROSTER_ACCESSORS = {
         name:    e => (e.name || e.id || '').toLowerCase(),
@@ -3344,138 +3422,58 @@
         renderCurrentRoster(body, tabs); wireViews();
     }
 
+    // 0.14.0 CURRENT ROSTER (user, Dec 25 2026): "Current Roster data needs to be spreadsheet like.", "Current Roster
+    // needs to be sortable by each column also." and, for Management, "Always show." (Torn leaves `management` out of the
+    // breakdown when it is zero, so a missing value shows as 0). Three tiles, then one grid: Name, Position, Eff and every
+    // part that makes it up, and Seen. Click a heading to sort, again to reverse. On a narrow panel (PDA) the grid
+    // swipes sideways with the Name column pinned. ▲ = below the position's base requirements (reported stats).
     function renderCurrentRoster(body, tabs) {
         const emps = empList();
         emps.forEach(e => {
             const eff = e.effectiveness || {};
             e._total = eff.total ?? 0; e._last = (e.last_action && e.last_action.timestamp) || 0;
             e._addiction = eff.addiction ?? 0; e._inact = eff.inactivity ?? 0;
+            e._below = reqStatsFor(e.position).some(r => belowReq(e[STAT_FIELD[r.stat]], r.req));
         });
-        const acc = ROSTER_ACCESSORS[ui.sort.key] || ROSTER_ACCESSORS.total;
+        if (!ui.sort || !ROSTER_ACCESSORS[ui.sort.key]) ui.sort = { key: 'total', dir: -1 };
+        const acc = ROSTER_ACCESSORS[ui.sort.key];
         emps.sort((a, b) => { const av = acc(a), bv = acc(b); return av < bv ? -ui.sort.dir : av > bv ? ui.sort.dir : 0; });
-
-        const avg = Math.round(emps.reduce((t,e)=>t+e._total,0)/emps.length);
-        const watch = emps.filter(e=>e._total<40||e._addiction<=-5).length;
-        // Column totals, and what effectiveness would look like without the debuffs.
-        // Addiction and inactivity are stored as negative values, so subtracting the
-        // debuff sum from the total gives the debuff-free figure.
         const sumOf = f => emps.reduce((t, e) => t + (Number(f(e)) || 0), 0);
         const eOf = e => e.effectiveness || {};
-        const tAddict = sumOf(e => e._addiction);
-        const tInact  = sumOf(e => e._inact);
-        const tDebuff = tAddict + tInact;
-        const tTotal  = sumOf(e => e._total);
-        const avgClean = Math.round((tTotal - tDebuff) / emps.length);
+        const tAddict = sumOf(e => e._addiction), tInact = sumOf(e => e._inact), tTotal = sumOf(e => e._total);
+        const avg = Math.round(tTotal / emps.length), avgClean = Math.round((tTotal - tAddict - tInact) / emps.length);
+        const pf = (state.data && state.data.profile) || {};
+        const cap = Number(pf.employees_capacity) || null;
+        const below = emps.filter(e => e._below).map(e => e.name || String(e.id));
+        const tile = (k, v, cls, sub) => `<div class="tcd-card"><div class="k">${k}</div><div class="v ${cls || ''}">${v}</div>${sub ? `<div class="k" style="margin-top:2px;text-transform:none;letter-spacing:0;">${sub}</div>` : ''}</div>`;
+        const tiles = `<div class="tcd-cards" style="grid-template-columns:repeat(3,1fr);">
+            ${tile('Employees', cap ? emps.length + ' of ' + cap : String(emps.length), '', cap ? (cap - emps.length > 0 ? (cap - emps.length) + ' place' + (cap - emps.length === 1 ? '' : 's') + ' free' : 'full') : '')}
+            ${tile('Avg effectiveness', avg, 'amber', avgClean !== avg ? avgClean + ' without penalties' : 'no penalties')}
+            ${tile('Below requirements', below.length, below.length ? '' : 'good', below.length ? escapeHTML(below.slice(0, 3).join(', ') + (below.length > 3 ? ' +' + (below.length - 3) : '')) : 'everyone meets them')}
+        </div>`;
         const cols = [
-            ['name','Name','',0], ['position','Position','',0], ['total','Eff','num',1],
-            ['ws','WS','num',1], ['settle','Settle','num',1], ['merit','Merit','num',1],
-            ['edu','Edu','num',1], ['mgmt','Mgmt','num',1], ['addict','Addict','num',1],
-            ['inact','Inact','num',1], ['last','Seen','num',1],
+            { k: 'name', label: 'Name', left: 1 }, { k: 'position', label: 'Position', left: 1, clip: 1 }, { k: 'total', label: 'Eff' },
+            { k: 'ws', label: 'Stats' }, { k: 'settle', label: 'Settled' }, { k: 'merit', label: 'Merits' }, { k: 'edu', label: 'Edu' },
+            { k: 'mgmt', label: 'Mgmt' }, { k: 'addict', label: 'Addict' }, { k: 'inact', label: 'Inactive' }, { k: 'last', label: 'Seen' },
         ];
-        const head = cols.map(([k,label,cls]) => {
-            const arrow = ui.sort.key === k ? (ui.sort.dir === 1 ? ' ▲' : ' ▼') : '';
-            return `<th class="${cls}" data-k="${k}">${label}${arrow}</th>`;
-        }).join('');
-        const rows = emps.map(e => {
-            const eff = e.effectiveness || {};
-            const flags = [];
-            if (e._total < 40) flags.push('<span class="tcd-flag bad">low</span>');
-            if (e._addiction <= -5) flags.push('<span class="tcd-flag bad">addicted</span>');
-            if (e._last && (Math.floor(Date.now()/1000) - e._last) >= 86400) flags.push('<span class="tcd-flag warn">inactive</span>');
-            return `<tr>
-                <td>${escapeHTML(e.name||e.id)}${flags.join('')}</td>
-                <td>${escapeHTML(e.position||'—')}</td>
-                <td class="num" style="color:${effColor(e._total)} !important;font-weight:700;">${e._total}</td>
-                <td class="num">${eff.working_stats ?? '—'}</td>
-                <td class="num">${eff.settled_in ?? '—'}</td>
-                <td class="num">${eff.merits ?? '—'}</td>
-                <td class="num">${eff.director_education ?? '—'}</td>
-                <td class="num">${eff.management ?? '—'}</td>
-                <td class="num" style="color:${e._addiction<0?'#f87171':'#e8e8ea'} !important;">${e._addiction||0}</td>
-                <td class="num" style="color:${e._inact<0?'#f87171':'#e8e8ea'} !important;">${e._inact||0}</td>
-                <td class="num">${ago(e._last)}</td></tr>`;
-        }).join('');
-        // v1.88.0: narrow panel = one card per employee (Eff large, the other eight
-        // columns as labelled cells), a Totals card last, and a "Sort by" menu plus a
-        // reverse button in place of the sortable headers (same ui.sort). A wide panel
-        // keeps the table below. Nothing is dropped in either layout.
-        const rCell = (k, v, style) => `<div class="tcd-hcell"><div class="k">${k}</div><div class="v"${style ? ` style="${style}"` : ''}>${v}</div></div>`;
-        const red = n => (n < 0 ? 'color:#f87171 !important;' : '');
-        const rosterCards = !ui.narrow ? '' : `
-            <div class="tcd-hsortbar">
-                <label class="tcd-hsort">Sort by <select class="tcd-select" id="tcd-ros-sortsel">${
-                    cols.map(([k, label]) => `<option value="${k}" ${ui.sort.key === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
-                <button type="button" class="tcd-hic" id="tcd-ros-dir" title="Reverse the order" aria-label="Reverse the order">${ui.sort.dir === 1 ? '▲' : '▼'}</button>
-            </div>
-            <div class="tcd-hgrid" style="margin-bottom:8px;">${emps.map(e => {
-                const eff = e.effectiveness || {};
-                const flags = [];
-                if (e._total < 40) flags.push('<span class="tcd-flag bad">low</span>');
-                if (e._addiction <= -5) flags.push('<span class="tcd-flag bad">addicted</span>');
-                if (e._last && (Math.floor(Date.now()/1000) - e._last) >= 86400) flags.push('<span class="tcd-flag warn">inactive</span>');
-                return `<div class="tcd-hcard">
-                    <div class="tcd-hc-top" style="flex-wrap:nowrap;">
-                        <div class="tcd-hc-name"><b style="font-size:13.5px;">${escapeHTML(e.name||e.id)}</b>${flags.join('')}<div class="tcd-hc-dim">${escapeHTML(e.position||'—')}</div></div>
-                        <div class="tcd-hc-eff"><div class="k">Eff</div><div class="n" style="color:${effColor(e._total)} !important;">${e._total}</div></div>
-                    </div>
-                    <div class="tcd-hc4">
-                        ${rCell('WS', eff.working_stats ?? '—')}${rCell('Settle', eff.settled_in ?? '—')}${rCell('Merit', eff.merits ?? '—')}${rCell('Edu', eff.director_education ?? '—')}
-                        ${rCell('Mgmt', eff.management ?? '—')}${rCell('Addict', e._addiction||0, red(e._addiction))}${rCell('Inact', e._inact||0, red(e._inact))}${rCell('Seen', ago(e._last))}
-                    </div></div>`;
-            }).join('')}
-                <div class="tcd-hcard tot">
-                    <div class="tcd-hc-top" style="flex-wrap:nowrap;">
-                        <div class="tcd-hc-name"><b style="font-size:13.5px;color:#f0a020 !important;">Totals</b><div class="tcd-hc-dim">Sum of each column</div></div>
-                        <div class="tcd-hc-eff"><div class="k">Eff</div><div class="n" style="color:${effColor(avg)} !important;">${fmt(tTotal)}</div></div>
-                    </div>
-                    <div class="tcd-hc4">
-                        ${rCell('WS', fmt(sumOf(e => eOf(e).working_stats)))}${rCell('Settle', fmt(sumOf(e => eOf(e).settled_in)))}${rCell('Merit', fmt(sumOf(e => eOf(e).merits)))}${rCell('Edu', fmt(sumOf(e => eOf(e).director_education)))}
-                        ${rCell('Mgmt', fmt(sumOf(e => eOf(e).management)))}${rCell('Addict', fmt(tAddict), red(tAddict))}${rCell('Inact', fmt(tInact), red(tInact))}${rCell('Seen', '—')}
-                    </div></div>
-            </div>`;
-        body.innerHTML = tabs + `
-            <div class="tcd-cards tcd-t3" style="grid-template-columns:repeat(4,1fr);margin-bottom:10px;">
-                <div class="tcd-card"><div class="k">Employees</div><div class="v amber">${emps.length}</div></div>
-                <div class="tcd-card"><div class="k">Avg effectiveness</div><div class="v" style="color:${effColor(avg)} !important;">${avg}</div></div>
-                <div class="tcd-card"><div class="k">On watchlist</div><div class="v ${watch?'bad':'good'}">${watch}</div></div>
-                <div class="tcd-card wide-n"><div class="k">Debuff cost</div>
-                    <div class="v ${tDebuff<0?'bad':'good'}">${fmt(tDebuff)}</div>
-                    <div class="k" style="margin-top:2px;">${tDebuff<0?`avg ${avg} &rarr; ${avgClean} without`:'none active'}</div></div>
-            </div>
-            ${ui.narrow ? rosterCards : `<div style="padding-bottom:6px;">
-            <table class="tcd-tbl"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody>
-            <tfoot><tr style="border-top:2px solid #34343c;">
-                <td style="font-weight:700;color:#f0a020;">Totals</td>
-                <td></td>
-                <td class="num" style="font-weight:700;color:${effColor(avg)} !important;">${fmt(tTotal)}</td>
-                <td class="num">${fmt(sumOf(e => eOf(e).working_stats))}</td>
-                <td class="num">${fmt(sumOf(e => eOf(e).settled_in))}</td>
-                <td class="num">${fmt(sumOf(e => eOf(e).merits))}</td>
-                <td class="num">${fmt(sumOf(e => eOf(e).director_education))}</td>
-                <td class="num">${fmt(sumOf(e => eOf(e).management))}</td>
-                <td class="num" style="font-weight:700;color:${tAddict<0?'#f87171':'#e8e8ea'} !important;">${fmt(tAddict)}</td>
-                <td class="num" style="font-weight:700;color:${tInact<0?'#f87171':'#e8e8ea'} !important;">${fmt(tInact)}</td>
-                <td></td>
-            </tr></tfoot></table></div>`}
-            <div style="border-top:1px solid #2a2a31;margin-top:2px;padding-top:8px;">
-                <div class="tcd-note"><b>WS</b>=working stats · <b>Mgmt</b>=management · <b>Inact</b>=inactivity debuff. The <b>Totals</b> row sums each column, and <b>Debuff cost</b> shows what average effectiveness would be without addiction and inactivity. Breakdown is Torn's own data.${ui.narrow ? '' : ' Click any header to sort.'}</div>
-            </div>`;
-        body.querySelectorAll('th[data-k]').forEach(th => th.addEventListener('click', () => {
-            const k = th.dataset.k;
-            if (ui.sort.key === k) ui.sort.dir *= -1; else ui.sort = { key: k, dir: (k==='name'||k==='position') ? 1 : -1 };
-            render();
-        }));
-        // v1.88.0: narrow layout sort controls (same ui.sort as the table headers). The
-        // Refresh button that sat under the table moved to the panel header.
-        const rosSel = body.querySelector('#tcd-ros-sortsel');
-        if (rosSel) rosSel.addEventListener('change', () => {
-            const k = rosSel.value;
-            ui.sort = { key: k, dir: (k==='name'||k==='position') ? 1 : -1 };
-            render();
-        });
-        const rosDir = body.querySelector('#tcd-ros-dir');
-        if (rosDir) rosDir.addEventListener('click', () => { ui.sort.dir *= -1; render(); });
-        
+        const rows = emps.map(e => { const eff = eOf(e);
+            return { cells: [
+                `<b>${escapeHTML(e.name || e.id)}</b>${e._below ? ' <span style="color:#f0a020 !important;" title="below requirements">▲</span>' : ''}`,
+                `<span title="${escapeAttr(e.position || '')}">${escapeHTML(e.position || '—')}</span>`,
+                `<b>${fmt(e._total)}</b>`,
+                sheetNum(eff.working_stats ?? 0, true), sheetNum(eff.settled_in ?? 0, true), sheetNum(eff.merits ?? 0, true),
+                sheetNum(eff.director_education ?? 0, true), sheetNum(eff.management ?? 0, true),
+                sheetNum(e._addiction), sheetNum(e._inact),
+                e._last ? ago(e._last) : '—',
+            ] }; });
+        const total = ['Totals', '', fmt(tTotal), sheetNum(sumOf(e => eOf(e).working_stats), true), sheetNum(sumOf(e => eOf(e).settled_in), true),
+            sheetNum(sumOf(e => eOf(e).merits), true), sheetNum(sumOf(e => eOf(e).director_education), true), sheetNum(sumOf(e => eOf(e).management), true),
+            sheetNum(tAddict), sheetNum(tInact), ''];
+        body.innerHTML = tabs + tiles
+            + `<div class="tcd-note" style="margin:8px 0 4px;">Click a column heading to sort, again to reverse.${ui.narrow ? ' Swipe sideways for more columns.' : ''}</div>`
+            + sheetHTML({ cols, rows, total, sortKey: ui.sort.key, dir: ui.sort.dir, sortable: true })
+            + `<div class="tcd-note" style="margin-top:6px;"><span style="color:#f0a020 !important;">▲</span> below requirements · penalties in red · Eff = Stats + Settled + Merits + Edu + Mgmt, minus Addict and Inactive.</div>`;
+        wireSheetSort(body, ui.sort, { name: 1, position: 1 });
     }
 
     // ---------------------------------------------------------------------
@@ -3591,6 +3589,29 @@
     }
 
     // ---------- Suggested roster ----------
+    // 0.14.0 SUGGESTED ROSTER (user, Dec 25 2026): "Optimization mode can just be a simple toggle button between Total
+    // Effectiveness and Role Priority", "Benchmark vs higher-rated companies can be simplified", "Role Slots can be updated
+    // to take up less room", "Descriptive text in screenshots can be removed", and from the suggestion list "2. Yes" (tap
+    // an employee to force a role, instead of a dropdown on every row) and "3. Yes" (the − / + slot controls apply
+    // straight away - no Apply button). Role slots and the benchmark are one list of small cards: "now N · typical T".
+    // The tiles and the Assignment table are unchanged otherwise.
+    let _benchMem = null, _benchBusy = null, _benchErr = '';
+    function loadBench(force) {
+        if (_benchBusy) return _benchBusy;
+        if (!force && _benchMem && _benchMem.view === HUB_VIEW && Date.now() - _benchMem.at < 10 * 60000) return Promise.resolve(_benchMem);
+        const gen = _viewGen;
+        // [Hub API call - TornCompanyDirector] op bench: the benchmark companies and their saved staff lists (no Torn calls)
+        _benchBusy = hubApi('bench').then(d => {
+            if (gen !== _viewGen) return null;
+            if (!d || !d.ok) throw new Error((d && d.error) || 'The Hub refused the request.');
+            const rosters = (d.targets || []).filter(t => t.roster && t.roster.count).map(t => ({ id: t.id, name: t.name, rating: t.rating, weekly: t.weekly, count: t.roster.count, comp: t.roster.comp }));
+            _benchMem = { view: HUB_VIEW, at: Date.now(), rosters, total: d.total || 0, oldest: d.oldest || null };
+            // compositionBenchmark() reads this shape (rosters with count + comp)
+            store.set('compositions', { at: d.oldest || Date.now(), rosters, total: d.total || 0, src: 'bench' });
+            _benchErr = ''; return _benchMem;
+        }).catch(e => { _benchErr = e.message || String(e); return null; }).finally(() => { _benchBusy = null; });
+        return _benchBusy;
+    }
     function renderSuggestedRoster(body, tabs) {
         const cfg = rosterPlanCfg();
         const positions = rosterOrder();
@@ -3598,62 +3619,42 @@
             body.innerHTML = tabs + `<div class="tcd-note">Stat requirements haven't loaded yet. <button class="tcd-btn ghost" id="tcd-req-retry">Load requirements</button></div>`;
             return;
         }
+        if (!_benchMem && !_benchBusy && !_benchErr) loadBench().then(() => { if (ui.tab === 'roster' && ui.rosterView === 'suggested') render(); });
         const plan = buildSuggestedRoster();
         const emps = empList();
         const curCount = {};
         emps.forEach(e => { curCount[e.position] = (curCount[e.position] || 0) + 1; });
-
-        // Priority list — drag rows to reorder; highest priority sits at the top.
-        const slotRows = positions.map((p, i) => {
-            const planned = cfg.slots[p];
-            const val = (planned === undefined || planned === '') ? (curCount[p] || 0) : planned;
-            return `<tr class="tcd-prio-row" data-pos="${escapeAttr(p)}" draggable="${cfg.usePriority}" style="cursor:${cfg.usePriority?'grab':'default'};">
-                <td style="color:#8a8a94;width:26px;">${cfg.usePriority ? '⠿' : ''}</td>
-                <td>${cfg.usePriority ? `<span class="tcd-flag ${i===0?'ok':'warn'}">#${i+1}</span> ` : ''}${escapeHTML(p)}
-                    <div style="color:#8a8a94;font-size:10px;">now: ${curCount[p] || 0}${cfg.usePriority ? ` · weight ×${priorityWeight(p).toFixed(1)}` : ''}</div></td>
-                <td><input class="tcd-input tcd-slot" data-pos="${escapeAttr(p)}" type="number" min="0" max="50" value="${val}" style="width:70px;"></td>
-            </tr>`;
-        }).join('');
+        const bench = _benchMem && _benchMem.rosters.length ? compositionBenchmark() : null;
+        const typical = {}; if (bench) bench.rows.forEach(r => { typical[r.pos] = r.target; });
+        const slotVal = p => { const v = cfg.slots[p]; return (v === undefined || v === '') ? (curCount[p] || 0) : Number(v) || 0; };
 
         let resultHTML = '';
         if (plan && plan.rows.length) {
             const moves = plan.rows.filter(r => r.to && r.to !== r.from);
             const totalSlots = plan.slotList.length;
-            const rows = plan.rows.slice().sort((a, b) => (b.delta ?? -1e9) - (a.delta ?? -1e9)).map(r => {
-                const id = String(r.id);
-                const pin = cfg.pins[id] || '';
-                return `<tr>
-                    <td>${escapeHTML(r.name)}</td>
-                    <td>${escapeHTML(r.from)}</td>
-                    <td>
-                        <select class="tcd-select tcd-pin" data-id="${escapeAttr(id)}" style="width:160px;${r.to && r.to !== r.from ? 'border-color:#f0a020;' : ''}">
-                            <option value="">${r.to ? escapeHTML(r.to) : 'unassigned'} — auto</option>
-                            ${positions.map(p => `<option value="${escapeAttr(p)}" ${pin === p ? 'selected' : ''}>force: ${escapeHTML(p)}</option>`).join('')}
-                        </select>
-                        ${pin ? '<span class="tcd-flag ok">forced</span>' : ''}
-                    </td>
-                    <td class="num">${r.nowEff}</td>
-                    <td class="num">${r.newEff === null ? '—' : fmt(r.newEff)}</td>
-                    <td class="num" style="color:${(r.delta ?? 0) > 0 ? '#4ade80' : (r.delta ?? 0) < 0 ? '#f87171' : '#a6a6b0'} !important;">${r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta)}</td>
-                </tr>`;
-            }).join('');
-            // v1.88.0: narrow panel = one card per employee. The "To" menu keeps the
-            // tcd-pin class and data-id, so the existing change handler drives it.
-            const sugCards = !ui.narrow ? '' : plan.rows.slice().sort((a, b) => (b.delta ?? -1e9) - (a.delta ?? -1e9)).map(r => {
-                const id = String(r.id), pin = cfg.pins[id] || '', moved = r.to && r.to !== r.from;
+            const pick = ui.sugPick || null;
+            const pinSel = (id, r) => `<select class="tcd-select tcd-pin" data-id="${escapeAttr(id)}" style="width:100%;max-width:220px;">
+                    <option value="">${r.to ? escapeHTML(r.to) : 'unassigned'} — auto</option>
+                    ${positions.map(p => `<option value="${escapeAttr(p)}" ${cfg.pins[id] === p ? 'selected' : ''}>force: ${escapeHTML(p)}</option>`).join('')}
+                </select>`;
+            const toTxt = (id, r) => `<span style="${r.to && r.to !== r.from ? 'color:#f0a020 !important;font-weight:700;' : ''}">${r.to ? escapeHTML(r.to) : 'unassigned'}</span>${cfg.pins[id] ? '<span class="tcd-flag ok">forced</span>' : ''}`;
+            const dCol = r => (r.delta ?? 0) > 0 ? '#4ade80' : (r.delta ?? 0) < 0 ? '#f87171' : '#a6a6b0';
+            const sorted = plan.rows.slice().sort((a, b) => (b.delta ?? -1e9) - (a.delta ?? -1e9));
+            const rows = sorted.map(r => { const id = String(r.id), on = pick === id;
+                return `<tr data-pick="${escapeAttr(id)}" style="cursor:pointer;${on ? 'background:#2a2414;' : ''}">
+                    <td>${escapeHTML(r.name)}</td><td>${escapeHTML(r.from)}</td>
+                    <td>${on ? pinSel(id, r) : toTxt(id, r)}</td>
+                    <td class="num">${r.nowEff}</td><td class="num">${r.newEff === null ? '—' : fmt(r.newEff)}</td>
+                    <td class="num" style="color:${dCol(r)} !important;">${r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta)}</td></tr>`; }).join('');
+            const sugCards = !ui.narrow ? '' : sorted.map(r => {
+                const id = String(r.id), on = pick === id, moved = r.to && r.to !== r.from;
                 const c = (k, v, style) => `<div class="tcd-hcell"><div class="k">${k}</div><div class="v"${style ? ` style="${style}"` : ''}>${v}</div></div>`;
-                return `<div class="tcd-hcard" style="${moved ? 'border-color:#f0a020;' : ''}">
+                return `<div class="tcd-hcard" data-pick="${escapeAttr(id)}" style="cursor:pointer;${moved || on ? 'border-color:#f0a020;' : ''}">
                     <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;"><b style="font-size:13.5px;">${escapeHTML(r.name)}</b>
-                        <span class="tcd-hc-dim">from ${escapeHTML(r.from)}</span>${pin ? '<span class="tcd-flag ok" style="margin-left:0;">forced</span>' : ''}</div>
-                    <label class="tcd-hc-dim" style="display:flex;align-items:center;gap:8px;">To
-                        <select class="tcd-select tcd-pin" data-id="${escapeAttr(id)}" style="flex:1 1 auto;min-width:0;width:auto;${moved ? 'border-color:#f0a020;' : ''}">
-                            <option value="">${r.to ? escapeHTML(r.to) : 'unassigned'} — auto</option>
-                            ${positions.map(p => `<option value="${escapeAttr(p)}" ${pin === p ? 'selected' : ''}>force: ${escapeHTML(p)}</option>`).join('')}
-                        </select></label>
-                    <div class="tcd-hc3">${c('Eff now', r.nowEff)}${c('Eff after', r.newEff === null ? '—' : fmt(r.newEff))}${c('Change', r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta),
-                        `color:${(r.delta ?? 0) > 0 ? '#4ade80' : (r.delta ?? 0) < 0 ? '#f87171' : '#a6a6b0'} !important;`)}</div>
-                </div>`;
-            }).join('');
+                        <span class="tcd-hc-dim">from ${escapeHTML(r.from)}</span></div>
+                    <div class="tcd-hc-dim" style="margin:2px 0 4px;">To ${on ? pinSel(id, r) : toTxt(id, r)}</div>
+                    <div class="tcd-hc3">${c('Eff now', r.nowEff)}${c('Eff after', r.newEff === null ? '—' : fmt(r.newEff))}${c('Change', r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta), 'color:' + dCol(r) + ' !important;')}</div>
+                </div>`; }).join('');
             const gain = plan.totalNew - plan.totalNow;
             resultHTML = `
                 <div class="tcd-cards" style="grid-template-columns:repeat(4,1fr);margin:10px 0;">
@@ -3663,180 +3664,84 @@
                     <div class="tcd-card"><div class="k">Change</div><div class="v ${gain>=0?'good':'bad'}">${gain>=0?'+':''}${fmt(gain)}</div></div>
                 </div>
                 <div class="tcd-h" style="margin-top:0;">Assignment ${moves.length ? `<span class="tcd-flag warn">${moves.length} move${moves.length===1?'':'s'}</span>` : '<span class="tcd-flag ok">already optimal</span>'}</div>
-                ${ui.narrow ? `<div class="tcd-hgrid">${sugCards}</div>` : `<table class="tcd-tbl"><thead><tr><th>Employee</th><th>From</th><th>To</th><th class="num">Eff now</th><th class="num">Eff after</th><th class="num">Δ</th></tr></thead>
+                <div class="tcd-note" style="margin-bottom:4px;">Tap an employee to force a role.</div>
+                ${ui.narrow ? `<div class="tcd-hgrid">${sugCards}</div>` : `<table class="tcd-tbl" data-nocards="1"><thead><tr><th>Employee</th><th>From</th><th>To</th><th class="num">Eff now</th><th class="num">Eff after</th><th class="num">Δ</th></tr></thead>
                 <tbody>${rows}</tbody></table>`}
                 ${plan.unassigned.length ? `<div class="tcd-note" style="margin-top:6px;color:#f89a9a;">Unassigned (more employees than slots): ${escapeHTML(plan.unassigned.join(', '))}</div>` : ''}`;
         } else {
-            resultHTML = `<div class="tcd-note" style="margin-top:10px;">Set at least one role slot below to generate a suggested roster.</div>`;
+            resultHTML = `<div class="tcd-note" style="margin-top:10px;">Set the role slots below to get a suggested roster.</div>`;
         }
 
-        // v1.88.0: on a wide panel, Optimisation mode + Benchmark sit beside Role slots
-        // (two columns). Only while the benchmark has NOT been fetched: once it has,
-        // it draws six-column tables that need the full width, so everything stacks as
-        // before. A narrow panel always stacks (CSS).
-        const sugSplit = !ui.narrow && !compositionBenchmark();
-        body.innerHTML = tabs + `
-            ${resultHTML}
-            ${sugSplit ? '<div class="tcd-sug-split"><div>' : ''}
-            <div class="tcd-h">Optimisation mode</div>
-            <div class="tcd-seg">
-                <button class="tcd-btn ${cfg.usePriority?'ghost':''}" id="tcd-mode-max">Maximum total effectiveness</button>
-                <button class="tcd-btn ${cfg.usePriority?'':'ghost'}" id="tcd-mode-prio">Respect role priority</button>
+        // Role slots + benchmark: one small card per role. Role priority mode adds the rank and ▲ ▼ to reorder
+        // (buttons rather than dragging, so it works the same by touch on Torn PDA).
+        const prio = cfg.usePriority;
+        const typ = p => {
+            if (!bench || typical[p] === undefined) return '';
+            const t = typical[p], n = curCount[p] || 0;
+            return ` · <span style="color:${t > n ? '#4ade80' : t < n ? '#f87171' : '#a6a6b0'} !important;">typical ${t}</span>`;
+        };
+        const cards = positions.map((p, i) => `<div class="tcd-slotcard" style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:#1b1b21;border:1px solid #2a2a31;border-radius:8px;min-width:0;">
+                ${prio ? `<span style="display:flex;flex-direction:column;gap:2px;"><button type="button" class="tcd-btn ghost tcd-prio-mv" data-pos="${escapeAttr(p)}" data-d="-1" style="min-height:18px;padding:0 6px;font-size:10px;" ${i === 0 ? 'disabled' : ''} aria-label="Higher priority">▲</button><button type="button" class="tcd-btn ghost tcd-prio-mv" data-pos="${escapeAttr(p)}" data-d="1" style="min-height:18px;padding:0 6px;font-size:10px;" ${i === positions.length - 1 ? 'disabled' : ''} aria-label="Lower priority">▼</button></span>
+                    <span class="tcd-flag ${i === 0 ? 'ok' : 'warn'}" style="margin:0;">#${i + 1}</span>` : ''}
+                <div style="flex:1;min-width:0;"><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;">${escapeHTML(p)}</div>
+                    <div class="tcd-note" style="font-size:11px;">now ${curCount[p] || 0}${typ(p)}</div></div>
+                <span style="display:inline-flex;align-items:center;border:1px solid #34343c;border-radius:7px;overflow:hidden;flex:none;">
+                    <button type="button" class="tcd-btn ghost tcd-slot-step" data-pos="${escapeAttr(p)}" data-d="-1" style="min-width:32px;padding:2px 0;border-radius:0;" aria-label="One fewer ${escapeAttr(p)}">−</button>
+                    <b style="min-width:26px;text-align:center;">${slotVal(p)}</b>
+                    <button type="button" class="tcd-btn ghost tcd-slot-step" data-pos="${escapeAttr(p)}" data-d="1" style="min-width:32px;padding:2px 0;border-radius:0;" aria-label="One more ${escapeAttr(p)}">+</button>
+                </span></div>`).join('');
+        const benchLine = bench
+            ? `Typical = ${bench.rosters.length}${_benchMem.total > bench.rosters.length ? ' of ' + _benchMem.total : ''} top companies by income per employee at your star and the next · ${ago(Math.floor((_benchMem.oldest || _benchMem.at) / 1000))} ago`
+            : _benchBusy ? '<span class="tcd-spin"></span>Loading the benchmark…'
+            : _benchErr ? 'Benchmark: ' + escapeHTML(_benchErr)
+            : (_benchMem && _benchMem.total ? 'Typical counts appear once Refresh rankings has read the benchmark companies (Rankings tab).' : 'Typical counts appear after Refresh rankings on the Rankings tab.');
+        body.innerHTML = tabs + resultHTML + `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:12px;">
+                <div style="font-weight:700;color:#f0a020 !important;font-size:13.5px;">Role slots</div>
+                <div class="tcd-seg" style="margin:0;"><button class="tcd-btn ${prio ? 'ghost' : ''}" id="tcd-mode-max" style="padding:3px 10px;">Total effectiveness</button><button class="tcd-btn ${prio ? '' : 'ghost'}" id="tcd-mode-prio" style="padding:3px 10px;">Role priority</button></div>
             </div>
-            <div class="tcd-note" style="margin-bottom:4px;">${cfg.usePriority
-                ? 'Roles higher in the list below are weighted more heavily, so the solver will sacrifice some total effectiveness to strengthen them.'
-                : 'Every role counts equally — the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected.'}</div>
-            <div class="tcd-h">Benchmark vs higher-rated companies</div>
-            <div id="tcd-comp-out"></div>
-            ${sugSplit ? '</div><div>' : ''}
-            <div class="tcd-h">Role slots${cfg.usePriority ? ' &amp; priority <span class="tcd-note">— drag to reorder, highest priority first</span>' : ' <span class="tcd-note">— ordering ignored in this mode</span>'}</div>
-            <table class="tcd-tbl" id="tcd-prio-tbl"><thead><tr><th></th><th>Position</th><th>Slots</th></tr></thead>
-            <tbody>${slotRows}</tbody></table>
-            <div class="tcd-row" style="margin-top:10px;gap:8px;flex-wrap:wrap;">
-                <button class="tcd-btn" id="tcd-plan-apply">Apply slots</button>
-                <button class="tcd-btn ghost" id="tcd-plan-mirror">Match current roster</button>
-                <button class="tcd-btn danger" id="tcd-plan-reset">Reset plan</button>
+            <div style="display:grid;grid-template-columns:${ui.narrow ? '1fr' : '1fr 1fr'};gap:6px;margin-top:8px;">${cards}</div>
+            <div class="tcd-row" style="margin-top:8px;gap:6px;flex-wrap:wrap;">
+                <button class="tcd-btn ghost" id="tcd-plan-mirror">Match current</button>
+                ${bench ? '<button class="tcd-btn ghost" id="tcd-plan-typical">Use typical</button>' : ''}
+                <button class="tcd-btn danger" id="tcd-plan-reset">Reset</button>
             </div>
-            ${sugSplit ? '</div></div>' : ''}
-            <div class="tcd-note" style="margin-top:8px;">Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your constraints. Set a role in the <b>To</b> column to force that employee; leave it on "auto" to let the optimiser choose. <b>Management bonus is held constant</b> at each employee's current value — Torn derives it from whoever holds the manager roles, and that relationship isn't exposed by the API, so a manager swap's knock-on effect isn't modelled.</div>`;
+            <div class="tcd-note" style="margin-top:8px;">${benchLine}</div>`;
 
-        // Forcing a role / excluding applies immediately.
+        // tap an employee: show the force-a-role menu on that row (tap again to close)
+        body.querySelectorAll('[data-pick]').forEach(el => el.addEventListener('click', e => {
+            if (e.target && e.target.closest && e.target.closest('select')) return;
+            const id = el.dataset.pick; ui.sugPick = ui.sugPick === id ? null : id; render();
+        }));
         body.querySelectorAll('.tcd-pin').forEach(sel => sel.addEventListener('change', () => {
             const c = rosterPlanCfg();
             if (sel.value) c.pins[sel.dataset.id] = sel.value; else delete c.pins[sel.dataset.id];
+            ui.sugPick = null; saveRosterPlan(c); render();
+        }));
+        // − / + apply straight away; the first change saves every slot as shown (so the plan starts from what you see)
+        body.querySelectorAll('.tcd-slot-step').forEach(b => b.addEventListener('click', () => {
+            const c = rosterPlanCfg();
+            positions.forEach(p => { if (c.slots[p] === undefined || c.slots[p] === '') c.slots[p] = curCount[p] || 0; });
+            c.slots[b.dataset.pos] = Math.max(0, Math.min(50, (Number(c.slots[b.dataset.pos]) || 0) + Number(b.dataset.d)));
             saveRosterPlan(c); render();
         }));
-
-        // Drag-to-reorder priority rows.
-        let dragPos = null;
-        if (cfg.usePriority) body.querySelectorAll('.tcd-prio-row').forEach(tr => {
-            tr.addEventListener('dragstart', e => { dragPos = tr.dataset.pos; tr.style.opacity = '0.4'; try { e.dataTransfer.effectAllowed='move'; } catch(x){} });
-            tr.addEventListener('dragend', () => { tr.style.opacity=''; dragPos = null; });
-            tr.addEventListener('dragover', e => { e.preventDefault(); });
-            tr.addEventListener('drop', e => {
-                e.preventDefault();
-                const target = tr.dataset.pos;
-                if (!dragPos || dragPos === target) return;
-                const c = rosterPlanCfg();
-                const order = rosterOrder().filter(p => p !== dragPos);
-                order.splice(order.indexOf(target), 0, dragPos);
-                c.order = order; saveRosterPlan(c); render();
-            });
-        });
-
-        (function renderComp(){
-            const box = body.querySelector('#tcd-comp-out'); if (!box) return;
-            const b = compositionBenchmark();
-            if (!b) {
-                box.innerHTML = `<div class="tcd-note">Compare your role mix against the companies ranked above you.
-                    Load rankings on the Finance tab first, then press the button below.</div>
-                    <div class="tcd-row" style="margin-top:6px;"><button class="tcd-btn ghost" id="comp-load">Fetch rival compositions</button></div>`;
-                return;
-            }
-            const diffs = b.rows.filter(r => r.delta !== 0);
-            // Who to move: for each surplus role, the employee who loses least by leaving
-            // it; for each shortfall, whoever gains most by taking it.
-            let moves = '';
-            if (diffs.length) {
-                const surplus = b.rows.filter(r => r.delta < 0);
-                const shortfall = b.rows.filter(r => r.delta > 0);
-                const cand = [];
-                surplus.forEach(sp => {
-                    empList().filter(e => e.position === sp.pos).forEach(e => {
-                        shortfall.forEach(sf => {
-                            const now = Number(e.effectiveness && e.effectiveness.total) || 0;
-                            const to = effInPosition(e, sf.pos);
-                            if (to === null) return;
-                            cand.push({ name: e.name || e.id, from: sp.pos, to: sf.pos, now, after: Math.round(to), delta: Math.round(to) - now });
-                        });
-                    });
-                });
-                cand.sort((a, b2) => b2.delta - a.delta);
-                const picked = [], usedEmp = {}, filled = {};
-                shortfall.forEach(sf => { filled[sf.pos] = sf.delta; });
-                cand.forEach(c => {
-                    if (usedEmp[c.name] || !(filled[c.to] > 0)) return;
-                    usedEmp[c.name] = 1; filled[c.to]--; picked.push(c);
-                });
-                moves = picked.length ? `
-                    <div class="tcd-note" style="margin:6px 0 4px;">Best employees to move, ranked by effectiveness change:</div>
-                    <table class="tcd-tbl"><thead><tr><th>Employee</th><th>From</th><th>To</th><th class="num">Eff now</th><th class="num">Eff after</th><th class="num">Δ</th></tr></thead>
-                    <tbody>${picked.map(c => `<tr>
-                        <td>${escapeHTML(c.name)}</td><td>${escapeHTML(c.from)}</td>
-                        <td style="color:#f0a020;">${escapeHTML(c.to)}</td>
-                        <td class="num">${c.now}</td><td class="num">${c.after}</td>
-                        <td class="num" style="color:${c.delta>0?'#4ade80':c.delta<0?'#f87171':'#a6a6b0'} !important;font-weight:700;">${c.delta>0?'+':''}${c.delta}</td>
-                    </tr>`).join('')}</tbody></table>` : '';
-            }
-            // Status banner: did this fetch change the benchmark, or confirm it?
-            let banner = '';
-            if (b.firstRun) {
-                banner = `<div class="tcd-card" style="margin-bottom:8px;border-color:#3a3a44;">
-                    <div class="k" style="color:#f0a020;">Benchmark captured</div>
-                    <div class="v" style="font-size:13px;">First fetch — ${b.rosters.length} compan${b.rosters.length===1?'y':'ies'} sampled</div>
-                    <div class="k" style="margin-top:2px;">Fetch again later to see whether the typical role mix has shifted.</div></div>`;
-            } else if (b.changes && b.changes.length) {
-                banner = `<div class="tcd-card" style="margin-bottom:8px;border-color:#6b5320;background:#231d10 !important;">
-                    <div class="k" style="color:#f0c060;">▲ Composition changed since last fetch</div>
-                    <div style="margin-top:5px;font-size:12px;line-height:1.7;">${b.changes.map(c => `
-                        <span style="display:inline-block;margin-right:12px;">${escapeHTML(c.pos)}
-                        <b style="color:#8a8a94;">${c.from}</b> <span style="color:#8a8a94;">&rarr;</span>
-                        <b style="color:${c.to > c.from ? '#4ade80' : '#f87171'};">${c.to}</b></span>`).join('')}</div>
-                    <div class="k" style="margin-top:4px;">Higher-rated companies are running a different mix than when you last checked.</div></div>`;
-            } else if (b.changes) {
-                banner = `<div class="tcd-card" style="margin-bottom:8px;border-color:#2c4a32;background:#122017 !important;">
-                    <div class="k" style="color:#4ade80;">■ No change since last fetch</div>
-                    <div class="v good" style="font-size:13px;">Benchmark is stable</div>
-                    <div class="k" style="margin-top:2px;">The typical role mix among higher-rated companies is the same as last time${b.prevAt ? ` (checked ${ago(Math.floor(b.prevAt/1000))} ago)` : ''}.</div></div>`;
-            }
-            box.innerHTML = banner + `
-                <div class="tcd-note" style="margin-bottom:6px;">Averaged across ${b.rosters.length} compan${b.rosters.length===1?'y':'ies'} ranked above you,
-                    scaled to your ${b.myCount} employees. ${diffs.length ? `<b style="color:#f0c060;">${diffs.length} role${diffs.length===1?'':'s'} differ.</b>` : '<b style="color:#4ade80;">Your mix already matches.</b>'}</div>
-                <table class="tcd-tbl"><thead><tr><th>Position</th><th class="num">You</th><th class="num">Typical</th><th class="num">Change</th></tr></thead>
-                <tbody>${b.rows.map(r => `<tr>
-                    <td>${escapeHTML(r.pos)}</td>
-                    <td class="num">${r.mine}</td>
-                    <td class="num">${r.target}${(() => {
-                        const c = (b.changes || []).find(x => x.pos === r.pos);
-                        return c ? ` <span class="tcd-flag warn" title="was ${c.from} at the previous fetch">${c.to > c.from ? '▲' : '▼'} was ${c.from}</span>` : '';
-                    })()}<div style="color:#8a8a94;font-size:10px;margin-top:2px;">${(r.share*100).toFixed(0)}% of staff</div></td>
-                    <td class="num" style="color:${r.delta>0?'#4ade80':r.delta<0?'#f87171':'#8a8a94'} !important;font-weight:${r.delta?'700':'400'};">${r.delta>0?'+':''}${r.delta||'—'}</td>
-                </tr>`).join('')}</tbody></table>
-                ${moves}
-                <div class="tcd-row" style="margin-top:8px;gap:8px;flex-wrap:wrap;">
-                    <button class="tcd-btn ghost" id="comp-load">Refresh compositions</button>
-                    <span class="tcd-note">from ${b.rosters.map(r=>escapeHTML(r.name)).slice(0,4).join(', ')}${b.rosters.length>4?` +${b.rosters.length-4} more`:''} · cached ${ago(Math.floor(b.at/1000))} ago</span>
-                </div>
-                <div class="tcd-note" style="margin-top:4px;">Rival work stats are usually hidden, so this compares role <i>mix</i> only — move suggestions are scored against your own employees' stats.</div>`;
-        })();
-        const cl = body.querySelector('#comp-load');
-        if (cl) cl.addEventListener('click', async () => {
-            cl.disabled = true; cl.textContent = 'Fetching…';
-            try { await fetchCompositions(true, (i, n) => { cl.textContent = `Fetching ${i}/${n}…`; }); }
-            catch (e) { alert(e.message); }
-            render();
-        });
-
-        body.querySelector('#tcd-mode-max').addEventListener('click', () => {
-            const c = rosterPlanCfg(); c.usePriority = false; saveRosterPlan(c); render();
-        });
-        body.querySelector('#tcd-mode-prio').addEventListener('click', () => {
-            const c = rosterPlanCfg(); c.usePriority = true; saveRosterPlan(c); render();
-        });
-        body.querySelector('#tcd-plan-apply').addEventListener('click', () => {
-            const c = rosterPlanCfg();
-            body.querySelectorAll('.tcd-slot').forEach(i => { c.slots[i.dataset.pos] = Math.max(0, Number(i.value) || 0); });
-            saveRosterPlan(c); render();
-        });
+        body.querySelectorAll('.tcd-prio-mv').forEach(b => b.addEventListener('click', () => {
+            const c = rosterPlanCfg(), order = rosterOrder().slice(), i = order.indexOf(b.dataset.pos), j = i + Number(b.dataset.d);
+            if (i < 0 || j < 0 || j >= order.length) return;
+            [order[i], order[j]] = [order[j], order[i]]; c.order = order; saveRosterPlan(c); render();
+        }));
+        body.querySelector('#tcd-mode-max').addEventListener('click', () => { const c = rosterPlanCfg(); c.usePriority = false; saveRosterPlan(c); render(); });
+        body.querySelector('#tcd-mode-prio').addEventListener('click', () => { const c = rosterPlanCfg(); c.usePriority = true; saveRosterPlan(c); render(); });
         body.querySelector('#tcd-plan-reset').addEventListener('click', () => {
             if (!confirm('Reset the roster plan (slots, priority order, forced roles)?')) return;
             store.del('rosterPlan'); render();
         });
         body.querySelector('#tcd-plan-mirror').addEventListener('click', () => {
-            const c = rosterPlanCfg();
-            c.slots = {};
-            positions.forEach(p => { c.slots[p] = curCount[p] || 0; });
-            saveRosterPlan(c); render();
+            const c = rosterPlanCfg(); c.slots = {}; positions.forEach(p => { c.slots[p] = curCount[p] || 0; }); saveRosterPlan(c); render();
+        });
+        const ut = body.querySelector('#tcd-plan-typical');
+        if (ut) ut.addEventListener('click', () => {
+            const c = rosterPlanCfg(); c.slots = {}; positions.forEach(p => { c.slots[p] = typical[p] !== undefined ? typical[p] : 0; }); saveRosterPlan(c); render();
         });
     }
 
@@ -3867,118 +3772,95 @@
     // ---------- Training ----------
     const MAX_DAILY_TRAINS = 20;   // Torn caps daily trains at 20
     let trainSel = { empId: '', trains: null };   // null -> use today's actual pool
+    // 0.14.0 TRAINING (user, Dec 25 2026): one grid in place of the employee dropdown, the projection cards and the
+    // priority table. Decisions: requirements reload when a role has none stored ("1. Yes"); "Trains ONLY give +50/+25
+    // primary/secondary stat. This never changes." (TRAIN_PRIMARY / TRAIN_SECONDARY); keep the current ranking - most
+    // effectiveness gained over N trains first ("3. No" to ranking by trains to the next point); keep "Train as" a
+    // different role when it gains more ("4. Yes"). The gain is UNROUNDED working-stats effectiveness over N trains
+    // (shown to two decimals so small gains don't read +0); "Train as" is the role whose +50 / +25 raises the home
+    // role's effectiveness most (a tie stays in the own role); "Meets requirements" = trains in the own role, against
+    // Torn's base requirements and the reported stats (never boosted). Tap a name for their stats against each
+    // requirement. N = today's trains (max 20) when there are any, else the saved count (10 by default).
+    const TRAIN_ABBR = { man: 'MAN', int: 'INT', end: 'END' };
+    function effPerStatRaw(stat, req) {
+        if (!req || req <= 0 || !stat || stat <= 0) return 0;
+        const sx = stat * wsBonusM(), ratio = sx / req;
+        return Math.min(45, (45 / req) * sx) + Math.max(0, 5 * (Math.log(ratio) / Math.log(2)));
+    }
+    function trainPlanFor(e, n) {
+        const home = e.position, homeReqs = reqStatsFor(home);
+        if (!homeReqs.length) return null;
+        const base = { man: Number(e.manual_labor) || 0, int: Number(e.intelligence) || 0, end: Number(e.endurance) || 0 };
+        const effHome = st => homeReqs.reduce((t, r) => t + effPerStatRaw(st[r.stat], r.req), 0);
+        const after = pos => { const rs = reqStatsFor(pos), st = Object.assign({}, base);
+            rs.forEach((r, i) => { st[r.stat] += (i === 0 ? TRAIN_PRIMARY : i === 1 ? TRAIN_SECONDARY : 0) * n; }); return st; };
+        const now = effHome(base), homeGain = effHome(after(home)) - now;
+        let best = { pos: home, gain: homeGain };
+        Object.keys(settings.positions).forEach(pos => {
+            if (pos === home || !reqStatsFor(pos).length) return;
+            const g = effHome(after(pos)) - now;
+            if (g > best.gain + 1e-9) best = { pos, gain: g };
+        });
+        const short = homeReqs.filter(r => belowReq(base[r.stat], r.req));
+        const t2r = short.length ? trainsToMeetHomeReqs(e, home, home) : null;
+        return { e, home, homeReqs, base, homeGain, best, short, trainsToReq: t2r ? t2r.trains : 0, after: after(best.pos) };
+    }
     function renderTraining(body) {
         const emps = empList();
-        if (!emps.length || !state.data) { body.innerHTML = emptyOrLoad();  return; }
+        if (!emps.length || !state.data) { body.innerHTML = emptyOrLoad(); return; }
         const det = state.data.detailed || {};
         const trains = det.trains_available;
-        // Default the projection to whoever tops the training priority list, so the
-        // tab opens on the employee the trains should actually go to.
-        if (!trainSel.empId && emps[0]) {
-            const refDefault = Math.min(MAX_DAILY_TRAINS, Number(trains) || 10);
-            const top = trainingPriority(emps, refDefault)[0];
-            trainSel.empId = (top && top.id) || emps[0].id;
+        const today = Math.min(MAX_DAILY_TRAINS, Number(trains) || 0);
+        if (trainSel.trains === null) trainSel.trains = today > 0 ? today : Math.min(MAX_DAILY_TRAINS, Number(store.get('trainCount', 10)) || 10);
+        const n = Math.max(1, Number(trainSel.trains) || 10);
+        const plans = emps.map(e => trainPlanFor(e, n));
+        if (plans.every(x => !x)) {
+            body.innerHTML = `<div class="tcd-note" style="margin-top:10px;">Stat requirements for your positions haven't loaded yet - they come from Torn's company reference data. <button class="tcd-btn ghost" id="tcd-req-retry">Load requirements</button></div>`;
+            return;
         }
-        // Short-term focus: default to the trains actually available today (max 20).
-        if (trainSel.trains === null) {
-            const t = Number(trains);
-            trainSel.trains = Math.min(MAX_DAILY_TRAINS, (!isNaN(t) && t > 0) ? t : store.get('trainCount', 10));
-        }
-
-        // Static shell (built once). The employee select and Trains input live here and
-        // are NOT rebuilt on keystroke — only #tcd-t-out below is re-rendered — so the
-        // input keeps focus while you type.
-        // Train pool defaults to the company's trains for the current day. We refresh
-        // the stored value when the day's allocation changes so it tracks the real pool.
-        const todayPool = (trains !== undefined) ? trains : 20;
-        const savedPoolDay = store.get('planPoolDay', null);
-        const nowDay = dayKey(state.fetchedAt || Date.now());
-        let poolVal = store.get('planPool', todayPool);
-        if (savedPoolDay !== nowDay || trains !== undefined && store.get('planPoolSrc', null) !== todayPool) {
-            poolVal = todayPool; store.set('planPool', poolVal); store.set('planPoolDay', nowDay); store.set('planPoolSrc', todayPool);
-        }
-        body.innerHTML = `
-            <div class="tcd-cards" style="grid-template-columns:1fr 1fr;">
-                <div class="tcd-card"><div class="k">Trains available today</div><div class="v amber">${trains!==undefined?fmt(trains):'—'}</div></div>
-                <div class="tcd-card"><div class="k">Company rating</div><div class="v">${(state.data.profile&&state.data.profile.rating)||'—'}★</div></div>
-            </div>
-            <div class="tcd-h">Per-employee projection</div>
-            <div class="tcd-row" style="align-items:center;">
-                <select class="tcd-select" id="tcd-t-emp" style="flex:3;">
-                    ${emps.map(e=>`<option value="${e.id}" ${e.id===trainSel.empId?'selected':''}>${escapeHTML(e.name||e.id)} — ${escapeHTML(e.position||'')}</option>`).join('')}
-                </select>
-                <label class="tcd-note" style="white-space:nowrap;">Trains</label>
-                <input class="tcd-input" id="tcd-t-trains" type="number" min="0" max="${MAX_DAILY_TRAINS}" step="1" value="${trainSel.trains}" style="flex:0 0 80px;">
-                <button class="tcd-btn ghost" id="tcd-t-today" style="white-space:nowrap;">Today's ${trains!==undefined?fmt(Math.min(MAX_DAILY_TRAINS,Number(trains)||0)):'—'}</button>
-            </div>
-            <div id="tcd-t-out"></div>`;
-
-        const out = body.querySelector('#tcd-t-out');
-        function renderOut() {
-            const emp = emps.find(e => e.id === trainSel.empId) || emps[0];
-            const reqs = reqStatsFor(emp.position);
-            const n = Number(trainSel.trains) || 0;
-            let proj;
-            if (!reqs.length) {
-                proj = `<div class="tcd-note" style="margin-top:10px;">Stat requirements for <b>${escapeHTML(emp.position||'—')}</b> haven't loaded yet — they come from Torn's company reference data. <button class="tcd-btn ghost" id="tcd-req-retry" style="margin-left:6px;">Load requirements</button></div>`;
-            } else {
-                const cur = projectedWorkEff(emp, emp.position);
-                const next = projectedWorkEffTrains(emp, emp.position, n);
-                const delta = next - cur;
-                const reqCards = reqs.map((r,i) => {
-                    const gain = i === 0 ? TRAIN_PRIMARY : i === 1 ? TRAIN_SECONDARY : 0;
-                    const sv = Number(emp[STAT_FIELD[r.stat]]||0);
-                    const svAfter = sv + gain * n;
-                    const roleLbl = i === 0 ? 'Primary' : i === 1 ? 'Secondary' : 'Tertiary';
-                    return `<div class="tcd-card"><div class="k">${roleLbl} · ${STAT_LABEL[r.stat]} ${gain?`(+${gain}/train)`:''}</div>
-                        <div class="v">${fmt(sv)}${n?` <span style="font-size:11px;color:#4ade80;">→ ${fmt(svAfter)}</span>`:''}</div>
-                        <div class="k" style="margin-top:3px;">req ${fmt(r.req)} · ${effPerStat(sv, r.req)}${n?` → ${effPerStat(svAfter, r.req)}`:''} eff</div></div>`;
-                }).join('');
-                proj = `
-                    <div class="tcd-cards" style="margin:10px 0 8px;">${reqCards}</div>
-                    <div class="tcd-cards" style="grid-template-columns:1fr 1fr;">
-                        <div class="tcd-card"><div class="k">Working-stats eff now</div><div class="v">${cur}</div></div>
-                        <div class="tcd-card"><div class="k">After ${fmt(n)} train${n===1?'':'s'}</div>
-                            <div class="v good">${next} <span style="font-size:12px;color:${delta>0?'#4ade80':'#a6a6b0'};">(+${delta})</span></div></div>
-                    </div>
-                    ${(() => {
-                        const t2r = trainsToMeetHomeReqs(emp, emp.position, emp.position);
-                        if (!t2r) return '';
-                        const brk = t2r.parts.map(p => `${STAT_LABEL[p.stat].slice(0,3)}: ${p.met?'met':p.trains===Infinity?'n/a':fmt(p.trains)}`).join(' · ');
-                        const headline = t2r.trains === 0 ? 'Requirements already met'
-                            : t2r.trains === Infinity ? 'Not reachable by training this role'
-                            : `${fmt(t2r.trains)} trains to meet ${escapeHTML(emp.position)} requirements`;
-                        return `<div class="tcd-card" style="margin-top:8px;"><div class="k">Trains to reach requirements</div>
-                            <div class="v ${t2r.trains===0?'good':'amber'}">${headline}</div>
-                            <div class="k" style="margin-top:3px;">${brk}</div></div>`;
-                    })()}
-                    <div class="tcd-note">Each train adds +${TRAIN_PRIMARY} ${STAT_LABEL[reqs[0].stat]}${reqs[1]?` and +${TRAIN_SECONDARY} ${STAT_LABEL[reqs[1].stat]}`:''}. Effectiveness sums your formula over both. Torn's live number can differ slightly — planning estimate.</div>`;
-            }
-
-            const refN = n > 0 ? n : Math.min(MAX_DAILY_TRAINS, Number(trains)||10);
-            const ranked = trainingPriority(emps, refN).slice(0, 10);
-            const rankHTML = ranked.length ? `
-                <div class="tcd-h">Training priority — eff gained per ${fmt(refN)} trains</div>
-                <table class="tcd-tbl"><thead><tr><th>Employee</th><th>Training position</th><th class="num">+eff</th></tr></thead>
-                <tbody>${ranked.map(r=>`<tr>
-                    <td>${escapeHTML(r.name)}${r.below?'<span class="tcd-flag warn">below req</span>':''}
-                        <div style="color:#8a8a94;font-size:10px;">${r.belowCount?`${r.belowCount}/${r.reqCount} stats short`:'reqs met'}</div></td>
-                    <td>${escapeHTML(r.suggested||'—')}${r.isHome?' <span class="tcd-flag ok">home</span>':''}</td>
-                    <td class="num"><span style="color:#4ade80;">+${fmt(r.gain)}</span><div style="color:#a6a6b0;font-size:10px;">${escapeHTML(r.parts)}</div></td></tr>`).join('')}</tbody></table>
-                <div class="tcd-note" style="margin-top:4px;">Ranked by true (unrounded) effectiveness gained across <b>both</b> required stats over the same ${fmt(refN)} trains — so an employee who has already met their secondary earns only the small above-requirement return on it and ranks below one still short on both. The per-stat breakdown under each total shows each stat's share. "Training position" is the best role to train each employee in for maximum home-role effectiveness.</div>`
-                : `<div class="tcd-note" style="margin-top:12px;">Training priorities appear once Torn's stat requirements have loaded.</div>`;
-            out.innerHTML = proj + rankHTML;
-        }
-
-        body.querySelector('#tcd-t-emp').addEventListener('change', e => { trainSel.empId = e.target.value; renderOut(); });
-        body.querySelector('#tcd-t-trains').addEventListener('input', e => {
-            trainSel.trains = Math.max(0, Math.min(MAX_DAILY_TRAINS, Number(e.target.value)||0));
-            store.set('trainCount', trainSel.trains); renderOut(); });
-        body.querySelector('#tcd-t-today').addEventListener('click', () => {
-            const t = Math.min(MAX_DAILY_TRAINS, Number(trains)||0);
-            trainSel.trains = t; store.set('trainCount', t);
-            body.querySelector('#tcd-t-trains').value = t; renderOut(); });
-        renderOut();
+        const list = plans.filter(Boolean).sort((a, b) => b.best.gain - a.best.gain);
+        const belowN = list.filter(x => x.short.length).length;
+        const tile = (k, v, cls) => `<div class="tcd-card"><div class="k">${k}</div><div class="v ${cls || ''}">${v}</div></div>`;
+        const open = ui.trainOpen || null;
+        const detail = x => {
+            const own = x.best.pos === x.home;
+            const tr = reqStatsFor(x.best.pos), hr = x.homeReqs;
+            const gainTxt = rs => rs.slice(0, 2).map((r, i) => '+' + (i === 0 ? TRAIN_PRIMARY : TRAIN_SECONDARY) + ' ' + TRAIN_ABBR[r.stat]).join(', ');
+            const bar = r => { const now = x.base[r.stat], add = x.after[r.stat] - now, p = Math.min(100, now / r.req * 100), pa = Math.min(100 - p, add / r.req * 100);
+                return `<div style="margin:6px 0;"><div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;"><span><b>${TRAIN_ABBR[r.stat]}</b> ${fmt(now)} <span style="color:#8a8a94 !important;">of ${fmt(r.req)} required</span></span>${add ? `<span style="color:#4ade80 !important;">+${fmt(add)} after ${n} trains</span>` : ''}</div>
+                    <div style="display:flex;height:8px;background:#24242b;border-radius:4px;overflow:hidden;margin-top:3px;"><div style="width:${p}%;background:#3f9be0;"></div>${add ? `<div style="width:${Math.max(pa, 0.8)}%;background:#4ade80;"></div>` : ''}</div></div>`; };
+            return (own ? `<div style="font-size:12px;">Training as <b>${escapeHTML(x.home)}</b> (their own role) gives <b>${gainTxt(tr)}</b> a train: ${n} trains add <b>+${x.homeGain.toFixed(2)}</b> effectiveness.</div>`
+                    : `<div style="font-size:12px;">Training as <b style="color:#f0a020 !important;">${escapeHTML(x.best.pos)}</b> gives <b>${gainTxt(tr)}</b> a train, so ${n} trains add <b>+${x.best.gain.toFixed(2)}</b> effectiveness, against +${x.homeGain.toFixed(2)} training as ${escapeHTML(x.home)} (${gainTxt(hr)}).</div>`)
+                + hr.map(bar).join('')
+                + (own ? '' : `<div class="tcd-note">Move them back to ${escapeHTML(x.home)} after training.</div>`);
+        };
+        const cols = [{ k: 'name', label: 'Name', left: 1 }, { k: 'ws', label: 'Stats eff' }, { k: 'gain', label: '+eff per ' + n + ' trains ▼' }, { k: 'as', label: 'Train as', left: 1 }, { k: 'req', label: 'Meets requirements' }];
+        const rows = list.map(x => { const id = String(x.e.id), on = open === id, own = x.best.pos === x.home;
+            return { attrs: ` data-row="${escapeAttr(id)}"`, cls: on ? 'sel' : '', detail: on ? detail(x) : null, cells: [
+                `<b>${escapeHTML(x.e.name || id)}</b><span class="sub">${escapeHTML(x.home)}</span>`,
+                fmt((x.e.effectiveness || {}).working_stats ?? 0),
+                `<b style="color:#4ade80 !important;">+${x.best.gain.toFixed(2)}</b>`,
+                own ? '<span class="z">own role</span>' : `<span style="color:#f0a020 !important;">${escapeHTML(x.best.pos)}</span>`,
+                !x.short.length ? '<span style="color:#4ade80 !important;">✓ met</span>'
+                    : (x.trainsToReq === Infinity ? 'not by training' : fmt(x.trainsToReq) + ' trains') + `<span class="sub" style="color:#f87171 !important;">short ${x.short.map(r => TRAIN_ABBR[r.stat]).join(', ')}</span>`,
+            ] }; });
+        body.innerHTML = `<div class="tcd-cards" style="grid-template-columns:1fr 1fr;">${tile('Trains left today', trains !== undefined ? fmt(trains) : '—', 'amber')}${tile('Below requirements', belowN + ' of ' + list.length)}</div>
+            <div class="tcd-row" style="align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 4px;">
+                <span class="tcd-note">Plan for</span>
+                <span style="display:inline-flex;align-items:center;border:1px solid #34343c;border-radius:7px;overflow:hidden;">
+                    <button type="button" class="tcd-btn ghost" id="tcd-tr-dn" style="min-width:32px;padding:2px 0;border-radius:0;" aria-label="Fewer trains">−</button>
+                    <b style="min-width:30px;text-align:center;">${n}</b>
+                    <button type="button" class="tcd-btn ghost" id="tcd-tr-up" style="min-width:32px;padding:2px 0;border-radius:0;" aria-label="More trains">+</button></span>
+                <span class="tcd-note">trains · most effectiveness gained first · tap a name for their stats</span>
+                ${today > 0 && n !== today ? `<button class="tcd-btn ghost" id="tcd-tr-today" style="padding:2px 9px;">Today's ${today}</button>` : ''}
+            </div>`
+            + sheetHTML({ cols, rows, total: null, sortable: false })
+            + `<div class="tcd-note" style="margin-top:6px;">Stats eff = effectiveness from working stats. Each train adds +${TRAIN_PRIMARY} to the role's primary stat and +${TRAIN_SECONDARY} to its secondary.</div>`;
+        body.querySelectorAll('tr[data-row]').forEach(tr => tr.addEventListener('click', () => { const id = tr.dataset.row; ui.trainOpen = ui.trainOpen === id ? null : id; render(); }));
+        const step = d => { trainSel.trains = Math.max(1, Math.min(MAX_DAILY_TRAINS, n + d)); store.set('trainCount', trainSel.trains); render(); };
+        body.querySelector('#tcd-tr-dn').addEventListener('click', () => step(-1));
+        body.querySelector('#tcd-tr-up').addEventListener('click', () => step(1));
+        const td = body.querySelector('#tcd-tr-today'); if (td) td.addEventListener('click', () => { trainSel.trains = today; store.set('trainCount', today); render(); });
     }
 
     // ---------- Advisor ----------
@@ -4223,143 +4105,77 @@
                 ${trend.delta>0?'+':''}${trend.delta}<span style="font-size:11px;color:#a6a6b0;"> from ${trend.from}</span></div></div>`
             : `<div class="tcd-card"><div class="k">Eff trend</div><div class="v" style="font-size:13px;">needs history</div></div>`;
 
-        const settling = rows.filter(r => r.settle && !r.settle.settled);
-        const settlingCount = settling.length;
-        const pendingSettle = settling.reduce((t, r) => t + r.settle.pending, 0);
-        const summary = `
-            <div class="tcd-cards tcd-adv-tiles tcd-t3" style="margin-bottom:10px;">
-                <div class="tcd-card"><div class="k">Employees</div><div class="v amber">${rows.length}</div></div>
-                <div class="tcd-card"><div class="k">Avg effectiveness</div><div class="v" style="color:${effColor(avgEff)} !important;">${avgEff}</div></div>
-                ${trendCard}
-                <div class="tcd-card"><div class="k">Need attention</div><div class="v ${attention.length?'bad':'good'}">${attention.length}</div></div>
-                <div class="tcd-card"><div class="k">Still settling in</div>
-                    <div class="v ${settlingCount?'amber':'good'}">${settlingCount||'none'}</div>
-                    <div class="k" style="margin-top:2px;">${settlingCount?`+${pendingSettle} eff pending`:''}</div></div>
-                <div class="tcd-card"><div class="k">Trains today</div><div class="v">${poolToday!==undefined&&!isNaN(poolToday)?fmt(poolToday):'—'}</div></div>
-                <div class="tcd-card wide"><div class="k">Trains to all requirements</div>
-                    <div class="v ${totalTrainsToReq?'amber':'good'}">${totalTrainsToReq?fmt(totalTrainsToReq):'all met'}</div>
-                    <div class="k" style="margin-top:2px;">${totalTrainsToReq&&daysToClear?`≈ ${fmt(daysToClear)} day${daysToClear===1?'':'s'} at today's pool`:''}${unreachable?` · ${unreachable} unreachable in-role`:''}</div></div>
-            </div>`;
-
-        const advCols = [
-            ['name', 'Employee', ''], ['pos', 'Position', ''], ['total', 'Eff', 'num'],
-            ['idle', 'Idle', 'num'], ['addict', 'Addict', 'num'], ['inact', 'Inact', 'num'],
-            ['need', 'Stats required', ''], ['treq', 'Trains to req', 'num'], ['settle', 'Settle', 'num'],
-        ];
-        const advHead = advCols.map(([k, label, cls]) => {
-            const arrow = ui.advSort.key === k ? (ui.advSort.dir === 1 ? ' ▲' : ' ▼') : '';
-            return `<th class="${cls}" data-adv="${k}">${label}${arrow}</th>`;
-        }).join('');
-        // v1.88.0: in a narrow panel the nine-column table ran off the right edge, so
-        // each flagged employee is a card with every value in a labelled cell, and a
-        // "Sort by" menu stands in for the sortable column headers. Same data, same
-        // sort state (ui.advSort). A wide panel keeps the table.
-        const narrow = !!ui.narrow;
-        const advCell = (k, v, style) => `<div class="tcd-hcell"><div class="k">${k}</div><div class="v"${style ? ` style="${style}"` : ''}>${v}</div></div>`;
-        const advSortBar = `<div class="tcd-hsortbar">
-                <label class="tcd-hsort">Sort by <select class="tcd-select" id="tcd-adv-sortsel">${
-                    [['issues', 'Issues']].concat(advCols.map(c => [c[0], c[1]])).map(([k, l]) => `<option value="${k}" ${ui.advSort.key === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-                <button type="button" class="tcd-hic" id="tcd-adv-dir" title="Reverse the order" aria-label="Reverse the order">${ui.advSort.dir === 1 ? '▲' : '▼'}</button>
-            </div>`;
-        const attentionCards = () => advSortBar + `<div class="tcd-hgrid">${attention.map(r => `<div class="tcd-hcard">
-                <div class="tcd-hc-top" style="flex-wrap:nowrap;">
-                    <div class="tcd-hc-name"><b style="font-size:13.5px;">${escapeHTML(r.name)}</b><div class="tcd-hc-dim">${escapeHTML(r.pos)}</div></div>
-                    <div class="tcd-hc-eff"><div class="k">Eff</div><div class="n" style="color:${effColor(r.total)} !important;">${r.total}</div></div>
-                </div>
-                <div>${r.issues.map(i => `<span class="tcd-flag ${i.c}" style="margin:0 4px 0 0;"${i.why ? ` title="${escapeAttr(i.why)}"` : ''}>${i.t}${i.why ? ` <span style="font-weight:400;opacity:.85;">${escapeHTML(i.why)}</span>` : ''}</span>`).join('')}</div>
-                <div class="tcd-hc3">
-                    ${advCell('Idle', r.idleDays === null ? '—' : r.idleDays + 'd')}
-                    ${advCell('Addict', r.addiction || 0, r.addiction < 0 ? 'color:#f87171 !important;' : '')}
-                    ${advCell('Inact', r.inactivity || 0, r.inactivity < 0 ? 'color:#f87171 !important;' : '')}
-                    ${advCell('Stats required', r.short.length
-                        ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]] || 0))}/${shortNum(x.req)}`).join('<br>')
-                        : 'met', r.short.length ? 'color:#f0c060 !important;line-height:1.35;' : 'color:#4ade80 !important;')}
-                    ${advCell('Trains to req', r.trainsToReq === null ? '—' : (r.trainsToReq === Infinity ? 'n/a' : fmt(r.trainsToReq)))}
-                    ${advCell('Settle', !r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80 !important;">full</span>'
-                        : `${r.settle.current}/10<div style="color:#f0c060 !important;font-size:10px;font-weight:400;">+${r.settle.pending} in ${r.settle.daysLeft}d</div>`)}
-                </div>
-            </div>`).join('')}</div>`;
-        const attentionTable = attention.length && narrow ? attentionCards() : attention.length ? `
-            <table class="tcd-tbl tcd-adv-tbl"><thead><tr>${advHead}</tr></thead><tbody>${attention.map(r => `<tr>
-                <td>${escapeHTML(r.name)}<div>${r.issues.map(i=>`<span class="tcd-flag ${i.c}" style="margin:1px 3px 0 0;"${i.why ? ` title="${escapeAttr(i.why)}"` : ''}>${i.t}${i.why ? ` <span style="font-weight:400;opacity:.85;">${escapeHTML(i.why)}</span>` : ''}</span>`).join('')}</div></td>
-                <td>${escapeHTML(r.pos)}</td>
-                <td class="num" style="color:${effColor(r.total)} !important;font-weight:700;">${r.total}</td>
-                <td class="num">${r.idleDays===null?'—':r.idleDays+'d'}</td>
-                <td class="num" style="color:${r.addiction<0?'#f87171':'#e8e8ea'} !important;">${r.addiction||0}</td>
-                <td class="num" style="color:${r.inactivity<0?'#f87171':'#e8e8ea'} !important;">${r.inactivity||0}</td>
-                <td style="color:#f0c060;">${r.short.length
-                    ? r.short.map(x => `${STAT_ABBR[x.stat]} ${shortNum(Number(r.e[STAT_FIELD[x.stat]]||0))}/${shortNum(x.req)}`).join('<br>')
-                    : '<span style="color:#4ade80;">met</span>'}</td>
-                <td class="num">${r.trainsToReq===null?'—':(r.trainsToReq===Infinity?'n/a':fmt(r.trainsToReq))}</td>
-                <td class="num">${!r.settle ? '—' : r.settle.settled ? '<span style="color:#4ade80;">full</span>'
-                    : `${r.settle.current}/10<div style="color:#f0c060;font-size:10px;">+${r.settle.pending} in ${r.settle.daysLeft}d</div>`}</td>
-            </tr>`).join('')}</tbody></table>`
-            : `<div class="tcd-card"><div class="k">Needs attention</div><div class="v good">All clear — nobody flagged</div></div>`;
-
-        const roleTable = !anyReqs
-            ? `<div class="tcd-note">Role suggestions appear once Torn's stat requirements have loaded.</div>`
-            : suggestions.length && narrow ? `<div class="tcd-hlist">${suggestions.map(s => `<div class="tcd-hrow">
-                    <div style="min-width:0;flex:1;"><b>${escapeHTML(s.name)}</b>
-                        <div class="tcd-hc-dim">now: ${escapeHTML(s.from)} <span style="color:#e8e8ea !important;">&rarr; ${escapeHTML(s.to)}</span></div></div>
-                    <div style="text-align:right;flex:none;"><div class="tcd-hc-dim">Total eff</div>
-                        <div>${s.cur} &rarr; <span style="color:#4ade80 !important;">${s.proj}</span> <b style="color:#4ade80 !important;">(+${s.gain})</b></div></div>
-                </div>`).join('')}</div>`
-            : suggestions.length ? `
-                <table class="tcd-tbl"><thead><tr><th>Employee</th><th>Move to</th><th class="num">Total eff</th></tr></thead>
-                <tbody>${suggestions.map(s=>`<tr>
-                    <td>${escapeHTML(s.name)}<div style="color:#a6a6b0;font-size:10px;">now: ${escapeHTML(s.from)}</div></td>
-                    <td>${escapeHTML(s.to)}</td>
-                    <td class="num">${s.cur} → <span style="color:#4ade80;">${s.proj}</span> <span style="color:#4ade80;font-weight:700;">(+${s.gain})</span></td>
-                </tr>`).join('')}</tbody></table>`
-            : `<div class="v good" style="font-size:14px;">Everyone's in their best position</div>`;
-
-        // Position coverage — how the roster maps onto your role mix.
-        const byPos = {};
-        rows.forEach(r => { (byPos[r.pos] = byPos[r.pos] || []).push(r); });
-        const coverage = Object.keys(byPos).sort().map(pos => {
-            const list = byPos[pos];
-            const avg = Math.round(list.reduce((t, r) => t + r.total, 0) / list.length);
-            const flagged = list.filter(r => r.issues.length).length;
-            return `<tr><td>${escapeHTML(pos)}</td><td class="num">${list.length}</td>
-                <td class="num" style="color:${effColor(avg)} !important;">${avg}</td>
-                <td class="num" style="color:${flagged?'#f0c060':'#4ade80'} !important;">${flagged}</td></tr>`;
-        }).join('');
-
-        body.innerHTML = `
-            <div class="tcd-note" style="margin-bottom:10px;">Actionable flags from current company data. Nothing here is automated — it's a checklist for you.</div>
-            ${summary}
-            <div class="tcd-h" style="margin-top:0;">Needs attention <span class="tcd-flag ${attention.length?'bad':'ok'}">${attention.length}</span></div>
-            ${attentionTable}
-            ${starOutlookHTML()}
-            ${rerankHTML()}
-            <div class="tcd-adv-split">
-                <div>
-                    <div class="tcd-h">Better-suited roles ${suggestions.length?`<span class="tcd-flag warn">${suggestions.length}</span>`:''}</div>
-                    ${roleTable}
-                </div>
-                <div>
-                    <div class="tcd-h">Position coverage</div>
-                    <table class="tcd-tbl"><thead><tr><th>Position</th><th class="num">Staff</th><th class="num">Avg eff</th><th class="num">Flagged</th></tr></thead>
-                    <tbody>${coverage}</tbody></table>
-                </div>
-            </div>
-            <div class="tcd-note" style="margin-top:8px;">Effectiveness watch: flags an employee whose effectiveness fell on each of the last ${EFF_WATCH_STEPS} recorded days, or whose addiction or inactivity penalty kept getting worse over them (the numbers show where it started and where it is now). Role suggestions compare projected total effectiveness across positions (working-stats fit re-evaluated, other components held constant). "Trains to req" assumes training in the employee's current role.${narrow ? '' : ' Click any header to sort.'}</div>`;
-        // v1.88.0: the Refresh button that sat here moved to the panel header.
-        // Narrow layout: the "Sort by" menu and reverse button drive the same ui.advSort.
-        const advSel = body.querySelector('#tcd-adv-sortsel');
-        if (advSel) advSel.addEventListener('change', () => {
-            const k = advSel.value;
-            ui.advSort = { key: k, dir: (k === 'name' || k === 'pos') ? 1 : -1 };
-            render();
-        });
-        const advDir = body.querySelector('#tcd-adv-dir');
-        if (advDir) advDir.addEventListener('click', () => { ui.advSort.dir *= -1; render(); });
-        body.querySelectorAll('th[data-adv]').forEach(th => th.addEventListener('click', () => {
-            const k = th.dataset.adv;
-            if (ui.advSort.key === k) ui.advSort.dir *= -1;
-            else ui.advSort = { key: k, dir: (k === 'name' || k === 'pos') ? 1 : -1 };
-            render();
-        }));
+        // =========================================================================================================
+        // 0.14.0 ADVISOR, LAYOUT A (user, Dec 25 2026): "A. Remove Role Moves." and "Yes remove those tags also" (the
+        // "better as X +N" tags). One summary line, three tiles, the Needs attention checklist, This week as two bars,
+        // and the Sunday re-rank in two lines. Better-suited roles, Position coverage, the 5-tile star outlook, the
+        // re-rank table and the explanation paragraph are gone (the rankings detail lives on the Rankings tab).
+        // =========================================================================================================
+        const o = starOutlook();
+        const msL = o.rerank - Date.now(), ddL = Math.floor(msL / 864e5), hhL = Math.floor((msL % 864e5) / 36e5);
+        const leftTxt = (ddL ? ddL + 'd ' : '') + hhL + 'h';
+        const pctW = o.cmpDays && o.cmpPrev > 0 ? Math.round((o.cmpCur / o.cmpPrev - 1) * 100) : null;
+        const headLine = `<div class="tcd-note" style="margin-bottom:8px;color:#e8e8ea !important;font-size:12.5px;">
+            <b>This week ${o.days ? moneyShort(o.soFar) + ' so far' : '- no days yet'}</b>${pctW === null ? '' : ` · <span style="color:${pctW >= 0 ? '#4ade80' : '#f87171'} !important;">${pctW >= 0 ? '▲' : '▼'} ${Math.abs(pctW)}%</span> vs the same days last week`} · re-rank in ${leftTxt}</div>`;
+        const advTile = (k, v, cls, sub) => `<div class="tcd-card"><div class="k">${k}</div><div class="v ${cls || ''}">${v}</div>${sub ? `<div class="k" style="margin-top:2px;">${sub}</div>` : ''}</div>`;
+        const trendSub = trend ? (trend.delta === 0 ? 'steady over ' + trend.daysAgo + ' days' : (trend.delta > 0 ? '+' : '') + trend.delta + ' over ' + trend.daysAgo + ' days') : '';
+        const tilesA = `<div class="tcd-cards tcd-adv-tiles tcd-t3">
+            ${advTile('Avg effectiveness', avgEff, 'amber', trendSub)}
+            ${advTile('Need attention', attention.length, attention.length ? '' : 'good', 'of ' + rows.length + ' employees')}
+            ${advTile('Trains to requirements', totalTrainsToReq ? fmt(totalTrainsToReq) : 'all met', totalTrainsToReq ? '' : 'good', totalTrainsToReq ? 'all employees' + (unreachable ? ' · ' + unreachable + ' unreachable in-role' : '') : '')}
+        </div>`;
+        // Needs attention: one line per flagged employee, plain-language tags (no "better as" tags)
+        const chipA = (k, t, why) => `<span class="tcd-flag ${k}" style="margin:3px 4px 0 0;"${why ? ` title="${escapeAttr(why)}"` : ''}>${escapeHTML(t)}</span>`;
+        const tagsOf = r => {
+            const out = [];
+            r.issues.forEach(i => {
+                if (i.t === 'settling' && r.settle) out.push(chipA('n', 'settling in ' + r.settle.current + '/10 · +' + r.settle.pending + ' in ' + r.settle.daysLeft + 'd'));
+                else if (i.t === 'low eff') out.push(chipA('bad', 'low effectiveness'));
+                else if (i.t === 'addicted') out.push(chipA('bad', 'addiction ' + r.addiction));
+                else if (/d idle$/.test(i.t)) out.push(chipA('warn', r.idleDays + ' day' + (r.idleDays === 1 ? '' : 's') + ' idle') + (r.inactivity < 0 ? chipA('n', 'inactivity ' + r.inactivity) : ''));
+                else if (i.t === 'below req') out.push(chipA('warn', 'below requirements' + (r.trainsToReq && r.trainsToReq !== Infinity ? ' · ' + fmt(r.trainsToReq) + ' trains' : '')));
+                else out.push(chipA(i.c || 'n', i.t + (i.why ? ' ' + i.why : ''), i.why));
+            });
+            return out.join('');
+        };
+        const attnA = attention.slice().sort((a, b) => b.issues.length - a.issues.length || a.total - b.total);
+        const needsA = attnA.length ? attnA.map(r => `<div style="padding:7px 0;border-bottom:1px solid #24242b;">
+                <div style="display:flex;justify-content:space-between;gap:8px;font-size:13px;"><span style="min-width:0;"><b>${escapeHTML(r.name)}</b> <span class="tcd-note">${escapeHTML(r.pos)}</span></span><b style="color:${effColor(r.total)} !important;white-space:nowrap;">${r.total} eff</b></div>
+                <div>${tagsOf(r)}</div></div>`).join('')
+            : `<div class="tcd-card"><div class="v good" style="font-size:14px;">All clear - nobody flagged</div></div>`;
+        // This week: this week so far against the same days last week, on one scale
+        const barA = (k, val, col) => `<div style="display:grid;grid-template-columns:minmax(110px,140px) 1fr auto;gap:8px;align-items:center;font-size:12.5px;padding:3px 0;">
+            <span>${k}</span><div style="height:10px;border-radius:5px;background:#1d1d23;"><div style="width:${val > 0 && mxW > 0 ? Math.max(2, val / mxW * 100) : 0}%;height:10px;border-radius:5px;background:${col};"></div></div><b style="text-align:right;">${moneyShort(val)}</b></div>`;
+        const mxW = Math.max(o.cmpCur || 0, o.cmpPrev || 0, o.soFar || 0);
+        const weekA = o.days ? (o.cmpDays
+                ? barA('This week (' + o.cmpDays + ' day' + (o.cmpDays === 1 ? '' : 's') + ')', o.cmpCur, '#cf8612') + barA('Same days last week', o.cmpPrev, '#5a5a66')
+                : barA('This week (' + o.days + ' day' + (o.days === 1 ? '' : 's') + ')', o.soFar, '#cf8612'))
+              + `<div class="tcd-note" style="margin-top:2px;">${o.prevTotal != null ? 'Last full week ' + moneyShort(o.prevTotal) + (o.prevDays < 7 ? ' (' + o.prevDays + '/7 days)' : '') : ''}${o.rolling != null ? (o.prevTotal != null ? ' · ' : '') + 'Torn\'s rolling 7 days ' + moneyShort(o.rolling) : ''}</div>`
+            : `<div class="tcd-note">No days recorded yet this week (it starts ${histMD(o.start)}).</div>`;
+        // Sunday re-rank: the estimated stars and where you'd stand, in two lines (details on Rankings)
+        const sundayA = (() => {
+            const R = rerankData();
+            if (!R) {
+                if (!_rrBusy && !_rrErr) loadRerank().then(() => { if (ui.tab === 'advisor') render(); });
+                return `<div class="tcd-note">${_rrErr ? escapeHTML(_rrErr) : '<span class="tcd-spin"></span>Loading…'}</div>`;
+            }
+            if (!R.ready || !R.me) return `<div class="tcd-note">${escapeHTML(R.note || 'Your company isn\'t in the Hub\'s company list yet.')}</div>`;
+            const M = R.me, B = R.band, E = R.estimate;
+            const col = E && E.ready ? (E.call === 'up' ? '#4ade80' : E.call === 'down' ? '#f87171' : '#f0a020') : '#f0a020';
+            const call = E && E.ready ? (E.call === 'up' ? 'likely up one' : E.call === 'down' ? 'likely down one' : 'likely stays') : '';
+            return `<div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;"><span class="tcd-note">Sunday ${histDM(R.week)}</span>
+                ${E && E.ready ? `<b style="font-size:20px;color:${col} !important;">${E.est}★</b>` : ''}
+                <span style="font-size:12.5px;">${call ? call + ' · ' : ''}projected ${moneyShort(M.projected)}, ${M.place} of ${fmt(R.total)}${B ? ' (' + B.place + ' of ' + B.size + ' at ' + B.rating + '★)' : ''}</span></div>
+                <div class="tcd-note" style="margin-top:4px;">${R.gap ? moneyShort(R.gap.amount) + ' more by Sunday passes ' + escapeHTML(R.gap.name || 'the next company') + ' · ' : ''}details on Rankings</div>`;
+        })();
+        // (the tab's one-line summary above already reads "This week $X so far · ±N% vs last week · re-rank in …", so
+        //  headLine isn't drawn a second time)
+        void headLine;
+        body.innerHTML = tilesA
+            + `<div class="tcd-h">Needs attention ${attention.length ? `<span class="tcd-note">${attention.length}</span>` : ''}</div>${needsA}`
+            + `<div class="tcd-h">This week</div>${weekA}`
+            + `<div class="tcd-h">Sunday re-rank</div>${sundayA}`;
+        // (0.14.0: the Needs attention table's sort menu and sortable headers went with the table; ui.advSort is unused)
     }
 
     // ---------- Company ranking ----------
@@ -6309,6 +6125,45 @@
         return `<div class="tcd-cards tcd-cards3">${stTile('Storage', T.size || '—', '', T.next ? 'next: ' + T.next : '')}${stTile('Next upgrade', T.cost != null ? moneyShort(T.cost) : '—', 'amber', T.degree ? 'needs a Bachelor of Commerce' : T.next ? 'from Torn\'s start-up cost' : '')}${stTile('Pays back in', T.payback != null ? fmt(T.payback) + ' days' : '—', T.payback != null && T.payback <= 60 ? 'good' : '', T.fullDays + ' full of the last ' + T.window + ' days')}</div>
             <div class="tcd-note" style="margin-top:4px;">${escapeHTML(T.note)}</div>`;
     }
+    // =================================================================================================
+    // 0.14.0 STOCK TAB (user, Dec 25 2026): "Important figures: Starting Stock, Stock Made, Stock Sold, Remaining
+    // Stock", "Remove Price testing.", "Simplified History sub-tab ... daily/weekly logs for all stock records. Merge the
+    // 'Every Day' and 'Weeks' tab into this history.", "Alerts do not need their own dropdown.", "Do not use averages for
+    // stocks. Always use real data.", "1. Remove production rates.", "2. Yes" (the storage upgrade check judged by the
+    // days storage was full, no payback estimate) and "3. None" (no chart). Today = the latest report; History = a
+    // Daily / Weekly grid. Start = the stock at the previous day's read (blank when that day isn't on record), so
+    // Start + Made − Sold = Remaining on every row. Weekly rows are real totals of the days on record.
+    // =================================================================================================
+    const m1 = v => { const n = Number(v) || 0, a = Math.abs(n), sg = n < 0 ? '−' : ''; return sg + '$' + (a >= 1e9 ? (a / 1e9).toFixed(2) + 'b' : a >= 1e6 ? (a / 1e6).toFixed(1) + 'm' : a >= 1e3 ? Math.round(a / 1e3) + 'k' : String(Math.round(a))); };
+    // Start + Made − Sold = Remaining as four tiles (shared with the Finance tab). a..d are display strings.
+    function stockFlowHTML(title, extra, a, b, c, d) {
+        const cell = (k, v, col, sign) => `<div style="background:#1b1b21;border:1px solid #2a2a31;border-radius:10px;padding:8px 10px;text-align:center;min-width:0;"><div class="tcd-note" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;">${k}</div><div style="font-size:15px;font-weight:700;color:${col} !important;">${ui.narrow ? sign : ''}${v}</div></div>`;
+        const op = t => ui.narrow ? '' : `<div style="color:#8a8a94;font-size:16px;text-align:center;">${t}</div>`;
+        return `<div class="tcd-h" style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">${title}${extra ? `<span class="tcd-note" style="font-weight:400;">${extra}</span>` : ''}</div>
+            <div style="display:grid;grid-template-columns:${ui.narrow ? '1fr 1fr' : '1fr auto 1fr auto 1fr auto 1fr'};gap:6px;align-items:center;">
+            ${cell('Start', a, '#e8e8ea', '')}${op('+')}${cell('Made', b, '#f0a020', '+')}${op('−')}${cell('Sold', c, '#4ade80', '−')}${op('=')}${cell('Remaining', d, '#f0a020', '')}</div>`;
+    }
+    // per product, oldest first: [{day, start, made, sold, left, price, worth, customers, out, full}]
+    function stockDayRows(S, name) {
+        const ds = S.days.slice().reverse(), out = [];
+        ds.forEach((d, i) => { const it = d.items[name]; if (!it) return;
+            const pd = ds[i - 1], pit = pd && pd.items[name];
+            const consecutive = pd && histAddDays(pd.day, 1) === d.day;
+            out.push({ day: d.day, start: consecutive && pit && pit.in != null ? pit.in : null, made: it.made, sold: it.sold, left: it.in, price: it.price,
+                worth: it.worth, customers: d.customers, out: !!it.out, full: !!d.full }); });
+        return out;
+    }
+    function stockWeekRows(rows) {
+        const wk = {};
+        rows.forEach(r => { const k = weekEndKeyFor(r.day), w = wk[k] || (wk[k] = { week: k, days: 0, rows: [] }); w.days++; w.rows.push(r); });
+        return Object.values(wk).sort((a, b) => a.week < b.week ? 1 : -1).map(w => {
+            const r = w.rows, first = r[0], last = r[r.length - 1];
+            const madeRows = r.filter(x => x.made != null);
+            return { week: w.week, days: w.days, start: first.start, made: madeRows.reduce((t, x) => t + x.made, 0), madeFrom: madeRows.length < r.length && madeRows.length ? madeRows[0].day : null,
+                madeAny: madeRows.length > 0, sold: r.reduce((t, x) => t + (x.sold || 0), 0), left: last.left, worth: r.reduce((t, x) => t + (x.worth || 0), 0),
+                customers: r.reduce((t, x) => t + (x.customers || 0), 0), outDays: r.filter(x => x.out).length, fullDays: r.filter(x => x.full).length };
+        });
+    }
     function renderStock(body) {
         const S = stockData();
         if (!S) {
@@ -6322,44 +6177,65 @@
             return;
         }
         if (!S.has) { body.innerHTML = '<div class="tcd-empty">No stock in the stored days yet.</div>'; return; }
-        const N = S.now || {}, c = stockAlertCfg(), names = S.products.map(p => p.name), one = names.length === 1;
-        const tiles = `<div class="tcd-cards">
-            ${stTile('In stock', qty(N.used), 'amber', N.space ? 'of ' + qty(N.space) + ' · ' + (N.size || 'storage') : 'storage size unknown')}
-            ${stTile('Storage', pctOf(N.fill), N.fill >= c.level ? 'bad' : '', N.free != null ? qty(N.free) + ' free' : '')}
-            ${stTile(ML() + ' / day', qty(N.madeAvg), '', 'sold ' + qty(N.soldAvg) + (N.custAvg != null ? ' · ' + fmt(N.custAvg) + (N.custAvg === 1 ? ' customer' : ' customers') : '') + ' · last ' + (N.basis || 0) + ' days')}
-            ${stTile(N.daysLeft != null ? 'Runs out in' : 'Full in', N.full ? 'Full now' : N.daysToFull != null ? N.daysToFull + ' days' : N.daysLeft != null ? N.daysLeft + ' days' : '—', N.full || N.daysLeft != null ? 'bad' : '', N.net != null ? (N.net >= 0 ? '+' : '') + qty(N.net) + ' a day' : 'needs two days in a row')}
-        </div>`;
-        const prodLine = S.products.map(p => `<div class="tcd-note" style="margin-top:6px;"><span class="tcd-flag warn" style="margin-left:0;">${escapeHTML(p.name)}</span>
-            Price ${money(p.price)}${p.rrpPct != null ? ' · ' + p.rrpPct + '% of RRP ' + money(p.rrp) : ''}${p.avgPrice != null ? ' · sold at ' + money(p.avgPrice) + (p.unit ? '/' + p.unit : ' each') + ' on average' : ''}${p.producer ? ' · no buy cost (made by your staff)' : ' · bought stock, cost ' + money(p.cost)}</div>`).join('');
-        const dayRows = S.days.slice(0, ui.stockAll ? 400 : 14).map(d => names.map(n => {
-            const it = d.items[n]; if (!it) return '';
-            return `<tr><td><b>${weekdayOf(d.day)} ${histDM(d.day)}</b>${one ? '' : ' <span class="tcd-note">' + escapeHTML(n) + '</span>'}${it.out ? '<span class="tcd-flag bad">sold out</span>' : ''}${d.full ? '<span class="tcd-flag warn">full</span>' : ''}${d.source === 'import' ? '<span class="tcd-flag">imported</span>' : ''}</td>
-                <td class="num">${money(it.price)}${it.rrpPct != null ? `<div class="tcd-note" style="font-size:10px;">${it.rrpPct}% RRP</div>` : ''}</td>
-                <td class="num" style="color:#f0a020 !important;">${it.made == null ? '—' : fmt(it.made)}</td>
-                <td class="num" style="color:${it.out ? '#f87171' : '#4ade80'} !important;">${fmt(it.sold)}</td>
-                <td class="num">${fmt(it.in)}</td><td class="num">${fmt(d.customers)}</td><td class="num">${pctOf(d.fill)}</td><td class="num">${moneyShort(it.worth)}</td></tr>`;
-        }).join('')).join('');
-        const priceHTML = S.products.map(p => `${one ? '' : `<div class="tcd-note" style="margin-top:6px;">${escapeHTML(p.name)}</div>`}
-            <table class="tcd-tbl"><thead><tr><th>Price</th><th class="num">Days</th><th class="num">Sold / day</th><th class="num">Sales / day</th><th class="num">Customers / day</th><th class="num">Sold out</th></tr></thead><tbody>
-            ${p.groups.length ? p.groups.slice().reverse().map(x => `<tr><td><b>${money(x.price)}</b>${x.rrpPct != null ? ' <span class="tcd-note">' + x.rrpPct + '%</span>' : ''}${p.best === x.price ? '<span class="tcd-flag warn">best so far</span>' : ''}${p.price === x.price ? '<span class="tcd-flag ok">now</span>' : ''}</td>
-                <td class="num">${x.used === x.days ? x.days : x.used + ' of ' + x.days}</td><td class="num">${qty(x.soldAvg, p.unit)}</td><td class="num" style="color:#f0a020 !important;">${moneyShort(x.worthAvg)}</td><td class="num">${fmt(x.custAvg)}</td><td class="num">${x.outDays || '—'}</td></tr>`).join('')
-              : '<tr><td colspan="6" class="tcd-note">No sales on record yet.</td></tr>'}</tbody></table>`).join('');
-        const weekRows = S.weeks.slice(0, 8).map(x => `<tr><td><b>${histDM(histAddDays(x.week, -6))} – ${histDM(x.week)}</b>${x.days < 7 ? ' <span class="tcd-note">' + x.days + 'd</span>' : ''}${x.outDays ? `<span class="tcd-flag bad">${x.outDays} sold out</span>` : ''}${x.fullDays ? `<span class="tcd-flag warn">${x.fullDays} full</span>` : ''}</td>
-            <td class="num" style="color:#f0a020 !important;">${x.madeDays ? fmt(x.made) + (x.madeDays < x.days ? '*' : '') : '—'}</td><td class="num" style="color:#4ade80 !important;">${fmt(x.sold)}</td><td class="num">${moneyShort(x.worth)}</td><td class="num">${x.custDays ? fmt(x.customers) : '—'}</td><td class="num">${fmt(x.end)}</td></tr>`).join('');
-        body.innerHTML = stockAlertCardsHTML(S.alerts || []) + tiles + prodLine
-            + `<div class="tcd-h">${ML()}, sold and storage</div>${stockChartHTML(S)}`
-            + (S.production ? `<div class="tcd-h" data-meta="experimental">Production rate</div>${productionHTML(S)}` : '')
-            + `<div class="tcd-h">Every day</div><table class="tcd-tbl"><thead><tr><th>Day</th><th class="num">Price</th><th class="num">${ML()}</th><th class="num">Sold</th><th class="num">In stock</th><th class="num">Customers</th><th class="num">Storage</th><th class="num">Sales</th></tr></thead><tbody>${dayRows}</tbody></table>
-               ${S.days.length > 14 ? `<div class="tcd-row" style="margin-top:6px;"><button class="tcd-btn ghost" id="st-all">${ui.stockAll ? 'Show the last 14 days' : 'Show all ' + S.days.length + ' days'}</button></div>` : ''}`
-            + `<div class="tcd-h">Price testing</div>${suggestHTML(S)}${priceHTML}<div class="tcd-note" style="margin-top:6px;">Average amount sold, money from sales and customers per day at each price. Sold-out days are left out of the averages, as they hide how much more would have sold. "Best so far" earned most per day in the past (it needs two prices with at least two usable days each); the suggestion above also counts what is made a day.</div>`
-            + `<div class="tcd-h">Weeks</div><table class="tcd-tbl"><thead><tr><th>Week</th><th class="num">${ML()}</th><th class="num">Sold</th><th class="num">Sales</th><th class="num">Customers</th><th class="num">Stock at end</th></tr></thead><tbody>${weekRows}</tbody></table>
-               ${S.weeks.some(x => x.madeDays && x.madeDays < x.days) ? '<div class="tcd-note" style="margin-top:4px;">* ' + ML().toLowerCase() + ' counted on the days with the day before on record.</div>' : ''}`
-            + (S.storage ? `<div class="tcd-h">Storage upgrade</div>${storageHTML(S)}` : '')
-            + `<div class="tcd-h">Alerts</div><div class="tcd-card" style="padding:10px;">
-                <label class="tcd-chk"><input type="checkbox" id="st-a1" ${c.storage ? 'checked' : ''}> Alert when storage reaches <input type="number" class="tcd-input" id="st-lv" min="1" max="100" value="${c.level}" style="width:64px;min-height:32px;margin:0 4px;" aria-label="Storage alert level, percent">%</label>
-                <label class="tcd-chk" style="margin-top:6px;"><input type="checkbox" id="st-a2" ${c.soldOut ? 'checked' : ''}> Alert when a product sells out</label>
-                <div class="tcd-note" style="margin-top:6px;">Shown as a bar on every tab after each daily read, until you press OK. Saved on this device.</div></div>`;
-        const all = body.querySelector('#st-all'); if (all) all.addEventListener('click', () => { ui.stockAll = !ui.stockAll; render(); });
+        const view = store.get('stockView', 'today') === 'history' ? 'history' : 'today';
+        const N = S.now || {}, c = stockAlertCfg(), names = S.products.map(p => p.name);
+        const un = S.unit || '', q = v => v == null ? '—' : fmt(Math.round(v)) + (un ? ' ' + un : '');
+        let H = stockAlertCardsHTML(S.alerts || []) + `<div class="tcd-seg"><button class="tcd-btn ${view === 'today' ? '' : 'ghost'}" id="st-v-today">Today</button><button class="tcd-btn ${view === 'history' ? '' : 'ghost'}" id="st-v-hist">History</button></div>`;
+        if (view === 'today') {
+            const day = S.days[0] && S.days[0].day;
+            H += `<div class="tcd-note" style="margin:2px 0 6px;">${day ? histDM(day) + ' report' : 'Latest report'}</div>`;
+            S.products.forEach(p => {
+                const r = stockDayRows(S, p.name).pop();
+                if (!r) return;
+                H += stockFlowHTML(escapeHTML(p.name), r.out ? '<span style="color:#f87171 !important;">sold out</span>' : '', q(r.start), q(r.made), q(r.sold), q(r.left));
+                H += `<div class="tcd-card" style="text-align:left;padding:10px 12px;margin-top:8px;font-size:12.5px;line-height:1.7;">Price <b>${money(r.price)}</b>${p.rrp ? ` <span class="tcd-note">${p.rrpPct}% of RRP ${money(p.rrp)}</span>` : ''} · <b>${fmt(r.customers)}</b> customer${r.customers === 1 ? '' : 's'} · sales <b>${m1(r.worth)}</b>${p.producer === false ? ` · cost ${money(p.cost)}` : ''}</div>`;
+            });
+            // storage + the upgrade check: how many recorded days storage was full (99%+), never an estimate
+            const T = S.storage || {}, fill = N.fill != null ? N.fill : null;
+            const lvPct = Math.max(0, Math.min(100, c.level));
+            const check = !T.size ? '' : !T.next ? '<span class="tcd-flag ok" style="margin-left:0;">Largest size</span> storage can\'t be upgraded further'
+                : !T.fullDays ? `<span class="tcd-flag ok" style="margin-left:0;">No upgrade needed</span> never full in the ${T.window} day${T.window === 1 ? '' : 's'} on record · next size ${escapeHTML(T.next)}${T.cost != null ? ', ' + moneyShort(T.cost) : ''}`
+                : `<span class="tcd-flag warn" style="margin-left:0;">Full on ${T.fullDays} of the last ${T.window} days</span> next size ${escapeHTML(T.next)}${T.cost != null ? ', ' + moneyShort(T.cost) : ''}${T.degree ? ' (needs a Bachelor of Commerce)' : ''}`;
+            if (N.space || T.size) H += `<div class="tcd-h">Storage</div><div class="tcd-card" style="text-align:left;padding:10px 12px;">
+                <div style="display:flex;justify-content:space-between;gap:8px;font-size:12.5px;"><span><b>${q(N.used)}</b>${N.space ? ' of ' + q(N.space) : ''}${N.size ? ' · ' + escapeHTML(N.size) : ''}</span><b>${pctOf(fill)}</b></div>
+                <div style="position:relative;height:8px;background:#24242b;border-radius:4px;margin:6px 0;overflow:hidden;"><div style="width:${fill != null ? Math.min(100, fill) : 0}%;height:100%;background:${fill != null && fill >= c.level ? '#f87171' : '#3f9be0'};"></div>
+                    <div title="alert level" style="position:absolute;left:${lvPct}%;top:0;width:2px;height:8px;background:#f0a020;"></div></div>
+                <div style="font-size:12.5px;">${check}</div></div>`;
+            H += `<div class="tcd-row" style="margin-top:10px;gap:8px;flex-wrap:wrap;align-items:center;font-size:12.5px;"><span class="tcd-note">Alerts</span>
+                <label class="tcd-chk" style="margin:0;"><input type="checkbox" id="st-a1" ${c.storage ? 'checked' : ''}> Storage at <input type="number" class="tcd-input" id="st-lv" min="1" max="100" value="${c.level}" style="width:60px;min-height:28px;margin:0 3px;" aria-label="Storage alert level, percent">%</label>
+                <label class="tcd-chk" style="margin:0;"><input type="checkbox" id="st-a2" ${c.soldOut ? 'checked' : ''}> Sold out</label></div>`;
+        } else {
+            const wkMode = store.get('stockHist', 'daily') === 'weekly';
+            H += `<div class="tcd-row" style="gap:8px;align-items:center;margin-bottom:8px;"><div class="tcd-seg" style="margin:0;"><button class="tcd-btn ${wkMode ? 'ghost' : ''}" id="st-h-d" style="padding:3px 12px;">Daily</button><button class="tcd-btn ${wkMode ? '' : 'ghost'}" id="st-h-w" style="padding:3px 12px;">Weekly</button></div>${un ? `<span class="tcd-note">amounts in ${un === 't' ? 'tons' : escapeHTML(un)}</span>` : ''}</div>`;
+            S.products.forEach(p => {
+                const rows = stockDayRows(S, p.name);
+                if (names.length > 1) H += `<div class="tcd-h">${escapeHTML(p.name)}</div>`;
+                const mk = v => v == null ? '<span class="z">—</span>' : `<span style="color:#f0a020 !important;">+${fmt(v)}</span>`;
+                const sd = (v, out) => !v ? '<span class="z">0</span>' : `<span style="color:${out ? '#f87171' : '#4ade80'} !important;">−${fmt(v)}</span>`;
+                if (!wkMode) {
+                    const cols = [{ label: 'Day', left: 1 }, { label: 'Start' }, { label: 'Made' }, { label: 'Sold' }, { label: 'Remaining' }, { label: 'Price' }, { label: 'Sales' }, { label: 'Customers' }];
+                    H += sheetHTML({ cols, rows: rows.slice().reverse().map(r => ({ cells: [
+                        `<b>${weekdayOf(r.day)} ${histDM(r.day)}</b>${r.out ? '<span class="sub" style="color:#f87171 !important;">sold out</span>' : ''}${r.full ? '<span class="sub" style="color:#f0a020 !important;">storage full</span>' : ''}`,
+                        r.start == null ? '<span class="z">—</span>' : fmt(r.start), mk(r.made), sd(r.sold, r.out), `<b>${fmt(r.left)}</b>`, money(r.price), m1(r.worth), fmt(r.customers)] })) });
+                } else {
+                    const W = stockWeekRows(rows);
+                    const cols = [{ label: 'Week', left: 1 }, { label: 'Start' }, { label: 'Made' }, { label: 'Sold' }, { label: 'Remaining' }, { label: 'Sales' }, { label: 'Customers' }];
+                    const curWk = weekEndKeyFor(S.days[0].day);
+                    H += sheetHTML({ cols, rows: W.map(w => { const notes = [];
+                        if (w.week === curWk && w.days < 7) notes.push(w.days + ' days so far'); else if (w.days < 7) notes.push(w.days + ' of 7 days');
+                        if (w.outDays) notes.push(w.outDays + ' sold out'); if (w.fullDays) notes.push(w.fullDays + ' full'); if (w.madeFrom) notes.push('made from ' + histDM(w.madeFrom));
+                        return { cells: [`<b>${histDM(histAddDays(w.week, -6))} – ${histDM(w.week)}</b>${notes.length ? `<span class="sub">${notes.join(' · ')}</span>` : ''}`,
+                            w.start == null ? '<span class="z">—</span>' : fmt(w.start), w.madeAny ? mk(w.made) : '<span class="z">—</span>', sd(w.sold, false), `<b>${fmt(w.left)}</b>`, m1(w.worth), fmt(w.customers)] }; }) });
+                }
+            });
+            H += `<div class="tcd-note" style="margin-top:6px;">Start + Made − Sold = Remaining, all from the daily reports.${ui.narrow ? ' Swipe sideways for more columns.' : ''}</div>`;
+        }
+        body.innerHTML = H;
+        const on = (id, f) => { const e = body.querySelector('#' + id); if (e) e.addEventListener('click', f); };
+        on('st-v-today', () => { store.set('stockView', 'today'); render(); });
+        on('st-v-hist', () => { store.set('stockView', 'history'); render(); });
+        on('st-h-d', () => { store.set('stockHist', 'daily'); render(); });
+        on('st-h-w', () => { store.set('stockHist', 'weekly'); render(); });
         const save = () => {
             const lv = Math.max(1, Math.min(100, Number(body.querySelector('#st-lv').value) || 90));
             store.set('stockAlert', { level: lv, storage: body.querySelector('#st-a1').checked, soldOut: body.querySelector('#st-a2').checked });
@@ -6647,8 +6523,119 @@
         // TCD 0.5.0: the History tab is one week at a time (week dropdown + that week's days, layout A).
         // The old layout - every week as a collapsible block in one long table - was removed (user, Dec 7 2026:
         // "History tab is very hard to read with the different weekly entries").
-        renderHistoryWeeks(body, h);
+        renderFinanceTab(body, h);   // 0.14.0 (renderHistoryWeeks below is the pre-0.14.0 layout, no longer called)
         if (_histSyncErr) body.insertAdjacentHTML('afterbegin', `<div class="tcd-note" style="margin-bottom:6px;color:#f0c060;">${escapeHTML(_histSyncErr)}</div>`);
+    }
+
+    // =================================================================================================
+    // 0.14.0 FINANCE TAB = the old History tab, renamed (user, Dec 25 2026: "Would it make sense to just rename History to
+    // Finance?" ... "Yes, make these changes. Wage Breakdown and Wages tabs can be removed."). Buttons for Daily / Weekly
+    // / All time ("Provide buttons for Daily/Weekly/All Time history. On daily and weekly, provide the navigation arrows
+    // for switching between entries."). Decisions: Trends charts removed; "Staff that day" = Names, Total
+    // Effectiveness and Salary; Daily compares with BOTH the day before (blue) and the same day last week (pink) on all
+    // four money tiles ("Add the same comparisons to Wages and Advertising"); Weekly compares with the same days of
+    // last week ("vs last week"); company funds = company bank, so only the bank is shown. Every figure is a stored
+    // day's own number (or a real sum of them), never an average.
+    // =================================================================================================
+    function finPill(v, txt, kind) {
+        const c = kind === 'wk' ? ['#2a1724', '#f0a6c8', '#5a2a45'] : ['#132232', '#9cc8f2', '#22415f'];
+        const amt = v === 0 ? 'no change' : (v > 0 ? '▲ +' : '▼ −') + m1(Math.abs(v));
+        return `<div style="display:inline-block;max-width:100%;box-sizing:border-box;margin-top:3px;padding:1px 7px;border-radius:9px;font-size:11px;line-height:1.45;text-align:center;background:${c[0]} !important;border:1px solid ${c[2]};color:${c[1]} !important;">${amt} <span style="opacity:.8;white-space:nowrap;">${escapeHTML(txt)}</span></div>`;
+    }
+    function finTile(k, v, cls, cmp) {
+        return `<div class="tcd-card"><div class="k">${k}</div><div class="v ${cls || ''}">${v}</div>${cmp ? `<div style="display:flex;flex-direction:column;align-items:center;">${cmp}</div>` : ''}</div>`;
+    }
+    function finStats(list) {
+        return `<div style="display:grid;grid-template-columns:repeat(${ui.narrow ? 2 : 4},1fr);gap:1px;background:#2a2a31;border:1px solid #2a2a31;border-radius:10px;overflow:hidden;margin-top:8px;">`
+            + list.map(x => `<div style="background:#1b1b21;padding:8px 10px;min-width:0;"><div class="tcd-note" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;">${x[0]}</div><div style="font-size:14px;font-weight:700;margin-top:2px;">${x[1]}</div></div>`).join('') + '</div>';
+    }
+    function finNav(title, sub, prev, next) {
+        return `<div style="display:flex;align-items:center;gap:8px;margin:4px 0 10px;">
+            <button type="button" class="tcd-btn ghost" data-fgo="${prev || ''}" style="min-width:40px;" ${prev ? '' : 'disabled'} aria-label="Previous">◀</button>
+            <div style="flex:1;text-align:center;"><b style="font-size:14.5px;">${title}</b><div class="tcd-note">${sub}</div></div>
+            <button type="button" class="tcd-btn ghost" data-fgo="${next || ''}" style="min-width:40px;" ${next ? '' : 'disabled'} aria-label="Next">▶</button></div>`;
+    }
+    const finExp = s => (Number(s.wages) || 0) + (Number(s.adBudget) || 0);
+    const finProfit = v => `<span style="color:${v >= 0 ? '#4ade80' : '#f87171'} !important;">${m1(v)}</span>`;
+    // the stock flow for one day or a week, from the Hub's stock answer (Made needs the day before on record)
+    function finStockHTML(dayKeys) {
+        if (!hasStock()) return '';
+        const S = stockData();
+        if (!S) { if (!_stockBusy && !_stockErr) loadStock().then(() => { if (ui.tab === 'history') render(); }); return `<div class="tcd-h">Stock</div><div class="tcd-note">${_stockErr ? escapeHTML(_stockErr) : '<span class="tcd-spin"></span>Loading stock…'}</div>`; }
+        const un = S.unit || '', q = v => v == null ? '—' : fmt(Math.round(v)) + (un ? ' ' + un : '');
+        return S.products.map(p => {
+            const rows = stockDayRows(S, p.name).filter(r => dayKeys.includes(r.day));
+            if (!rows.length) return '';
+            const first = rows[0], last = rows[rows.length - 1], made = rows.filter(r => r.made != null);
+            const outN = rows.filter(r => r.out).length;
+            const extra = rows.length === 1 ? (first.out ? '<span style="color:#f87171 !important;">sold out</span> · ' : '') + 'price ' + money(first.price) : (outN ? outN + ' sold-out day' + (outN === 1 ? '' : 's') : '');
+            return stockFlowHTML('Stock · ' + escapeHTML(p.name.replace(/\s*\([^)]*\)\s*$/, '')), extra, q(first.start), made.length ? q(made.reduce((t, r) => t + r.made, 0)) : '—', q(rows.reduce((t, r) => t + (r.sold || 0), 0)), q(last.left));
+        }).join('');
+    }
+    function renderFinanceTab(body, h) {
+        const days = Object.keys(h).filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k) && !h[k].weekly).sort();   // oldest first
+        if (!days.length) { body.innerHTML = '<div class="tcd-empty">No days recorded yet.</div>'; return; }
+        const view = ['daily', 'weekly', 'all'].includes(store.get('finView', 'daily')) ? store.get('finView', 'daily') : 'daily';
+        const seg = `<div class="tcd-seg">${[['daily', 'Daily'], ['weekly', 'Weekly'], ['all', 'All time']].map(([k, l]) => `<button class="tcd-btn ${k === view ? '' : 'ghost'}" data-fview="${k}">${l}</button>`).join('')}</div>`;
+        let H = seg;
+        const latest = days[days.length - 1];
+        if (view === 'daily') {
+            const k = ui.histDay && h[ui.histDay] && days.includes(ui.histDay) ? ui.histDay : latest, s = h[k], i = days.indexOf(k);
+            const pk = histAddDays(k, -1), wk = histAddDays(k, -7), P = h[pk] && !h[pk].weekly ? h[pk] : null, W = h[wk] && !h[wk].weekly ? h[wk] : null;
+            const cmp = f => (P ? finPill(f(s) - f(P), weekdayOf(pk), 'd') : '') + (W ? finPill(f(s) - f(W), weekdayOf(wk) + ' ' + histDM(wk).replace(/ \w+$/, ''), 'wk') : '');
+            H += finNav(`${weekdayOf(k)} ${histDM(k)} ${k.slice(0, 4)}`, s.reportTs ? 'report ' + TCT(s.reportTs * 1000) : s.imported ? 'imported from Company Console' : 'recorded ' + TCT(s.ts), days[i - 1], days[i + 1]);
+            H += `<div class="tcd-note" style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;margin:-4px 0 6px;"><span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#3f9be0;margin-right:4px;"></i>vs the day before</span><span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#d9609a;margin-right:4px;"></i>vs the same day last week</span></div>`;
+            H += `<div class="tcd-cards" style="grid-template-columns:repeat(4,1fr);">
+                ${finTile('Income', m1(s.dailyIncome), '', cmp(x => Number(x.dailyIncome) || 0))}${finTile('Wages', m1(s.wages), '', cmp(x => Number(x.wages) || 0))}
+                ${finTile('Advertising', m1(s.adBudget), '', cmp(x => Number(x.adBudget) || 0))}${finTile('Net profit', m1(s.netProfit), (Number(s.netProfit) || 0) >= 0 ? 'good' : 'bad', cmp(x => Number(x.netProfit) || 0))}</div>`;
+            H += finStats([['Customers', fmt(s.dailyCustomers)], ['Popularity', s.popularity ?? '—'], ['Efficiency', s.efficiency ?? '—'], ['Environment', s.environment ?? '—'],
+                ['Rating', (s.rating ?? '—') + '★'], ['Avg effectiveness', s.avgEff ?? '—'], ['Company bank', m1(s.bank)], ['Company value', m1(s.value)]]);
+            H += finStockHTML([k]);
+            const emp = Array.isArray(s.emp) ? s.emp.slice().sort((a, b) => (b.total || 0) - (a.total || 0)) : [];
+            if (emp.length) {
+                const openS = ui.finStaff === true;
+                H += `<div class="tcd-row" style="margin-top:10px;"><button class="tcd-btn ${openS ? '' : 'ghost'}" id="fin-staff">Staff that day (${emp.length}) ${openS ? '▴' : '▾'}</button></div>`;
+                if (openS) H += '<div style="margin-top:6px;">' + sheetHTML({ cols: [{ label: 'Name', left: 1 }, { label: 'Effectiveness' }, { label: 'Salary' }],
+                    rows: emp.map(e => ({ cells: [`<b>${escapeHTML(e.name || e.id)}</b>`, fmt(e.total), e.wage != null ? money(e.wage) : '—'] })),
+                    total: ['Total', fmt(emp.reduce((t, e) => t + (Number(e.total) || 0), 0)), emp.some(e => e.wage != null) ? money(emp.reduce((t, e) => t + (Number(e.wage) || 0), 0)) : '—'] }) + '</div>';
+            }
+        } else if (view === 'weekly') {
+            const weeks = [...new Set(days.map(weekEndKeyFor))].sort();
+            const wk = ui.histWeek && weeks.includes(ui.histWeek) ? ui.histWeek : weeks[weeks.length - 1], wi = weeks.indexOf(wk);
+            const wd = days.filter(k => weekEndKeyFor(k) === wk);
+            const pairs = wd.filter(k => h[histAddDays(k, -7)] && !h[histAddDays(k, -7)].weekly);
+            const sum = (keys, f, sh) => keys.reduce((t, k) => t + (Number(f(h[histAddDays(k, sh || 0)])) || 0), 0);
+            const cmp = f => pairs.length ? finPill(sum(pairs, f) - sum(pairs, f, -7), 'vs last week', 'wk') : '';
+            const isCur = wk === weekEndKeyFor(tornDayKey(Date.now()));
+            H += finNav(`${histDM(histAddDays(wk, -6))} – ${histDM(wk)}`, (isCur ? 'this week · ' : '') + wd.length + ' of 7 days' + (isCur && wd.length < 7 ? ' so far' : ''), weeks[wi - 1], weeks[wi + 1]);
+            H += `<div class="tcd-cards" style="grid-template-columns:repeat(4,1fr);">
+                ${finTile('Income', m1(sum(wd, x => x.dailyIncome)), '', cmp(x => x.dailyIncome))}${finTile('Wages', m1(sum(wd, x => x.wages)), '', cmp(x => x.wages))}
+                ${finTile('Advertising', m1(sum(wd, x => x.adBudget)), '', cmp(x => x.adBudget))}${finTile('Net profit', m1(sum(wd, x => x.netProfit)), sum(wd, x => x.netProfit) >= 0 ? 'good' : 'bad', cmp(x => x.netProfit))}</div>`;
+            H += `<div class="tcd-note" style="margin:8px 0 4px;">Tap a day to open it.</div>` + sheetHTML({ cols: [{ label: 'Day', left: 1 }, { label: 'Income' }, { label: 'Expenses' }, { label: 'Net profit' }, { label: 'Customers' }, { label: 'Avg eff' }],
+                rows: wd.slice().reverse().map(k => { const x = h[k]; return { attrs: ` data-fday="${k}"`, cells: [`<b>${weekdayOf(k)} ${histDM(k)}</b>`, m1(x.dailyIncome), m1(finExp(x)), finProfit(Number(x.netProfit) || 0), fmt(x.dailyCustomers), x.avgEff ?? '—'] }; }),
+                total: [isCur && wd.length < 7 ? 'Week so far' : 'Week', m1(sum(wd, x => x.dailyIncome)), m1(sum(wd, finExp)), finProfit(sum(wd, x => x.netProfit)), fmt(sum(wd, x => x.dailyCustomers)), ''] });
+            H += finStockHTML(wd);
+        } else {
+            const weeks = [...new Set(days.map(weekEndKeyFor))].sort().reverse();
+            const tot = f => days.reduce((t, k) => t + (Number(f(h[k])) || 0), 0);
+            const best = days.reduce((b, k) => (Number(h[k].netProfit) || -Infinity) > (b ? Number(h[b].netProfit) || -Infinity : -Infinity) ? k : b, null);
+            H += `<div class="tcd-note" style="margin:2px 0 8px;">${days.length} day${days.length === 1 ? '' : 's'} on record · ${histDM(days[0])} – ${histDM(latest)} ${latest.slice(0, 4)}</div>`;
+            H += `<div class="tcd-cards" style="grid-template-columns:repeat(4,1fr);">${finTile('Income', m1(tot(x => x.dailyIncome)))}${finTile('Expenses', m1(tot(finExp)), '', '<div class="k" style="text-transform:none;letter-spacing:0;">wages + advertising</div>')}
+                ${finTile('Net profit', m1(tot(x => x.netProfit)), tot(x => x.netProfit) >= 0 ? 'good' : 'bad')}${finTile('Best day', best ? m1(h[best].netProfit) : '—', '', best ? `<div class="k" style="text-transform:none;letter-spacing:0;">${weekdayOf(best)} ${histDM(best)}</div>` : '')}</div>`;
+            const curW = weekEndKeyFor(tornDayKey(Date.now()));
+            H += `<div class="tcd-h">Weeks</div><div class="tcd-note" style="margin:-2px 0 4px;">Tap a week to open it.</div>` + sheetHTML({ cols: [{ label: 'Week', left: 1 }, { label: 'Days' }, { label: 'Income' }, { label: 'Expenses' }, { label: 'Net profit' }, { label: 'Customers' }],
+                rows: weeks.map(w => { const wd = days.filter(k => weekEndKeyFor(k) === w), sm = f => wd.reduce((t, k) => t + (Number(f(h[k])) || 0), 0);
+                    return { attrs: ` data-fweek="${w}"`, cells: [`<b>${histDM(histAddDays(w, -6))} – ${histDM(w)}</b>${w === curW && wd.length < 7 ? '<span class="sub">in progress</span>' : ''}`, wd.length, m1(sm(x => x.dailyIncome)), m1(sm(finExp)), finProfit(sm(x => x.netProfit)), fmt(sm(x => x.dailyCustomers))] }; }),
+                total: ['All time', days.length, m1(tot(x => x.dailyIncome)), m1(tot(finExp)), finProfit(tot(x => x.netProfit)), fmt(tot(x => x.dailyCustomers))] });
+            H += `<div class="tcd-row" style="margin-top:10px;"><button class="tcd-btn ghost" id="tcd-hist-export">Export JSON</button></div>`;
+        }
+        body.innerHTML = H;
+        body.querySelectorAll('[data-fview]').forEach(b => b.addEventListener('click', () => { store.set('finView', b.dataset.fview); render(); }));
+        body.querySelectorAll('[data-fgo]').forEach(b => b.addEventListener('click', () => { const t = b.dataset.fgo; if (!t) return; if (view === 'daily') ui.histDay = t; else ui.histWeek = t; render(); }));
+        body.querySelectorAll('[data-fday]').forEach(r => r.addEventListener('click', () => { ui.histDay = r.dataset.fday; store.set('finView', 'daily'); render(); }));
+        body.querySelectorAll('[data-fweek]').forEach(r => r.addEventListener('click', () => { ui.histWeek = r.dataset.fweek; store.set('finView', 'weekly'); render(); }));
+        const fs = body.querySelector('#fin-staff'); if (fs) fs.addEventListener('click', () => { ui.finStaff = !ui.finStaff; render(); });
+        wireHistoryButqty(body);
     }
 
     // TCD 0.5.0: the day detail as its own builder (moved out of renderHistory unchanged, `k` in place of
