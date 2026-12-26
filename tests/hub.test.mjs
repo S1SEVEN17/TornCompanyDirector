@@ -445,6 +445,15 @@ const ov = await post("/api", {s: f1.session, op: "overview"});
 ok(ov.type === 37 && "ws" in ov.employees[0], "overview: company type + working-stats effectiveness for the Suggested roster");
 ok(homeT.includes("Suggested roster") && homeT.includes("function hungarian(") && homeT.includes("const s=stat*WSM();return Math.floor(Math.min(45,(45/req)*s)+Math.max(0,5*(Math.log(s/req)/Math.log(2))))")
    && homeT.includes('api("settings_put",{data,updated:Date.now()})') && homeT.includes("asViewer()"), "page: Suggested roster with the script's equation + solver; saves to synced settings, viewers never save");
+// Dec 26 2026: management estimate - overview carries the rest of the breakdown; the page has the rule, Best manager
+// and the management-aware Suggested roster; the rule reproduces FAFO's observed bonuses
+ok("merits" in ov.employees[0] && "edu" in ov.employees[0] && "mgmt" in ov.employees[0], "overview: merits, director education and management for the management estimate");
+{ const i = homeT.indexOf("const MG_T="), j = homeT.indexOf("const mgFixed=");
+  const mg = new Function(homeT.slice(i, j).replace(/const mgRole=[^\n]*\n/, "") + "return mgBonus;")();
+  ok(mg(35, 132) === 29 && mg(35, 115) === 25 && mg(13, 93) === 25 && mg(25, 127) === 30 && mg(97, 132) === 9 && mg(124, 132) === 1 && mg(140, 132) === 0 && mg(50, 0) === 0,
+    "management rule: FAFO's observed bonuses (manager 93-132), the 30 cap, nothing above base 125 or without a manager"); }
+ok(homeT.includes("function drawBestManager(") && homeT.includes('["manager","Best manager"]') && homeT.includes("Estimate check") && homeT.includes("pool.forEach(e=>{const o=solve(e)"),
+  "page: Best manager view (with Estimate check) and the Suggested roster tries each employee as the manager");
 // ---- Dec 22 2026: HR Management (BUS2110) from the API + the efficiency check after each daily read ----
 { const kvv = k => { const r = q("SELECT v FROM kv WHERE k = ?", k)[0]; return r ? JSON.parse(r.v) : null; };
   // Director6 (666) hasn't completed BUS2110: no bonus; Wren (Guard, man 1000 / end 2000) = 45 + 45 = 90, Torn says 92
