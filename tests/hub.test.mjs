@@ -785,6 +785,37 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
      "page: role composition on Employees, waits for the position requirements (no blank page)");
   bandDone.clear(); Date.now = () => T0; }
 
+// 7m. Dec 26 2026: LAB - measurement only. Twelve consecutive days built from a known rule (made = 20 per 100 Mill
+// Operator effectiveness x (1 + 0.5 x Foreman effectiveness / 100)); one employee moves on day 7, so that day is mixed.
+{
+  env.DB._db.prepare("DELETE FROM company_day WHERE company_id = 900").run();
+  const ins = env.DB._db.prepare("INSERT INTO company_day (company_id, day, captured, by_pid, rating, daily_income, daily_customers, employees, data, source) VALUES (900, ?, ?, 666, 5, ?, ?, 4, ?, 'timer')");
+  const mo = [300, 320, 310, 340, 360, 330, 350, 370, 365, 390, 380, 400], pf = [80, 60, 100, 70, 90, 110, 85, 65, 120, 95, 75, 105];
+  for (let i = 0; i < 12; i++) {
+    const day = new Date(Date.parse("2026-12-01T12:00:00Z") + i * 864e5).toISOString().slice(0, 10);
+    const made = Math.round(20 * mo[i] / 100 * (1 + 0.5 * pf[i] / 100)), cust = 40 + i, sold = i % 4 === 3 ? made + 200 : Math.round(made * 0.8);
+    const left = i % 4 === 3 ? 0 : 500;
+    const emp = {1: {name: "Mo1", position: "Mill Operator", effectiveness: {total: mo[i] / 2}}, 2: {name: "Mo2", position: "Mill Operator", effectiveness: {total: mo[i] / 2}},
+      3: {name: "Fo", position: "Production Foreman", effectiveness: {total: pf[i]}}, 4: {name: "Sa", position: i >= 6 ? "Secretary" : "Sales Executive", effectiveness: {total: 90}}};
+    ins.run(day, Date.parse(day + "T18:10:00Z"), sold * 7000, cust, JSON.stringify({company: {ID: 900, daily_customers: cust}, company_detailed: {popularity: 30 + i, advertising_budget: 500000, upgrades: {storage_size: "Small room", storage_space: 10000}},
+      company_employees: emp, company_stock: {"Salt (ton)": {cost: 0, rrp: 7500, price: 7500, in_stock: left, on_order: 0, sold_amount: sold, sold_worth: sold * 7500, created_amount: made}}}));
+  }
+  const lab = await post("/api", {s: f1.session, op: "lab"});
+  const best = lab.production.filter(m => m.miss != null).sort((a, b) => a.miss - b.miss)[0];
+  ok(lab.ok && lab.counts.days === 12 && lab.counts.mixedDays === 2 && lab.changes.length === 1 && lab.changes[0].kind === "moved" && lab.changes[0].to === "Secretary" && lab.changes[0].day === "2026-12-07",
+     "lab: roster change found from the daily rosters (Sales Executive -> Secretary on 7 Dec); the first day and that day are mixed");
+  // a 3-term model containing the same two can tie it (its extra strength fits ~0); the Foreman multiplier must be in the winner
+  ok(best && /^Mill Operator × Production Foreman/.test(best.name) && best.miss < 0.01 && Math.abs(best.params[0] - 20) < 0.5 && Math.abs(best.params[1] - 0.5) < 0.02,
+     "lab: the Foreman-as-multiplier model wins and recovers the rule (rate " + (best && best.params[0].toFixed(2)) + ", strength " + (best && best.params[1].toFixed(3)) + ")");
+  ok(lab.counts.salesDays === lab.days.filter(d => !d.mixed && !d.out).length && lab.counts.outDays === 3 && lab.censored && lab.censored.days >= 1, "lab: sold-out days left out of sales and checked afterwards");
+  ok((await post("/api", {s: wv1 ? wv1.session : "x", op: "lab"})).ok !== true, "lab: not for anyone but the director");
+  const hp = homeT;
+  const scr = [...hp.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x => x[1]).join("\n");
+  let parsed = true; try { new Function(scr); } catch (e) { parsed = e.message; }
+  ok(parsed === true, "page: its script still parses after the Lab (" + parsed + ")");
+  ok(hp.includes('["lab","Lab"]') && hp.includes("function drawLab(") && hp.includes("Measurement only"), "page: Lab tab");
+}
+
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");

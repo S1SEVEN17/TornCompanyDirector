@@ -406,6 +406,149 @@ const weekEndOf = k => { const g = new Date(k + "T12:00:00Z").getUTCDay(); retur
 const avgOf = a => { const x = a.filter(v => v != null); return x.length ? x.reduce((s, v) => s + v, 0) / x.length : null; };
 const STOCK_FULL = 0.99;   // a read at 99%+ of storage counts as "full" (production past the cap is held back)
 // rows: oldest first, [{day, source, customers, income, stock}]. opts: {level (alert %, default 90), storageAlert, soldOutAlert}
+// =====================================================================================================
+// LAB (Dec 26 2026). User: "I want to measure some things for the Production Rates and Sales Rates. In a mining
+// corporation, Mill Operators produce salt, which is then sold by Sales Executives. Production Foreman I assume
+// increases the production of Mill Operators. Secretary assists Sales Executives, Site Managers and Production
+// Foremans. ... None of this should be used in any decisions yet, I want to measure and experiment with potential
+// outcomes before actually implementing any systems based on these estimates." Then: "Yes build this lab tab. The HUB
+// should detect role changes from the daily rosters automatically."
+// MEASUREMENT ONLY: nothing in the Hub or the script reads these numbers. op lab (director only, no Torn calls) works
+// from the stored daily records:
+//   - each day's roster (role + effectiveness per employee, Torn's secretary `value` when there is one), summed per role
+//   - stock made (Torn's created_amount), sold, price against RRP, customers, popularity, advertising, storage fill
+//   - roster changes found by comparing each day's roster with the day before (moved / joined / left). A day whose
+//     roster differs from the day before, or whose day before isn't stored, is "mixed": the change happened somewhere
+//     inside that report day, so it is left out of every fit. Storage-full days are left out of production; sold-out days
+//     are left out of sales (a sold-out day shows the stock, not the demand) and only checked afterwards ("demand at least").
+//   - competing models, each judged by leaving one clean day out at a time and predicting it from the others: the
+//     typical miss (median, in % and in units) is that model's accuracy. Models with more terms than the clean days
+//     support are not fitted.
+// =====================================================================================================
+const LAB_DAYS = 120;
+function labSolve(X, y) {   // least squares without an intercept term (columns of X), by the normal equations
+  const k = X[0].length, A = Array.from({length: k}, () => new Array(k + 1).fill(0));
+  X.forEach((row, i) => { for (let a = 0; a < k; a++) { for (let c = 0; c < k; c++) A[a][c] += row[a] * row[c]; A[a][k] += row[a] * y[i]; } });
+  for (let c = 0; c < k; c++) {
+    let piv = c; for (let r = c + 1; r < k; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+    if (Math.abs(A[piv][c]) < 1e-12) return null;
+    [A[c], A[piv]] = [A[piv], A[c]];
+    for (let r = 0; r < k; r++) if (r !== c) { const f = A[r][c] / A[c][c]; for (let q = c; q <= k; q++) A[r][q] -= f * A[c][q]; }
+  }
+  return A.map((r, i) => r[k] / r[i]);
+}
+const labMedian = a => { const s = a.slice().sort((x, y) => x - y), n = s.length; return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : null; };
+function labCorr(a, b) {
+  const n = a.length; if (n < 3) return null;
+  const ma = a.reduce((t, v) => t + v, 0) / n, mb = b.reduce((t, v) => t + v, 0) / n;
+  let sab = 0, saa = 0, sbb = 0; for (let i = 0; i < n; i++) { sab += (a[i] - ma) * (b[i] - mb); saa += (a[i] - ma) ** 2; sbb += (b[i] - mb) ** 2; }
+  return saa && sbb ? sab / Math.sqrt(saa * sbb) : null;
+}
+// one model: rows [{day, y, x: [...]}] -> {params, miss (median |%|), missUnits, n, preds, warn} | {n, need}
+function labFit(rows, terms) {
+  const n = rows.length, k = terms;
+  if (n < k + 3) return {n, need: k + 3 - n};
+  const full = labSolve(rows.map(r => r.x), rows.map(r => r.y));
+  if (!full) return {n, warn: "these terms move exactly together in the stored days - they can't be told apart yet"};
+  const preds = rows.map((r, i) => {
+    const o = rows.filter((_, j) => j !== i), c = labSolve(o.map(q => q.x), o.map(q => q.y));
+    const p = c ? r.x.reduce((t, v, j) => t + v * c[j], 0) : null;
+    return {day: r.day, actual: r.y, pred: p, miss: p == null || !r.y ? null : (p - r.y) / r.y};
+  });
+  const ms = preds.filter(p => p.miss != null);
+  let warn = null;
+  for (let a = 0; a < k && !warn; a++) for (let b = a + 1; b < k && !warn; b++) {
+    const r = labCorr(rows.map(q => q.x[a]), rows.map(q => q.x[b]));
+    if (r != null && Math.abs(r) > 0.95) warn = "two of its terms rose and fell together on almost every day (r " + r.toFixed(2) + ") - their separate effects aren't reliable yet";
+  }
+  return {n, params: full, miss: labMedian(ms.map(p => Math.abs(p.miss))), missUnits: labMedian(ms.map(p => Math.abs(p.pred - p.actual))), preds, warn};
+}
+function labAnalysis(recs) {
+  // recs: oldest first [{day, d}] with d = the parsed daily record
+  const days = [], changes = [];
+  let prev = null;
+  recs.forEach(({day, d}) => {
+    if (!d || d.console || !d.company_employees) { prev = null; return; }
+    const roster = {};
+    Object.entries(d.company_employees).forEach(([id, e]) => { if (!e || typeof e !== "object") return;
+      roster[id] = {name: String(e.name || id), pos: String(e.position || "?"), eff: num(e.effectiveness && e.effectiveness.total) || 0, value: num(e.value)}; });
+    const roles = {};
+    Object.values(roster).forEach(e => { const r = roles[e.pos] || (roles[e.pos] = {n: 0, eff: 0, value: null}); r.n++; r.eff += e.eff; if (e.value != null) r.value = (r.value || 0) + e.value; });
+    const co = d.company || {}, de = d.company_detailed || {}, st = stockOf(d);
+    const it = st && st.items && st.items[0] ? st.items[0] : null;   // the company's (first) product
+    const ch = [];
+    const consecutive = prev && dayGap(prev.day, day) === 1;
+    if (consecutive) {
+      Object.entries(roster).forEach(([id, e]) => { const p = prev.roster[id];
+        if (!p) ch.push({kind: "joined", name: e.name, to: e.pos}); else if (p.pos !== e.pos) ch.push({kind: "moved", name: e.name, from: p.pos, to: e.pos}); });
+      Object.entries(prev.roster).forEach(([id, p]) => { if (!roster[id]) ch.push({kind: "left", name: p.name, from: p.pos}); });
+    }
+    ch.forEach(c => changes.push(Object.assign({day, after: prev.day}, c)));
+    const fill = st && st.space ? (st.items.reduce((t, x) => t + (x.in || 0), 0)) / st.space : null;
+    days.push({day, roster, roles, mixed: !consecutive || ch.length > 0, why: !prev ? "first stored day" : !consecutive ? "the day before isn't stored" : ch.length ? "roster changed" : null,
+      made: it ? it.made : null, sold: it ? it.sold : null, left: it ? it.in : null, price: it ? it.price : null, rrp: it ? it.rrp : null,
+      product: it ? it.name : null, out: !!(it && it.in === 0 && it.sold > 0), full: fill != null && fill >= STOCK_FULL,
+      customers: num(co.daily_customers), pop: num(de.popularity), ad: num(de.advertising_budget), totEff: Object.values(roster).reduce((t, e) => t + e.eff, 0)});
+    prev = {day, roster};
+  });
+  const roleNames = [...new Set(days.flatMap(x => Object.keys(x.roles)))].sort();
+  const E = (x, r) => (x.roles[r] ? x.roles[r].eff : 0);
+  const rank = list => list.filter(m => m.fit && m.fit.miss != null).sort((a, b) => a.fit.miss - b.fit.miss);
+  // ---- production: clean days with Made known and storage not full
+  const P = days.filter(x => !x.mixed && x.made != null && x.made > 0 && !x.full);
+  const pm = [];
+  pm.push({name: "Everyone's effectiveness", formula: "made = rate × total effectiveness", terms: ["rate per 100 effectiveness"], fit: labFit(P.map(x => ({day: x.day, y: x.made, x: [x.totEff / 100]})), 1)});
+  roleNames.forEach(R => { if (P.some(x => E(x, R) > 0)) pm.push({name: R + " only", role: R, formula: "made = rate × " + R + " effectiveness", terms: ["rate per 100 effectiveness"],
+    fit: labFit(P.map(x => ({day: x.day, y: x.made, x: [E(x, R) / 100]})), 1)}); });
+  const bestP = rank(pm.filter(m => m.role))[0];
+  if (bestP) {
+    const R = bestP.role;
+    roleNames.filter(B => B !== R && P.some(x => E(x, B) > 0)).forEach(B => pm.push({name: R + " × " + B, role: R, boost: B,
+      formula: "made = rate × " + R + " eff × (1 + strength × " + B + " eff / 100)", terms: ["rate per 100 effectiveness", "strength"], ratio: true,
+      fit: labFit(P.map(x => ({day: x.day, y: x.made, x: [E(x, R) / 100, E(x, R) / 100 * E(x, B) / 100]})), 2)}));
+    const bestB = rank(pm.filter(m => m.boost))[0];
+    if (bestB) roleNames.filter(C => C !== R && C !== bestB.boost && P.some(x => E(x, C) > 0)).forEach(C => pm.push({name: R + " × " + bestB.boost + " + " + C, role: R, boost: bestB.boost, boost2: C,
+      formula: "made = rate × " + R + " eff × (1 + s1 × " + bestB.boost + " eff / 100 + s2 × " + C + " eff / 100)", terms: ["rate per 100 effectiveness", "strength s1", "strength s2"], ratio: true,
+      fit: labFit(P.map(x => ({day: x.day, y: x.made, x: [E(x, R) / 100, E(x, R) / 100 * E(x, bestB.boost) / 100, E(x, R) / 100 * E(x, C) / 100]})), 3)}));
+  }
+  // ---- sales: clean days that didn't sell out, with customers
+  const S = days.filter(x => !x.mixed && !x.out && x.sold != null && x.customers > 0);
+  const sm = [];
+  sm.push({name: "Customers only", formula: "sold = units per customer × customers", terms: ["units per customer"], fit: labFit(S.map(x => ({day: x.day, y: x.sold, x: [x.customers]})), 1)});
+  if (S.some(x => x.rrp)) sm.push({name: "Customers + price", formula: "sold = customers × (a + b × price as % of RRP / 100)", terms: ["a", "b"],
+    fit: labFit(S.filter(x => x.rrp).map(x => ({day: x.day, y: x.sold, x: [x.customers, x.customers * x.price / x.rrp]})), 2)});
+  roleNames.forEach(R => { if (S.some(x => E(x, R) > 0)) sm.push({name: "Customers × " + R, role: R, formula: "sold = rate × customers × " + R + " eff / 100", terms: ["units per customer per 100 effectiveness"],
+    fit: labFit(S.map(x => ({day: x.day, y: x.sold, x: [x.customers * E(x, R) / 100]})), 1)}); });
+  const bestS = rank(sm.filter(m => m.role))[0];
+  if (bestS) roleNames.filter(B => B !== bestS.role && S.some(x => E(x, B) > 0)).forEach(B => sm.push({name: "Customers × " + bestS.role + " × " + B, role: bestS.role, boost: B,
+    formula: "sold = rate × customers × " + bestS.role + " eff × (1 + strength × " + B + " eff / 100)", terms: ["rate", "strength"], ratio: true,
+    fit: labFit(S.map(x => ({day: x.day, y: x.sold, x: [x.customers * E(x, bestS.role) / 100, x.customers * E(x, bestS.role) / 100 * E(x, B) / 100]})), 2)}));
+  // ---- customers: popularity and advertising (every stored day with customers - staff changes don't stop customers)
+  const C = days.filter(x => x.customers != null && x.pop != null);
+  const cm = [{name: "Popularity", formula: "customers = a + b × popularity", terms: ["a", "b"], fit: labFit(C.map(x => ({day: x.day, y: x.customers, x: [1, x.pop]})), 2)}];
+  if (C.some(x => x.ad)) cm.push({name: "Popularity + advertising", formula: "customers = a + b × popularity + c × advertising ($m)", terms: ["a", "b", "c"], fit: labFit(C.map(x => ({day: x.day, y: x.customers, x: [1, x.pop, (x.ad || 0) / 1e6]})), 3)});
+  // the sold-out days, checked against the best sales model afterwards ("demand at least what sold")
+  const winS = rank(sm)[0];
+  let censored = null;
+  if (winS && winS.fit.params) {
+    const xs = x => winS.name === "Customers only" ? [x.customers] : winS.name === "Customers + price" ? [x.customers, x.customers * x.price / x.rrp]
+      : winS.boost ? [x.customers * E(x, winS.role) / 100, x.customers * E(x, winS.role) / 100 * E(x, winS.boost) / 100] : [x.customers * E(x, winS.role) / 100];
+    const outs = days.filter(x => !x.mixed && x.out && x.customers > 0 && (winS.name !== "Customers + price" || x.rrp));
+    const ok = outs.filter(x => xs(x).reduce((t, v, j) => t + v * winS.fit.params[j], 0) >= x.sold);
+    censored = {days: outs.length, consistent: ok.length};
+  }
+  const pack = list => list.map(m => ({name: m.name, formula: m.formula, terms: m.terms, ratio: !!m.ratio, n: m.fit.n, need: m.fit.need || 0, warn: m.fit.warn || null,
+    miss: m.fit.miss ?? null, missUnits: m.fit.missUnits ?? null,
+    params: m.fit.params ? (m.ratio ? m.fit.params.map((v, i) => i === 0 ? v : v / m.fit.params[0]) : m.fit.params) : null,
+    preds: m.fit.preds || null}));
+  return {
+    days: days.slice().reverse().map(x => ({day: x.day, mixed: x.mixed, why: x.why, made: x.made, sold: x.sold, left: x.left, price: x.price, rrp: x.rrp, product: x.product,
+      out: x.out, full: x.full, customers: x.customers, pop: x.pop, ad: x.ad, totEff: x.totEff, roles: x.roles})),
+    roles: roleNames, changes: changes.reverse(),
+    counts: {days: days.length, prodDays: P.length, salesDays: S.length, outDays: days.filter(x => x.out).length, mixedDays: days.filter(x => x.mixed).length},
+    production: pack(pm), sales: pack(sm), customers: pack(cm), censored};
+}
+
 // least squares y = a + b*x, with R^2
 function linFit(pts) {
   const n = pts.length; if (n < 2) return null;
@@ -2279,6 +2422,14 @@ async function doApi(env, ctx, req) {
 
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
   // the script. Alert settings come from the request, else from the director's synced script settings (stockAlert).
+  // LAB (Dec 26 2026): measurement only - see labAnalysis. Director only, no Torn calls.
+  if (op === "lab") {
+    const no = directorOnly(); if (no) return no;
+    const rows = ((await env.DB.prepare("SELECT day, data FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT ?").bind(u.company_id, LAB_DAYS).all()).results || []).reverse();
+    const recs = rows.map(r => { let d = null; try { d = JSON.parse(r.data || "null"); } catch (e) { d = null; } return {day: r.day, d}; });
+    return json(Object.assign({ok: true}, labAnalysis(recs)));
+  }
+
   if (op === "stock") {
     const no = directorOnly(); if (no) return no;
     const cid = u.company_id;
@@ -2612,7 +2763,7 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["stock","Stock"],["breakeven","Break even"],["rankings","Rankings"],["employees","Employees"],["collection","Collection"],["account","Account"]];   /* Dec 19 2026: + Rankings */
+const TABS=[["overview","Overview"],["stock","Stock"],["breakeven","Break even"],["rankings","Rankings"],["employees","Employees"],["lab","Lab"],["collection","Collection"],["account","Account"]];   /* Dec 26 2026: + Lab (measurement only) */   /* Dec 19 2026: + Rankings */
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
 let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
@@ -2766,7 +2917,7 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,lab:drawLab,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
 /* SUNDAY RE-RANK + STAR ESTIMATE (Dec 25 2026): projected weekly income and place at Sunday's re-rank (op rerank), and
    the estimated star level (estimate - starEstimate on the Hub: your place among the companies at your star, the share
@@ -2822,6 +2973,58 @@ if(mine!=null&&a.ratings.length>rs.length||STRALL){const b=el("button","b5",STRA
    all six sections; one month; only the same report day is ever compared; 18:00 band reads with a toggle "Within your
    range (calls)" / "All (calls)", on/off on the Hub with the Hub key (the script can't switch it on); the midnight
    snapshot covers anything not read. Starts off. Today's band read is shown on its own, never mixed with the report day. */
+/* LAB (Dec 26 2026; user: "I want to measure some things for the Production Rates and Sales Rates ... None of this
+   should be used in any decisions yet" and "The HUB should detect role changes from the daily rosters automatically").
+   Measurement only - op lab. The models compete on how well they predict a stored day they weren't fitted to; the
+   typical miss is their accuracy. Mixed days (the roster changed, or the day before isn't stored) never count. */
+let LAB=null,LABLOAD=false;
+async function loadLab(){LABLOAD=true;try{LAB=await api("lab")}catch(e){LAB={ok:false,error:"Couldn't load the Lab."}}LABLOAD=false;if(TAB==="lab")draw()}
+const labPct=v=>v==null?"—":(Math.round(v*1000)/10)+"%";
+const labN=v=>v==null?"—":Math.round(v).toLocaleString("en-US");
+function labNum(v){if(v==null||!isFinite(v))return "—";const a=Math.abs(v);return a>=100?Math.round(v).toLocaleString("en-US"):a>=1?v.toFixed(2):v.toFixed(4)}
+function labModels(title,list,unit,emptyTxt){const out=el("div"),box=el("div","card");out.append(el("h2","",title),box);
+if(!list||!list.length){box.append(el("p","dim",emptyTxt));return out}
+const ranked=list.slice().sort((a,b)=>(a.miss==null)-(b.miss==null)||(a.miss||0)-(b.miss||0));
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Model</th><th>Typical miss</th><th>Days</th><th class='l'>Measured</th></tr>";
+ranked.forEach((m,i)=>{const tr=el("tr"),a=el("td","l");a.append(el("b","",m.name));if(i===0&&m.miss!=null)a.append(el("span","tag","best so far"));a.append(el("span","sub",m.formula));
+const ms=el("td","");if(m.miss!=null){ms.append(document.createTextNode(labPct(m.miss)));ms.append(el("span","sub",labN(m.missUnits)+" "+unit))}else ms.textContent="—";
+const dn=el("td","",String(m.n||0));const me=el("td","l");
+if(m.need)me.append(el("span","dim","needs "+m.need+" more clean day"+(m.need===1?"":"s")));
+else if(m.params)m.terms.forEach((tm,j)=>{me.append(el("div","",tm+": "+labNum(m.params[j])))});
+if(m.warn)me.append(el("span","sub bad",m.warn));
+tr.append(a,ms,dn,me);t.append(tr)});w.append(t);box.append(w);
+const best=ranked[0];if(best&&best.preds&&best.miss!=null){const d=el("details"),sm=el("summary","","Each day: "+best.name+", predicted from the other days");d.append(sm);
+const w2=el("div","tw"),t2=el("table");t2.innerHTML="<tr><th class='l'>Day</th><th>Actual</th><th>Predicted</th><th>Miss</th></tr>";
+best.preds.slice().reverse().forEach(p=>{const tr=el("tr");tr.append(el("td","l",wd(p.day)+" "+md(p.day)),el("td","",labN(p.actual)),el("td","",labN(p.pred)),el("td",p.miss!=null&&Math.abs(p.miss)>0.15?"bad":"",p.miss==null?"—":(p.miss>0?"+":"")+labPct(p.miss)));t2.append(tr)});
+w2.append(t2);d.append(w2);box.append(d)}
+out.box=box;return out}
+function drawLab(){const m=ME.me;if(ME.viewing||!m.director){app.append(el("p","dim","The Lab is for the company's director only."));return}
+if(!LAB){app.append(el("p","dim","Loading the Lab…"));if(!LABLOAD)loadLab();return}
+if(!LAB.ok){app.append(el("p","bad",LAB.error||"Couldn't load the Lab."));return}
+const L=LAB,cn=L.counts,unit=(L.days[0]&&L.days[0].product&&/[(]ton/i.test(L.days[0].product))?"t":"";
+const top=el("div","strip");top.append(el("span","tag","Measurement only"),el("span","dim","Nothing on the Hub or in the script uses these numbers. Each model is judged by predicting days it wasn't fitted to."));app.append(top);
+const g=el("div","grid g4");g.append(tile("Days stored",String(cn.days)),tile("Clean production days",String(cn.prodDays),"","roster unchanged, storage not full"),tile("Clean sales days",String(cn.salesDays),"",cn.outDays+" sold-out day"+(cn.outDays===1?"":"s")+" left out"),tile("Mixed days",String(cn.mixedDays),"","roster changed or day before missing"));app.append(g);
+app.append(labModels("Production",L.production,unit||"made","No days with stock made yet."));
+const sb=labModels("Sales",L.sales,unit||"sold","No clean sales days yet - days that sold out are left out, because they show the stock rather than the demand.");
+if(L.censored&&L.censored.days)(sb.box||sb).append(el("p","dim","Sold-out days check: the best model says demand was at least what sold on "+L.censored.consistent+" of "+L.censored.days+" sold-out days."));
+app.append(sb);
+app.append(labModels("Customers",L.customers,"customers","No days with customers yet."));
+/* role changes found from the daily rosters */
+app.append(el("h2","","Roster changes"));const rc=el("div","card");
+if(!L.changes.length)rc.append(el("p","dim","No role changes between stored days yet."));
+else{const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Report day</th><th class='l'>Employee</th><th class='l'>Change</th></tr>";
+L.changes.slice(0,60).forEach(c=>{const tr=el("tr");tr.append(el("td","l",wd(c.day)+" "+md(c.day)),el("td","l",c.name),el("td","l",c.kind==="moved"?c.from+" → "+c.to:c.kind==="joined"?"joined as "+c.to:"left ("+c.from+")"));t.append(tr)});w.append(t);rc.append(w)}
+app.append(rc);
+/* every day: status, stock, sales drivers and each role's effectiveness */
+app.append(el("h2","","Days"));const dc=el("div","card");const w=el("div","tw"),t=el("table");
+let h="<tr><th class='l'>Day</th><th>Made</th><th>Sold</th><th>Left</th><th>Customers</th><th>Price % RRP</th><th>Popularity</th><th>Ads</th><th>Total eff</th>";
+L.roles.forEach(r=>{h+="<th>"+r.replace(/&/g,"&amp;").replace(/</g,"&lt;")+"</th>"});t.innerHTML=h+"</tr>";
+L.days.forEach(d=>{const tr=el("tr"),a=el("td","l");a.append(el("b","",wd(d.day)+" "+md(d.day)));
+if(d.mixed)a.append(el("span","tag",d.why||"mixed"));if(d.out)a.append(el("span","tag","sold out"));if(d.full)a.append(el("span","tag","storage full"));
+tr.append(a,el("td","",labN(d.made)),el("td","",labN(d.sold)),el("td","",labN(d.left)),el("td","",labN(d.customers)),el("td","",d.rrp?Math.round(d.price/d.rrp*100)+"%":"—"),el("td","",labN(d.pop)),el("td","",d.ad!=null?money(d.ad):"—"),el("td","",labN(d.totEff)));
+L.roles.forEach(r=>{const x=d.roles[r],c=el("td","",x?labN(x.eff):"—");if(x){c.title=x.n+" employee"+(x.n===1?"":"s")+(x.value!=null?" · secretary value "+x.value.toLocaleString("en-US"):"");c.append(el("span","sub",x.n+" staff"))}tr.append(c)});t.append(tr)});
+w.append(t);dc.append(w);app.append(dc);
+const rb=el("button","b2","Reload");rb.type="button";rb.onclick=()=>{LAB=null;draw()};app.append(rb)}
 let RK=null,RKLOAD=false,RKALL=false;
 /* ===== BREAK EVEN tab (Dec 20 2026 - user: "I want directors to be able to set a "Break Even" point. For me, my "Break
    Even" point would be company purchase price and any upgrade costs, along with net income changes." Decisions: profit
