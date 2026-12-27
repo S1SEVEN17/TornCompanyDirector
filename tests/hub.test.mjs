@@ -465,6 +465,10 @@ ok(calls.length === 0, "21:00: hourly backup skipped - the script's reading is n
   ok(d1.rows.map(x => x.id).join() === "5001" && d2.rows.map(x => x.id).join() === "5002" && d3.rows.map(x => x.id).join() === "5001" && d3.rows[0].spouse === 6001 && d4.total === 0,
     "recruits: Donator, Faction and Married checkboxes keep only those players (and combine)");
   ok((await R({emp: "all", left: true})).total === 0, "recruits: nobody has left a company yet (first file)");
+  // Dec 27 2026: "Pull player list now" - one Torn call (an unchanged file isn't saved again), then 10 minutes' wait
+  const c0 = userSnapCalls, p1 = await post("/api", {s: f1.session, op: "recruit_pull"}), p2 = await post("/api", {s: f1.session, op: "recruit_pull"});
+  ok(p1.ok && (p1.result === "unchanged" || p1.result === "saved") && p1.pool === 4 && userSnapCalls === c0 + 1 && !p2.ok && p2.status === 429 && userSnapCalls === c0 + 1,
+    "recruit_pull: pulls now (one call; same file = unchanged), a second pull within 10 minutes is refused without a call");
   void n0;
 }
 const mf = await post("/api", {s: f1.session, op: "me"});

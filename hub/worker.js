@@ -2611,6 +2611,20 @@ async function doApi(env, ctx, req) {
     return json({ok: true, day: meta ? meta.v : null, saved_at: meta ? meta.at : null, pool: pool ? pool.n : 0, contacted: cc ? cc.n : 0, left_days: RECRUIT_LEFT_DAYS,
       total: tot ? tot.n : 0, offset: off, rows: rows.map(r => Object.assign(r, {age: r.signed_up ? Math.max(0, Math.floor((nowS - r.signed_up) / 86400)) : null}))});
   }
+  // Dec 27 2026 (user: "Pull the API request without waiting for the scheduled check." then "add the manual button
+  // and deploy."): the director's "Pull player list now" button - the same pullUserSnapshot as the scheduled one
+  // (1 Torn call), at most once per 10 minutes for the whole Hub.
+  if (op === "recruit_pull") {
+    const no = directorOnly(); if (no) return no;
+    const last = await env.DB.prepare("SELECT at FROM kv WHERE k = 'usnap:manual'").first();
+    if (last && Date.now() - last.at < 10 * 60000) return fail("The player list was pulled less than 10 minutes ago - try again in " + Math.ceil((10 * 60000 - (Date.now() - last.at)) / 60000) + " min.", 429);
+    await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:manual', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(Date.now(), String(u.pid)).run();
+    const result = await pullUserSnapshot(env);
+    const meta = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:day'").first();
+    const pool = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(meta ? meta.v : "").first();
+    const okr = result === "saved" || result === "unchanged";
+    return json({ok: okr, result, day: meta ? meta.v : null, pool: pool ? pool.n : 0, error: okr ? undefined : "Couldn't pull the player list (" + result + "). The Collection tab's log has the details."});
+  }
   if (op === "recruit_mark") {
     const no = directorOnly(); if (no) return no;
     const id = Math.round(Number(b.id)); if (!(id > 0)) return fail("no player");
@@ -3214,8 +3228,11 @@ cr.append(cbx("donator","are donators"),cbx("faction","are in a faction"),cbx("m
 fb.append(r1,r2);app.append(fb);
 if(!RC){app.append(el("p","dim","Loading players…"));if(!RCLOAD)loadRecruits();return}
 if(!RC.ok){app.append(el("p","bad",RC.error||"Couldn't load the player list."));return}
-if(!RC.pool){app.append(el("p","dim","No player list yet. The Hub reads Torn's daily list of active players once a day; it shows here after the first read."));return}
-const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"));app.append(st);
+/* Dec 27 2026: "Pull player list now" (op recruit_pull - one Torn call, at most once per 10 minutes) */
+const pullBtn=()=>{const pb=el("button","b2","Pull player list now");pb.type="button";pb.onclick=async()=>{pb.disabled=true;pb.textContent="Pulling… (about a minute)";
+const r=await api("recruit_pull");say(r.ok?(r.result==="saved"?"Player list saved: "+fmt(r.pool)+" players.":"Torn's list hasn't changed since the last pull ("+fmt(r.pool)+" players)."):(r.error||"Couldn't pull the player list."),!!r.ok);RC=null;loadRecruits();draw()};return pb};
+if(!RC.pool){app.append(el("p","dim","No player list yet. The Hub reads Torn's daily list of active players once a day; it shows here after the first read."),pullBtn());return}
+const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"));const sb=pullBtn();sb.className="b5 sm";sb.style.marginLeft="auto";st.append(sb);app.append(st);
 /* table: click Level / Account age / Awards to sort */
 const w=el("div","tw rct");w.style.marginTop="10px";const t=el("table"),hr=el("tr"),narrow=window.matchMedia("(max-width:600px)").matches;
 const sortTh=(k,l,cls)=>{const th=el("th",cls,l+(RCF.sort===k?(RCF.dir==="desc"?" ▼":" ▲"):""));th.style.cursor="pointer";if(RCF.sort===k)th.style.color="#f0c060";th.onclick=()=>{if(RCF.sort===k)RCF.dir=RCF.dir==="desc"?"asc":"desc";else{RCF.sort=k;RCF.dir="desc"}rcSet("offset",0)};return th};
