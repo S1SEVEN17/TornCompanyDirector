@@ -53,6 +53,7 @@ const vwEmps = [
    effectiveness: {working_stats: 80, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 95}, v: 1000},
   {id: 102, name: "Ysolde", position: {id: 2, name: "Trainer"}, stats: {manual_labor: 900, intelligence: 900, endurance: 900}, wage: 90000,
    effectiveness: {working_stats: 70, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 85}, v: 800}];
+let userSnapCalls = 0, recruitLeft = false;
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
@@ -104,6 +105,18 @@ globalThis.fetch = async url => {
     L.push([2001, '"Rock, Paper ""Mines"""', 1650000000, dn, "img.png", 38, 5, 9001, 10, 12, 5000000, 40, 35000000, 280, 1].join(","));
     L.push([2002, "Deep Dig", 1650000000, dn, "", 38, 9, 9002, 20, 20, 9000000, 60, 63000000, 420, 1].join(","));
     L.push([2003, "Ore Ok", 1650000000, dn, "", 38, 3, 9003, 4, 10, 1000000, 10, 7000000, 70, 0].join(","));
+    return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
+  }
+  // Dec 27 2026: Torn's daily player snapshot (CSV, Recruitment) - changes once per UTC day (time_played)
+  if (u.pathname === "/v2/user/snapshot") {
+    userSnapCalls++;
+    const nowS = Math.floor(Date.now() / 1000), dn = Math.floor(Date.now() / 864e5), ago = d => nowS - d * 86400;
+    const L = ["id,name,gender,signed_up,level,rank,donator,faction,company,job,spouse,display_case,bazaar,fed,fed_reason,time_played,awards",
+      [5001, "Alpha", "Male", ago(400), 20, "Average", 1, 0, 0, "", 6001, 1, 0, 0, "", 1000 + dn, 50].join(","),
+      [5002, '"Beta, ""Jr"""', "Female", ago(30), 5, "Beginner", 0, 77, recruitLeft ? 0 : 2002, "", "", 0, 0, 0, "", 2000 + dn, 10].join(","),
+      [5003, "Gamma", "Male", ago(1000), 60, "Champion", 1, 0, 0, "", "", 0, 0, 1, "Multiple accounts", 3000 + dn, 300].join(","),
+      [5004, "Delta", "Male", ago(200), 35, "Average", 0, 0, 900, "", "", 0, 0, 0, "", 4000 + dn, 80].join(","),
+      [5005, "Echo", "Female", ago(10), 2, "Beginner", 0, 0, 0, "", "", 0, 1, 0, "", 5000 + dn, 3].join(",")];
     return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
   }
   if (u.pathname === "/v2/company/search") {
@@ -382,7 +395,8 @@ const fday0 = (await post("/api", {s: f1.session, op: "me"})).day;
 const nextDay = new Date(Date.parse(fday0 + "T12:00:00Z") + 864e5).toISOString().slice(0, 10);
 const atN = (hh, mm) => Date.parse(nextDay + "T" + hh + ":" + mm + ":00Z");
 const rows900 = () => q("SELECT day, source, trains_left, staff_at FROM company_day WHERE company_id = 900 ORDER BY day");
-const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); };
+// (Dec 27 2026: the daily player snapshot for Recruitment is left out of these counts - it has its own checks below)
+const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); calls = calls.filter(c => !c.startsWith("/v2/user/snapshot")); };
 const ALL = "/company/?profile,detailed,employees,stock,applications,news";
 // the reading the script would send: Torn's own answer to the same combined call (the mock, with Director6's key)
 const scriptReading = async () => (await fetch("https://api.torn.com/company/?selections=profile,detailed,employees,stock,applications,news&key=FFFFFFFFFFFFFFFF&comment=TornCompanyDirector")).json();
@@ -424,6 +438,35 @@ ok((await post("/api", {s: f1.session, op: "push", data: Object.assign({}, rd, {
 ok((await post("/api", {s: f1.session, op: "push", data: {}})).status === 400, "push: needs a reading");
 await tick("21", "00");
 ok(calls.length === 0, "21:00: hourly backup skipped - the script's reading is newer than an hour");
+// ---- Dec 27 2026: RECRUITMENT - the daily player snapshot (once per UTC day, fed players left out) + op recruits / recruit_mark ----
+{
+  const n0 = userSnapCalls, pool = () => q("SELECT id FROM recruit_pool ORDER BY id").map(r => r.id);
+  ok(pool().length === 4 && !pool().includes(5003) && userSnapCalls > 0, "player snapshot saved: every player but the one in federal jail (4 of 5)");
+  const n1 = userSnapCalls; await tick("21", "30");
+  ok(userSnapCalls === n1, "player snapshot: no second call the same UTC day");
+  const R = o => post("/api", Object.assign({s: f1.session, op: "recruits"}, o || {}));
+  const r0 = await R({});
+  ok(r0.ok && r0.pool === 4 && r0.rows.map(x => x.id).join() === "5001,5005" && r0.rows[0].age >= 399 && r0.rows[0].age <= 400 && r0.rows[0].company === 0,
+    "recruits: unemployed by default, level high to low, account age in days; own staff (company 900) left out");
+  const r1 = await R({emp: "employed"});
+  ok(r1.rows.length === 1 && r1.rows[0].id === 5002 && r1.rows[0].name === 'Beta, "Jr"' && r1.rows[0].company === 2002 && r1.rows[0].faction === 77, "recruits: employed - quoted name, employer and faction");
+  const r2 = await R({emp: "all", lvMin: 3, lvMax: 30, ageMin: 20, ageMax: 500});
+  ok(r2.total === 2 && r2.rows.map(x => x.id).join() === "5001,5002", "recruits: level range 3-30 and account age 20-500 days");
+  const r3 = await R({emp: "all", sort: "age", dir: "asc"});
+  ok(r3.rows.map(x => x.id).join() === "5005,5002,5001", "recruits: sorted by account age, youngest first");
+  const m1 = await post("/api", {s: f1.session, op: "recruit_mark", id: 5001, name: "Alpha", on: true});
+  const r4 = await R({}), r5 = await R({contacted: "only"}), r6 = await R({contacted: "all"});
+  ok(m1.ok && r4.rows.map(x => x.id).join() === "5005" && r5.rows.length === 1 && r5.rows[0].contacted_at > 0 && r6.rows.length === 2 && r4.contacted === 1,
+    "recruit_mark: a contacted player is hidden by default, shown with Only / Show");
+  await post("/api", {s: f1.session, op: "recruit_mark", id: 5001, on: false});
+  ok((await R({})).rows.length === 2, "recruit_mark: unmarking brings the player back");
+  // Dec 27 2026 checkboxes: donator / in a faction / married (ticked = only those)
+  const d1 = await R({emp: "all", donator: true}), d2 = await R({emp: "all", faction: true}), d3 = await R({emp: "all", married: true}), d4 = await R({emp: "all", donator: true, married: true, faction: true});
+  ok(d1.rows.map(x => x.id).join() === "5001" && d2.rows.map(x => x.id).join() === "5002" && d3.rows.map(x => x.id).join() === "5001" && d3.rows[0].spouse === 6001 && d4.total === 0,
+    "recruits: Donator, Faction and Married checkboxes keep only those players (and combine)");
+  ok((await R({emp: "all", left: true})).total === 0, "recruits: nobody has left a company yet (first file)");
+  void n0;
+}
 const mf = await post("/api", {s: f1.session, op: "me"});
 ok(mf.today_trains_left === 0 && mf.today_staff_at > 0 && mf.warning === null, "me: today's trains + live time, no warning");
 // a day Torn never processes by 19:00 -> warning; Update HUB tries again
@@ -455,6 +498,7 @@ ok("merits" in ov.employees[0] && "edu" in ov.employees[0] && "mgmt" in ov.emplo
 ok(homeT.includes("function drawBestManager(") && homeT.includes('["manager","Best manager"]') && homeT.includes("Estimate check") && homeT.includes("pool.forEach(e=>{const o=solve(e)"),
   "page: Best manager view (with Estimate check) and the Suggested roster tries each employee as the manager");
 ok(homeT.includes("const FLOOR_PEN=1e4,fls={}") && homeT.includes("flAdj(idx[q],pr.tot,pinAdj(e,p,pr.tot*wOf(p)))"), "page: Role priority protects higher roles (a floor per seat, only the lowest role gives ground)");
+ok(homeT.includes('["recruit","Recruitment"]') && homeT.includes("function drawRecruit(") && homeT.includes('api("recruit_mark"') && homeT.includes('cbx("left","left a company in the last 7 days")'), "page: Recruitment tab (filters, checkboxes, contacted marks)");
 ok(homeT.includes('localStorage.getItem("tcd_plan_opts")') && homeT.includes("const mgDebP=e=>MGO.clean?0:mgDeb(e)") && homeT.includes("Math.max(Number(e.settled)||0,SETTLE_FULL)") && homeT.includes("mgBaseIn(e,e.position,true),n.M)"),
   "page: planning options (ignore addiction & inactivity, full settled-in) - the Estimate check stays on Torn's real figures");
 // ---- Dec 22 2026: HR Management (BUS2110) from the API + the efficiency check after each daily read ----
@@ -826,6 +870,36 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
   let parsed = true; try { new Function(scr); } catch (e) { parsed = e.message; }
   ok(parsed === true, "page: its script still parses after the Lab (" + parsed + ")");
   ok(hp.includes('["lab","Lab"]') && hp.includes("function drawLab(") && hp.includes("Measurement only"), "page: Lab tab");
+}
+
+// ---- Dec 27 2026: RECRUITMENT HISTORY - a later file shows Beta out of company 2002 -> "left a company in the last 7 days" ----
+{
+  recruitLeft = true;
+  const lastFile = q("SELECT v FROM kv WHERE k = 'usnap:day'")[0].v;
+  const later = Date.parse(lastFile + "T03:30:00Z") + 2 * 864e5;
+  Date.now = () => later; await worker.scheduled({scheduledTime: later}, env, ctx); await settle();
+  const row = q("SELECT company, left_day, left_company, day FROM recruit_pool WHERE id = 5002")[0];
+  ok(row && row.company === 0 && row.left_company === 2002 && row.left_day === new Date(later).toISOString().slice(0, 10), "player snapshot: leaving company 2002 is recorded (day + company)");
+  const L1 = await post("/api", {s: f1.session, op: "recruits", left: true}), L2 = await post("/api", {s: f1.session, op: "recruits", emp: "employed", left: true});
+  ok(L1.ok && L1.rows.map(x => x.id).join() === "5002" && L1.rows[0].left_recent && L1.rows[0].left_company_name === "Deep Dig" && L2.total === 0,
+    "recruits: Left a company (7 days) + Unemployed shows Beta with the company left; with Employed nobody");
+  const keep = q("SELECT COUNT(*) n FROM recruit_pool")[0].n;
+  ok(keep === 4, "player snapshot: rows kept between files (history)");
+  Date.now = () => later + 9 * 864e5;
+  ok((await post("/api", {s: f1.session, op: "recruits", left: true})).total === 1, "recruits: the newest file is still the one from that day, so its 7 days still count");
+}
+
+// ---- Dec 27 2026: COMPANY SNAPSHOT RETENTION - other company types keep 90 days, Hub companies' types are kept for good ----
+{
+  const t0 = Date.parse(q("SELECT v FROM kv WHERE k = 'usnap:day'")[0].v + "T18:05:00Z") + 864e5, hd = new Date(t0 - 18 * 3600e3).toISOString().slice(0, 10);
+  const old = new Date(Date.parse(hd + "T12:00:00Z") - 120 * 864e5).toISOString().slice(0, 10), recent = new Date(Date.parse(hd + "T12:00:00Z") - 10 * 864e5).toISOString().slice(0, 10);
+  const add = (type, day, id) => { env.DB._db.prepare("INSERT OR REPLACE INTO field_day (type, day, company_id, name, rating) VALUES (?, ?, ?, 'x', 3)").run(type, day, id);
+    env.DB._db.prepare("INSERT OR REPLACE INTO field_run (type, day, captured, companies, complete) VALUES (?, ?, 1, 1, 1)").run(type, day); };
+  add(99, old, 9901); add(99, recent, 9902); add(37, old, 3701);
+  Date.now = () => t0; await worker.scheduled({scheduledTime: t0}, env, ctx); await settle();
+  const f99 = q("SELECT company_id FROM field_day WHERE type = 99 ORDER BY company_id").map(r => r.company_id), f37 = q("SELECT COUNT(*) n FROM field_day WHERE type = 37 AND day = ?", old)[0].n;
+  ok(f99.join() === "9902" && f37 === 1 && q("SELECT COUNT(*) n FROM field_run WHERE type = 99 AND day = ?", old)[0].n === 0,
+    "retention: another type's 120-day-old snapshot rows are removed, its recent ones and the Hub companies' type (37) are kept");
 }
 
 // 8. misc

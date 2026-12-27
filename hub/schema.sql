@@ -180,3 +180,43 @@ CREATE TABLE IF NOT EXISTS band_day (
   snap_diff   INTEGER,                     -- NULL until the midnight snapshot for the day is saved
   PRIMARY KEY (type, day, company_id)
 );
+
+-- Dec 27 2026: RECRUITMENT (user: "For recruitment, there is an API call for the snapshot of all active users. Lets use
+-- this for building lists of possible applicants." / "Filters: Unemployed/Employed, Level Range, Account Age Range.
+-- Track contacted recruits. Hub only for now. Paid workers plan.").
+-- recruit_pool: Torn's daily v2 user/snapshot (every active player), one row per player, updated by each new file.
+-- day = the newest file the player was in (the list shows only players in the newest file); a player missing from
+-- the files for RECRUIT_KEEP_DAYS is deleted. Players in federal jail are left out (they can't apply).
+-- Dec 27 2026 (user: "Add filters: Checkboxes - Donator, Faction, Married." and "Recently Left a Company. This should
+-- be anyone who's recently left their company within the past 7 days and is still unemployed (if selected)"):
+-- spouse (married), and left_day / left_company - set when a new file shows the player out of the company they were
+-- in on the file before (unemployed or at another company); the day is the file's day.
+CREATE TABLE IF NOT EXISTS recruit_pool (
+  id          INTEGER PRIMARY KEY,         -- Torn player id
+  name        TEXT,
+  level       INTEGER,
+  signed_up   INTEGER,                     -- unix seconds (account age)
+  company     INTEGER,                     -- employer company id; 0 / NULL = not in a company
+  faction     INTEGER,                     -- faction id; 0 / NULL = none
+  awards      INTEGER,
+  donator     INTEGER,
+  spouse      INTEGER,                     -- spouse's player id; 0 / NULL = not married
+  left_day    TEXT,                        -- UTC day of the first file that showed them out of left_company
+  left_company INTEGER,                    -- the company they left
+  day         TEXT NOT NULL                -- the UTC day of the newest snapshot file the player was in
+);
+CREATE INDEX IF NOT EXISTS recruit_pool_level ON recruit_pool (level);
+CREATE INDEX IF NOT EXISTS recruit_pool_signed ON recruit_pool (signed_up);
+CREATE INDEX IF NOT EXISTS recruit_pool_company ON recruit_pool (company);
+CREATE INDEX IF NOT EXISTS recruit_pool_day ON recruit_pool (day);
+-- the Recruitment list shows each employed player's company (name, type, stars) from the newest company snapshot row
+CREATE INDEX IF NOT EXISTS field_day_co ON field_day (company_id, day);
+-- recruit_contact: players a company's director marked as contacted (kept when they leave the pool)
+CREATE TABLE IF NOT EXISTS recruit_contact (
+  company_id  INTEGER NOT NULL,
+  player_id   INTEGER NOT NULL,
+  name        TEXT,
+  at          INTEGER NOT NULL,            -- ms
+  by_pid      INTEGER,
+  PRIMARY KEY (company_id, player_id)
+);

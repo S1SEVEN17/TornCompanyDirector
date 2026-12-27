@@ -1644,6 +1644,139 @@ async function pullSnapshot(env) {
 
 // THE DAILY READ (18:05-19:00 TCT every 5 minutes, see wrangler.toml). Does only what today's report day is still
 // missing, so the runs after a company's day is stored cost nothing for it.
+// ---------------------------------------------------------------------------------------------------------------
+// RECRUITMENT PLAYER LIST (Dec 27 2026). User: "For recruitment, there is an API call for the snapshot of all active
+// users. Lets use this for building lists of possible applicants. /user/snapshot" then "Filters: Unemployed/Employed,
+// Level Range, Account Age Range. Track contacted recruits. Hub only for now. Paid workers plan."
+// Torn v2 user/snapshot (public key level, standalone selection): ONE call returns Torn's daily CSV of every active
+// player (~9 MB; columns id, name, gender, signed_up, level, rank, donator, faction, company, job, spouse,
+// display_case, bazaar, fed, fed_reason, time_played, awards). Pulled once per UTC day at the :00 / :30 ticks (not in
+// the 18:xx daily window) with any working stored key; a file identical to the last saved one (same SHA-256) isn't
+// saved again and the next tick tries again, so each day ends with that day's file. Read row by row (csvEach) so the
+// 9 MB never becomes one big array; players in federal jail are left out. Saved in USNAP_CHUNK-row statements into
+// recruit_pool (upsert by player id). No work stats: Torn keeps those private.
+// Dec 27 2026 HISTORY ("Recently left a company"): the upsert compares each player with their stored row before it
+// changes it - in a company before and not in that company now -> left_day = this file's day, left_company = the old
+// company (SQLite evaluates every SET expression on the old row). Players missing from a file keep their row (day =
+// the last file they were in) for RECRUIT_KEEP_DAYS, so a day away doesn't lose the history.
+// ---------------------------------------------------------------------------------------------------------------
+// RECRUIT_KEEP_DAYS (Dec 27 2026, user chose "1" of the cache plan: 14 days for players who drop off the list;
+// contacted marks are kept for good)
+const USNAP_CHUNK = 500, USNAP_BATCH = 40, RECRUIT_KEEP_DAYS = 14, RECRUIT_LEFT_DAYS = 7;
+const utcDay = ms => new Date(ms === undefined ? Date.now() : ms).toISOString().slice(0, 10);
+async function usnapNeeded(env) {
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:day'").first();
+  return !r || !r.v || r.v < utcDay();
+}
+/* RFC 4180 CSV, one callback per row (quoted fields may hold commas / newlines) - no array of every row */
+function csvEach(text, onRow) {
+  const n = text.length; let i = 0;
+  while (i < n) {
+    const f = [];
+    for (;;) {
+      let v;
+      if (text.charCodeAt(i) === 34) {
+        let j = i + 1; v = "";
+        for (;;) { const q = text.indexOf('"', j); if (q < 0) { v += text.slice(j); j = n; break; } v += text.slice(j, q); if (text.charCodeAt(q + 1) === 34) { v += '"'; j = q + 2; } else { j = q + 1; break; } }
+        i = j; while (i < n) { const c = text.charCodeAt(i); if (c === 44 || c === 10 || c === 13) break; i++; }
+      } else {
+        let j = i; while (j < n) { const c = text.charCodeAt(j); if (c === 44 || c === 10 || c === 13) break; j++; }
+        v = text.slice(i, j); i = j;
+      }
+      f.push(v);
+      if (text.charCodeAt(i) === 44) { i++; continue; }
+      if (text.charCodeAt(i) === 13) i++;
+      if (text.charCodeAt(i) === 10) i++;
+      break;
+    }
+    if (f.length > 1 || f[0] !== "") onRow(f);
+  }
+}
+async function pullUserSnapshot(env) {
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
+  let lastErr = "no usable key";
+  for (const u of users) {
+    let key; try { key = await openKey(env, u.key_sealed); } catch (e) { continue; }
+    let text;
+    try {
+      // [Torn API call - TornCompanyDirector] v2 user/snapshot - Torn's daily CSV of every active player (Recruitment)
+      const r = await fetch(`https://api.torn.com/v2/user/snapshot?comment=${API_COMMENT}&key=${encodeURIComponent(key)}`, {headers: {"User-Agent": "tcd-hub"}});
+      text = await r.text();
+      if (text.trimStart().startsWith("{")) {   // Torn answers errors as JSON
+        let d; try { d = JSON.parse(text); } catch (e) { throw new Error("Torn answered with something unreadable (" + r.status + ")"); }
+        if (d && d.error) { const e = new Error(d.error.error || "Torn error " + d.error.code); e.code = Number(d.error.code); throw e; }
+        throw new Error("Torn answered without a CSV (" + r.status + ")");
+      }
+      if (!r.ok) throw new Error("Torn answered " + r.status);
+    } catch (e) {
+      lastErr = e.code ? "Torn " + e.code : e.message;
+      if (await keyFailed(env, u, e)) continue;          // that key is out - try the next player's
+      break;                                            // anything else (too many requests, Torn down): next tick
+    }
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text)))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const prev = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'usnap:hash'").first();
+    if (prev && prev.v === hash) { await log(env, "usersnap", true, `unchanged | ${text.length.toLocaleString("en-US")} bytes`); return "unchanged"; }
+    let col = null, bad = false, fed = 0;
+    const list = [];
+    csvEach(text, f => {
+      if (!col) { col = {}; f.forEach((h, i) => { col[h.trim()] = i; }); if (["id", "level", "signed_up", "company"].some(c => col[c] === undefined)) bad = true; return; }
+      if (bad) return;
+      const g = c => (col[c] === undefined ? null : f[col[c]]);
+      const id = num(g("id")); if (!id) return;
+      const fv = g("fed"); if (fv && fv !== "0" && fv.toLowerCase() !== "false") { fed++; return; }
+      list.push([id, String(g("name") || ""), num(g("level")), num(g("signed_up")), num(g("company")) || 0, num(g("faction")) || 0, num(g("awards")), num(g("donator")), num(g("spouse")) || 0]);
+    });
+    text = null;
+    if (bad || !col) { await log(env, "usersnap", false, "fail: the CSV is missing columns"); return "fail: columns"; }
+    if (!list.length) { await log(env, "usersnap", false, "fail: the CSV had no players"); return "fail: empty"; }
+    const day = utcDay(), now = Date.now();
+    const ins = `INSERT INTO recruit_pool (id, name, level, signed_up, company, faction, awards, donator, spouse, day)
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'),
+        json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), ?
+      FROM json_each(?) WHERE true
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, level = excluded.level, signed_up = excluded.signed_up, company = excluded.company,
+        faction = excluded.faction, awards = excluded.awards, donator = excluded.donator, spouse = excluded.spouse, day = excluded.day,
+        left_day = CASE WHEN COALESCE(recruit_pool.company, 0) <> 0 AND COALESCE(excluded.company, 0) <> COALESCE(recruit_pool.company, 0) THEN excluded.day ELSE recruit_pool.left_day END,
+        left_company = CASE WHEN COALESCE(recruit_pool.company, 0) <> 0 AND COALESCE(excluded.company, 0) <> COALESCE(recruit_pool.company, 0) THEN recruit_pool.company ELSE recruit_pool.left_company END`;
+    let st = [];
+    for (let i = 0; i < list.length; i += USNAP_CHUNK) {
+      st.push(env.DB.prepare(ins).bind(day, JSON.stringify(list.slice(i, i + USNAP_CHUNK))));
+      if (st.length >= USNAP_BATCH) { await env.DB.batch(st); st = []; }
+    }
+    st.push(env.DB.prepare("DELETE FROM recruit_pool WHERE day < ?").bind(utcDay(now - RECRUIT_KEEP_DAYS * 864e5)));
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:day', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, day));
+    await env.DB.batch(st);
+    await log(env, "usersnap", true, `saved ${list.length.toLocaleString("en-US")} players (${fed.toLocaleString("en-US")} in federal jail left out)`);
+    return "saved";
+  }
+  await log(env, "usersnap", false, "fail: " + lastErr);
+  return "fail";
+}
+
+// COMPANY SNAPSHOT RETENTION (Dec 27 2026). User asked for "a reasonable sized cache ... I want to preserve the
+// already-collected data, but I also don't want to overload the server with excess unnecessary data" and chose "2":
+// every company type a Hub company belongs to is kept for good; every other type keeps FIELD_KEEP_DAYS report days
+// (enough for Rankings, star estimates and the Sunday re-rank forecast). Each Hub company's own daily records
+// (company_day) are never trimmed here. Runs once per daily run, one statement per type (the field_day primary key
+// starts with type, day), and logs what it removed.
+const FIELD_KEEP_DAYS = 90;
+async function pruneField(env) {
+  const keep = new Set(((await env.DB.prepare("SELECT DISTINCT company_type t FROM users WHERE director = 1 AND company_type IS NOT NULL").all()).results || []).map(r => Number(r.t)));
+  const types = ((await env.DB.prepare("SELECT DISTINCT type FROM field_run").all()).results || []).map(r => Number(r.type)).filter(t => !keep.has(t));
+  if (!types.length) return 0;
+  const cut = new Date(Date.parse(hubDay() + "T12:00:00Z") - FIELD_KEEP_DAYS * 864e5).toISOString().slice(0, 10);
+  const st = [];
+  types.forEach(t => {
+    st.push(env.DB.prepare("DELETE FROM field_day WHERE type = ? AND day < ?").bind(t, cut));
+    st.push(env.DB.prepare("DELETE FROM field_run WHERE type = ? AND day < ?").bind(t, cut));
+  });
+  const res = await env.DB.batch(st);
+  const gone = res.filter((r, i) => i % 2 === 0).reduce((n, r) => n + ((r && r.meta && r.meta.changes) || 0), 0);
+  if (gone) await log(env, "prune", true, `company snapshot: removed ${gone.toLocaleString("en-US")} rows older than ${cut} of ${types.length} other company types (kept for good: ${[...keep].join(", ") || "none"})`);
+  return gone;
+}
+
 async function runDaily(env) {
   const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL").all()).results || [];
   let done = 0, have = 0, bad = 0;
@@ -1666,6 +1799,7 @@ async function runDaily(env) {
   // every type's company list from one Torn call.
   // housekeeping: the run log keeps 60 days
   await env.DB.prepare("DELETE FROM run_log WHERE at < ?").bind(Date.now() - 60 * 864e5).run();
+  await pruneField(env).catch(e => log(env, "prune", false, "crashed: " + (e && e.message)));
   // nothing new this run (every company already stored): no log line, so the 5-minute runs don't flood it
   if (!done && !bad && !notyet) return "nothing to do";
   const note = `day ${hubDay()} | companies: ${done} read, ${have} already had, ${notyet} not processed by Torn yet, ${bad} failed`;
@@ -2427,6 +2561,65 @@ async function doApi(env, ctx, req) {
   // STOCK (Dec 15 2026) - {days: 1-400 (default 120), level?: alert %}. The analysis is the same for the Hub page and
   // the script. Alert settings come from the request, else from the director's synced script settings (stockAlert).
   // LAB (Dec 26 2026): measurement only - see labAnalysis. Director only, no Torn calls.
+  // RECRUITMENT (Dec 27 2026, see pullUserSnapshot): directors list possible applicants from the newest player snapshot
+  // with the user's filters - "Unemployed/Employed, Level Range, Account Age Range" - and track who they contacted
+  // ("Track contacted recruits"). No Torn calls. Own employees are left out. recruits: {emp: "unemployed" | "employed" |
+  // "all", lvMin, lvMax, ageMin, ageMax (days), contacted: "all" | "hide" | "only", sort: "level" | "age" | "awards",
+  // dir: "asc" | "desc", offset} -> 50 rows per page + total. recruit_mark: {id, name, on} marks / unmarks one player.
+  // Dec 27 2026 checkboxes (user: "Checkboxes - Donator, Faction, Married." + "Recently Left a Company ... within the
+  // past 7 days and is still unemployed (if selected)"): donator / faction / married / left = true keeps only players
+  // who are donators / in a faction / married / left a company in the RECRUIT_LEFT_DAYS before the newest file (the
+  // Employment choice still applies, so with Unemployed they must still be unemployed). Only players in the newest
+  // file are listed.
+  if (op === "recruits") {
+    const no = directorOnly(); if (no) return no;
+    const meta = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'usnap:day'").first(), latest = meta ? meta.v : "";
+    const cl = (v, lo, hi, d) => { const n = Math.round(Number(v)); return isNaN(n) || v === "" || v === null || v === undefined ? d : Math.max(lo, Math.min(hi, n)); };
+    const lvMin = cl(b.lvMin, 1, 100, 1), lvMax = cl(b.lvMax, 1, 100, 100), ageMin = cl(b.ageMin, 0, 100000, 0), ageMax = cl(b.ageMax, 0, 100000, 100000);
+    const nowS = Math.floor(Date.now() / 1000), where = ["p.day = ?", "p.level BETWEEN ? AND ?", "p.signed_up BETWEEN ? AND ?", "COALESCE(p.company, 0) <> ?"];
+    const args = [latest, Math.min(lvMin, lvMax), Math.max(lvMin, lvMax), nowS - Math.max(ageMin, ageMax) * 86400 - 86399, nowS - Math.min(ageMin, ageMax) * 86400, u.company_id || -1];
+    if (b.donator === true) where.push("COALESCE(p.donator, 0) <> 0");
+    if (b.faction === true) where.push("COALESCE(p.faction, 0) <> 0");
+    if (b.married === true) where.push("COALESCE(p.spouse, 0) <> 0");
+    if (b.left === true && latest) { where.push("p.left_day >= ?"); args.push(utcDay(Date.parse(latest + "T12:00:00Z") - RECRUIT_LEFT_DAYS * 864e5)); }
+    const emp = b.emp === "employed" || b.emp === "all" ? b.emp : "unemployed";   // the page's default: Unemployed
+    if (emp === "unemployed") where.push("COALESCE(p.company, 0) = 0"); else if (emp === "employed") where.push("COALESCE(p.company, 0) <> 0");
+    const ctd = b.contacted === "all" || b.contacted === "only" ? b.contacted : "hide";   // the page's default: Hide contacted
+    if (ctd === "hide") where.push("c.player_id IS NULL"); else if (ctd === "only") where.push("c.player_id IS NOT NULL");
+    const sortCol = {level: "p.level", age: "p.signed_up", awards: "p.awards"}[b.sort] || "p.level";
+    // account age sorts on signed_up the other way round (older account = smaller timestamp)
+    let dir = b.dir === "asc" ? "ASC" : "DESC"; if (sortCol === "p.signed_up") dir = dir === "ASC" ? "DESC" : "ASC";
+    const off = cl(b.offset, 0, 100000, 0);
+    const from = `FROM recruit_pool p LEFT JOIN recruit_contact c ON c.company_id = ? AND c.player_id = p.id WHERE ${where.join(" AND ")}`;
+    const tot = await env.DB.prepare(`SELECT COUNT(*) n ${from}`).bind(u.company_id || -1, ...args).first();
+    const rows = (await env.DB.prepare(`SELECT p.id, p.name, p.level, p.signed_up, p.company, p.faction, p.awards, p.donator, p.spouse, p.left_day, p.left_company, c.at contacted_at,
+        (SELECT f.name FROM field_day f WHERE f.company_id = p.left_company ORDER BY f.day DESC LIMIT 1) left_company_name,
+        (SELECT f.name FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_name,
+        (SELECT f.type FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_type,
+        (SELECT f.rating FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_rating
+      ${from} ORDER BY ${sortCol} ${dir}, p.id LIMIT 50 OFFSET ?`).bind(u.company_id || -1, ...args, off).all()).results || [];
+    const pool = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(latest).first();
+    const cc = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_contact WHERE company_id = ?").bind(u.company_id || -1).first();
+    // company type names for the employer column (Torn's public company list, cached on the Hub)
+    let types = {}; try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
+      const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
+      arr.forEach(c => { if (c && c.id != null) types[Number(c.id)] = c.name; }); } catch (e) { types = {}; }
+    rows.forEach(r => { r.company_type_name = r.company_type != null ? types[Number(r.company_type)] || null : null; });
+    // "left recently" for each row: within RECRUIT_LEFT_DAYS of the newest file
+    const leftFrom = latest ? utcDay(Date.parse(latest + "T12:00:00Z") - RECRUIT_LEFT_DAYS * 864e5) : "9999";
+    rows.forEach(r => { r.left_recent = !!(r.left_day && r.left_day >= leftFrom); });
+    return json({ok: true, day: meta ? meta.v : null, saved_at: meta ? meta.at : null, pool: pool ? pool.n : 0, contacted: cc ? cc.n : 0, left_days: RECRUIT_LEFT_DAYS,
+      total: tot ? tot.n : 0, offset: off, rows: rows.map(r => Object.assign(r, {age: r.signed_up ? Math.max(0, Math.floor((nowS - r.signed_up) / 86400)) : null}))});
+  }
+  if (op === "recruit_mark") {
+    const no = directorOnly(); if (no) return no;
+    const id = Math.round(Number(b.id)); if (!(id > 0)) return fail("no player");
+    if (b.on === false) await env.DB.prepare("DELETE FROM recruit_contact WHERE company_id = ? AND player_id = ?").bind(u.company_id || -1, id).run();
+    else await env.DB.prepare(`INSERT INTO recruit_contact (company_id, player_id, name, at, by_pid) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(company_id, player_id) DO UPDATE SET at = excluded.at, by_pid = excluded.by_pid, name = excluded.name`).bind(u.company_id || -1, id, String(b.name || "").slice(0, 40), Date.now(), u.pid).run();
+    return json({ok: true});
+  }
+
   if (op === "lab") {
     const no = directorOnly(); if (no) return no;
     const rows = ((await env.DB.prepare("SELECT day, data FROM company_day WHERE company_id = ? ORDER BY day DESC LIMIT ?").bind(u.company_id, LAB_DAYS).all()).results || []).reverse();
@@ -2710,6 +2903,11 @@ button.cd.on{background:#f0a020;color:#141418;border-color:#f0a020}button.cd:hov
 .stkcfg label{display:flex;gap:8px;align-items:center;margin:0;font-size:13px;color:#e8e8ea;flex-wrap:wrap}
 .stkcfg input[type=checkbox]{width:18px;height:18px;min-height:0;margin:0;flex:0 0 auto;accent-color:#f0a020}
 .stkcfg input[type=number]{width:74px;min-height:34px;padding:4px 8px;margin:0;flex:0 0 auto}
+.rcf{display:flex;flex-wrap:wrap;gap:12px 22px}.rcg .k{font-size:12px;color:#a6a6b0;margin-bottom:4px}.rcr{display:flex;align-items:center;gap:6px}
+.rcr input[type=number]{width:84px;height:38px;max-width:none;padding:4px 8px;margin:0}
+.rcw{flex-wrap:wrap;gap:8px 18px}.rcc{display:inline-flex;align-items:center;gap:6px;font-size:14px;color:#e8e8ea;cursor:pointer;margin:0}.rcc input{width:18px;height:18px;margin:0;accent-color:#f0c060;max-width:none}
+.rct a.rl{color:#f0c060;text-decoration:none;font-weight:700}.rct a.rl:hover{text-decoration:underline}.rct a.rl2{color:#e8e8ea;text-decoration:none}.rct a.rl2:hover{color:#f0c060}
+.rcb{display:flex;flex-direction:column;align-items:flex-end;gap:5px}.rcb .b5.sm{min-height:30px;padding:0 10px;font-size:12px;width:auto;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;text-decoration:none;box-sizing:border-box}
 .warn.am{background:#2a2414;border-color:#f0a020}.warn.am b{color:#f0c060}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#a6a6b0;margin-top:6px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 .narrowcol{max-width:600px}
@@ -2767,7 +2965,7 @@ const tile=(k,v,c,s)=>{const e=el("div","tile");e.append(el("div","k",k),el("div
 // the next daily read: 18:05 TCT (it repeats every 5 minutes until Torn has processed the day; last try 19:00)
 function nextRun(){const n=new Date(),t=new Date(Date.UTC(n.getUTCFullYear(),n.getUTCMonth(),n.getUTCDate(),18,5,0));if(t<=n)t.setUTCDate(t.getUTCDate()+1);
 const m=Math.round((t-n)/60000);return {in:Math.floor(m/60)+"h "+(m%60)+"m",at:DT(t.getTime())+", 18:05"}}
-const TABS=[["overview","Overview"],["stock","Stock"],["breakeven","Break even"],["rankings","Rankings"],["employees","Employees"],["lab","Lab"],["collection","Collection"],["account","Account"]];   /* Dec 26 2026: + Lab (measurement only) */   /* Dec 19 2026: + Rankings */
+const TABS=[["overview","Overview"],["stock","Stock"],["breakeven","Break even"],["rankings","Rankings"],["employees","Employees"],["recruit","Recruitment"],["lab","Lab"],["collection","Collection"],["account","Account"]];   /* Dec 26 2026: + Lab (measurement only) */   /* Dec 19 2026: + Rankings */
 let TAB=(location.hash||"").slice(1);if(!TABS.some(t=>t[0]===TAB))TAB="overview";
 window.addEventListener("hashchange",()=>{const h=location.hash.slice(1);if(TABS.some(t=>t[0]===h)&&h!==TAB){TAB=h;if(ME)draw()}});
 let ME=null,DATA=null,OV=null,SELF=null,SHARES=null,showAll=false,STK=null,STKLOAD=false,RR=null,RRLOAD=false;
@@ -2929,7 +3127,7 @@ const nav=el("nav","tabs");TABS.forEach(([k,l])=>{const a=el("a",k===TAB?"on":""
 const noData=!c||!OV;
 if(noData&&TAB!=="account"){if(TAB==="overview")app.append(scriptStrip());app.append(el("p","dim",!c?(m.key.state==="viewer"?"No company is shared with you. A director can share theirs with you from the Hub (Account › Sharing).":"No company is on record for you."):"Couldn't load the company's records."));return}
 if(!noData&&!OV.days.length&&TAB!=="account"&&TAB!=="collection"){app.append(el("p","dim","No days stored yet. The first record is read right after sign-in, then every day from 18:05 TCT."));return}
-({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,lab:drawLab,collection:drawCollection,account:drawAccount})[TAB]()}
+({overview:drawOverview,stock:drawStock,breakeven:drawBreakeven,rankings:drawRankings,employees:drawEmployees,recruit:drawRecruit,lab:drawLab,collection:drawCollection,account:drawAccount})[TAB]()}
 /* RE-RANK FORECAST (Dec 15 2026, suggestion 1): every company of your type projected to Sunday's re-rank (op rerank) */
 /* SUNDAY RE-RANK + STAR ESTIMATE (Dec 25 2026): projected weekly income and place at Sunday's re-rank (op rerank), and
    the estimated star level (estimate - starEstimate on the Hub: your place among the companies at your star, the share
@@ -2990,6 +3188,61 @@ if(mine!=null&&a.ratings.length>rs.length||STRALL){const b=el("button","b5",STRA
    Measurement only - op lab. The models compete on how well they predict a stored day they weren't fitted to; the
    typical miss is their accuracy. Mixed days (the roster changed, or the day before isn't stored) never count. */
 let LAB=null,LABLOAD=false;
+/* RECRUITMENT (Dec 27 2026). User: "For recruitment, there is an API call for the snapshot of all active users. Lets
+   use this for building lists of possible applicants." / "Filters: Unemployed/Employed, Level Range, Account Age Range.
+   Track contacted recruits. Hub only for now." Players from Torn's newest daily player snapshot (op recruits, 50 per
+   page; the filters are remembered on this browser in tcd_recruit_f), each with links to their profile and to write
+   them a Torn message (Torn has no company invites and the API can't send mail), and Mark contacted (op recruit_mark,
+   kept per company on the Hub). Director only; Torn keeps work stats private, so the list can't show them. */
+let RC=null,RCLOAD=false,RCF={emp:"unemployed",lvMin:"",lvMax:"",ageMin:"",ageMax:"",contacted:"hide",donator:false,faction:false,married:false,left:false,sort:"level",dir:"desc",offset:0};
+try{const f=JSON.parse(localStorage.getItem("tcd_recruit_f")||"null");if(f)RCF=Object.assign(RCF,f,{offset:0})}catch(e){}
+function rcSave(){try{localStorage.setItem("tcd_recruit_f",JSON.stringify(Object.assign({},RCF,{offset:0})))}catch(e){}}
+async function loadRecruits(){RCLOAD=true;try{RC=await api("recruits",RCF)}catch(e){RC={ok:false,error:"Couldn't load the player list."}}RCLOAD=false;if(TAB==="recruit")draw()}
+function rcSet(k,v){RCF[k]=v;if(k!=="offset")RCF.offset=0;rcSave();RC=null;loadRecruits();draw()}
+function drawRecruit(){const m=ME.me;if(ME.viewing||!m.director){app.append(el("p","dim","Recruitment is for the company's director only."));return}
+/* filters: employment, level range, account age range (days), contacted */
+const fb=el("div","card"),r1=el("div","rcf");
+const seg=(k,opts)=>{const s=el("div","seg");opts.forEach(o=>{const b=el("button",RCF[k]===o[0]?"on":"",o[1]);b.type="button";b.onclick=()=>rcSet(k,o[0]);s.append(b)});return s};
+const nin=(k,ph,lab)=>{const i=el("input");i.type="number";i.inputMode="numeric";i.min="0";i.placeholder=ph;i.value=RCF[k];i.setAttribute("aria-label",lab);i.onchange=()=>rcSet(k,i.value.trim());return i};
+const grp=(t,...xs)=>{const g=el("div","rcg");g.append(el("div","k",t));const row=el("div","rcr");xs.forEach((x,ix)=>{if(ix)row.append(el("span","dim","to"));row.append(x)});g.append(row);return g};
+r1.append(grp("Employment",seg("emp",[["unemployed","Unemployed"],["employed","Employed"],["all","Both"]])),grp("Level",nin("lvMin","1","Lowest level"),nin("lvMax","100","Highest level")),
+grp("Account age (days)",nin("ageMin","0","Youngest account in days"),nin("ageMax","any","Oldest account in days")),grp("Contacted",seg("contacted",[["hide","Hide"],["all","Show"],["only","Only"]])));
+/* Dec 27 2026 checkboxes (user: "Checkboxes - Donator, Faction, Married." + "Recently Left a Company") - ticked = only those players */
+const cbx=(k,l)=>{const lb=el("label","rcc"),i=el("input");i.type="checkbox";i.checked=!!RCF[k];i.onchange=()=>rcSet(k,i.checked);lb.append(i,document.createTextNode(" "+l));return lb};
+const r2=el("div","rcf");r2.style.marginTop="12px";const g2=el("div","rcg");g2.append(el("div","k","Only players who"));const cr=el("div","rcr rcw");
+cr.append(cbx("donator","are donators"),cbx("faction","are in a faction"),cbx("married","are married"),cbx("left","left a company in the last 7 days"));g2.append(cr);r2.append(g2);
+fb.append(r1,r2);app.append(fb);
+if(!RC){app.append(el("p","dim","Loading players…"));if(!RCLOAD)loadRecruits();return}
+if(!RC.ok){app.append(el("p","bad",RC.error||"Couldn't load the player list."));return}
+if(!RC.pool){app.append(el("p","dim","No player list yet. The Hub reads Torn's daily list of active players once a day; it shows here after the first read."));return}
+const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"));app.append(st);
+/* table: click Level / Account age / Awards to sort */
+const w=el("div","tw rct");w.style.marginTop="10px";const t=el("table"),hr=el("tr"),narrow=window.matchMedia("(max-width:600px)").matches;
+const sortTh=(k,l,cls)=>{const th=el("th",cls,l+(RCF.sort===k?(RCF.dir==="desc"?" ▼":" ▲"):""));th.style.cursor="pointer";if(RCF.sort===k)th.style.color="#f0c060";th.onclick=()=>{if(RCF.sort===k)RCF.dir=RCF.dir==="desc"?"asc":"desc";else{RCF.sort=k;RCF.dir="desc"}rcSet("offset",0)};return th};
+hr.append(el("th","l","Player"),sortTh("level","Level",""),sortTh("age","Account age",""),el("th","l hide-s","Employment"),el("th","l hide-s","Faction"),sortTh("awards","Awards","hide-s"),el("th","","Contact"));t.append(hr);
+if(!RC.rows.length){const tr=el("tr"),td=el("td","dim","No players match these filters.");td.colSpan=7;tr.append(td);t.append(tr)}
+RC.rows.forEach(p=>{const tr=el("tr"),c0=el("td","l"),a=el("a","rl",p.name||("#"+p.id));a.href="https://www.torn.com/profiles.php?XID="+p.id;a.target="_blank";a.rel="noopener";c0.append(a,el("span","dim"," ["+p.id+"]"));
+const emp=p.company?(p.company_name||"Company "+p.company)+(p.company_type_name?" · "+p.company_type_name:"")+(p.company_rating!=null?" · "+p.company_rating+"★":""):"Unemployed";
+c0.append(el("span","sub show-s",emp+(p.faction?" · in a faction":"")));
+const ce=el("td","l hide-s");
+/* recently left (Dec 27 2026): "Left <company> · <date>" under the employment */
+const lt=p.left_recent?"Left "+(p.left_company_name||"company "+p.left_company)+" · "+md(p.left_day):"";
+if(lt)c0.append(el("span","sub show-s",lt));
+if(p.company){const ca=el("a","rl2",p.company_name||"Company "+p.company);ca.href="https://www.torn.com/joblist.php#/p=corpinfo&ID="+p.company;ca.target="_blank";ca.rel="noopener";ce.append(ca);
+const sub=[p.company_type_name,p.company_rating!=null?p.company_rating+"★":null].filter(Boolean).join(" · ");if(sub)ce.append(el("span","sub",sub))}else ce.append(el("span","ok","Unemployed"));if(lt){const ls=el("span","sub",lt);ls.style.color="#f0c060";ce.append(ls)}
+const fe=el("td","l hide-s");if(p.faction){const fa=el("a","rl2","Faction "+p.faction);fa.href="https://www.torn.com/factions.php?step=profile&ID="+p.faction;fa.target="_blank";fa.rel="noopener";fe.append(fa)}else fe.append(el("span","dim","—"));
+const ag=el("td","",p.age==null?"—":fmt(p.age)+"d");if(p.signed_up&&!narrow)ag.append(el("span","sub","since "+new Date(p.signed_up*1000).toISOString().slice(0,10)));
+const ct=el("td",""),cb=el("div","rcb");ct.append(cb);const msg=el("a","b5 sm","Message");msg.href="https://www.torn.com/messages.php#/p=compose&XID="+p.id;msg.target="_blank";msg.rel="noopener";
+if(p.contacted_at){const tg=el("span","tag ok","Contacted "+md(new Date(p.contacted_at).toISOString().slice(0,10)));const x=el("button","b5 sm","✕");x.type="button";x.title="Undo";x.setAttribute("aria-label","Unmark "+(p.name||p.id));x.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-left:4px";
+x.onclick=async()=>{x.disabled=true;const r=await api("recruit_mark",{id:p.id,on:false});if(r.ok){p.contacted_at=null;RC.contacted=Math.max(0,RC.contacted-1)}draw()};const tw=el("span");tw.style.whiteSpace="nowrap";tw.append(tg,x);cb.append(msg,tw)}
+else{const mk=el("button","b5 sm","Mark contacted");mk.type="button";mk.onclick=async()=>{mk.disabled=true;const r=await api("recruit_mark",{id:p.id,name:p.name,on:true});if(r.ok){p.contacted_at=Date.now();RC.contacted++}draw()};cb.append(msg,mk)}
+tr.append(c0,el("td","",String(p.level==null?"—":p.level)),ag,ce,fe,el("td","hide-s",p.awards==null?"—":fmt(p.awards)),ct);t.append(tr)});
+w.append(t);app.append(w);
+/* pages of 50 */
+if(RC.total>50){const pg=el("div","strip");const pv=el("button","b2","‹ Previous");pv.type="button";pv.disabled=RC.offset<=0;pv.onclick=()=>rcSet("offset",Math.max(0,RC.offset-50));
+const nx=el("button","b2","Next ›");nx.type="button";nx.disabled=RC.offset+50>=RC.total;nx.onclick=()=>rcSet("offset",RC.offset+50);
+pg.append(pv,el("span","dim",fmt(RC.offset+1)+"–"+fmt(Math.min(RC.total,RC.offset+50))+" of "+fmt(RC.total)),nx);app.append(pg)}
+app.append(el("p","dim","From Torn's daily list of active players (read by the Hub once a day). Torn keeps work stats private, so they can't be shown here; Message opens a new Torn message to the player. Contacted marks are kept on the Hub for your company."))}
 async function loadLab(){LABLOAD=true;try{LAB=await api("lab")}catch(e){LAB={ok:false,error:"Couldn't load the Lab."}}LABLOAD=false;if(TAB==="lab")draw()}
 const labPct=v=>v==null?"—":(Math.round(v*1000)/10)+"%";
 const labN=v=>v==null?"—":Math.round(v).toLocaleString("en-US");
@@ -3847,6 +4100,8 @@ export default {
       // (Back to hourly = drop "|| m === 30" once that is settled.)
       // Dec 19 2026: midnight-only (see snapNeeded) - was every :00 and :30 all day while its timing was being watched
       if ((m === 0 || m === 30) && await snapNeeded(env)) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
+      // Dec 27 2026: Recruitment - Torn's daily player snapshot (pullUserSnapshot), once per UTC day, never in the 18:xx window
+      if ((m === 0 || m === 30) && h !== REPORT_HOUR && await usnapNeeded(env)) await pullUserSnapshot(env).catch(e => log(env, "usersnap", false, "crashed: " + (e && e.message)));
       // Dec 25 2026: the scheduled Rankings band reads are gone - user: "Require a manual refresh to update the rankings
       // information. Outside of manual refreshes, use the midnight snapshots to provide rankings." (op rank_refresh)
     })());
