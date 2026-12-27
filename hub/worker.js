@@ -3416,16 +3416,38 @@ function mgBonus(base,M){if(!(M>0)||base===null)return 0;return Math.min(MG_CAP,
 const mgFixed=e=>(Number(e.settled)||0)+(Number(e.merits)||0)+(Number(e.edu)||0);
 const mgDeb=e=>(Number(e.addiction)||0)+(Number(e.inactivity)||0);
 const mgRest=e=>(e.eff==null?0:Number(e.eff))-((Number(e.ws)||0)+mgFixed(e)+(Number(e.mgmt)||0)+mgDeb(e));
-/* base effectiveness in position p: the reported working-stats score plus the equation's difference between p and the current role */
-function mgBaseIn(e,p){const tg=modelWs(e,p);if(tg===null)return null;const here=modelWs(e,e.position);return (here===null?tg:(Number(e.ws)||0)+(tg-here))+mgFixed(e)}
-/* the current manager(s): employees in the manager role; the one with the highest total counts ("Best one only") */
-function mgNow(){const r=mgRole();if(!r||!OV||!OV.employees)return {M:0,who:null};let b=null;OV.employees.forEach(e=>{if(e.position===r&&(!b||(Number(e.eff)||0)>(Number(b.eff)||0)))b=e});return {M:b?(Number(b.eff)||0):0,who:b}}
-/* projected total of employee e in position p under a manager whose total is M (isMgr: e is the manager that counts - no bonus) */
+/* PLANNING OPTIONS (Dec 27 2026, user: "Include #6, 7, 8." / "Only 6,7,8. Deploy." with "Both on"): used by Suggested
+   roster and Best manager (never by Current roster or the Estimate check, which stay Torn's own figures).
+   #6 clean   - ignore addiction and inactivity: they're temporary, and the manager's debuffs would understate the bonus
+                he gives everyone (PAUL's -15 inactivity on 24 Dec)
+   #7 settle  - count everyone at the full 10 settled-in points (new hires reach it in 10 days); a higher base also
+                means a smaller management bonus, so both are worked out
+   Kept on this browser (localStorage tcd_plan_opts); "now" figures in those views use the same options, so the
+   change shown is only what the moves do. */
+const SETTLE_FULL=10;
+let MGO={clean:true,settle:true};try{const o=JSON.parse(localStorage.getItem("tcd_plan_opts")||"null");if(o)MGO={clean:o.clean!==false,settle:o.settle!==false}}catch(e){}
+function mgOptsSet(k){MGO[k]=!MGO[k];try{localStorage.setItem("tcd_plan_opts",JSON.stringify(MGO))}catch(e){}draw()}
+function mgOptsBar(){const s=el("div","seg");s.style.marginTop="8px";[["clean","Ignore addiction & inactivity"],["settle","Full settled-in"]].forEach(x=>{const b=el("button",MGO[x[0]]?"on":"",(MGO[x[0]]?"✓ ":"")+x[1]);b.type="button";b.onclick=()=>mgOptsSet(x[0]);s.append(b)});return s}
+const mgSettled=e=>MGO.settle?Math.max(Number(e.settled)||0,SETTLE_FULL):(Number(e.settled)||0);
+const mgDebP=e=>MGO.clean?0:mgDeb(e);
+/* base effectiveness in position p: the reported working-stats score plus the equation's difference between p and the
+   current role; real = Torn's settled-in as it is (the Estimate check), otherwise the planning options apply */
+function mgBaseIn(e,p,real){const tg=modelWs(e,p);if(tg===null)return null;const here=modelWs(e,e.position);
+return (here===null?tg:(Number(e.ws)||0)+(tg-here))+(real?Number(e.settled)||0:mgSettled(e))+(Number(e.merits)||0)+(Number(e.edu)||0)}
+/* the current manager(s): employees in the manager role; the one with the highest total counts ("Best one only").
+   M = his real total (Estimate check); Mp = his total under the planning options */
+function mgNow(){const r=mgRole();if(!r||!OV||!OV.employees)return {M:0,Mp:0,who:null};let b=null;OV.employees.forEach(e=>{if(e.position===r&&(!b||(Number(e.eff)||0)>(Number(b.eff)||0)))b=e});
+const pr=b?mgProj(b,r,0,true,0):null;return {M:b?(Number(b.eff)||0):0,Mp:pr?pr.tot:(b?(Number(b.eff)||0):0),who:b}}
+/* projected total of employee e in position p under a manager whose (planning) total is M (isMgr: e is the manager that
+   counts - no bonus). Torn's own management figure is kept when nothing that sets it changes: same role, M equal to
+   the real manager's real total (Mnow), same settled-in. */
 function mgProj(e,p,M,isMgr,Mnow){const base=mgBaseIn(e,p);if(base===null)return null;const r=mgRole();
-let b;if(isMgr||(r&&p===r))b=0;else if(p===e.position&&M===Mnow)b=Number(e.mgmt)||0;else b=mgBonus(base,M);
-return {tot:base+b+mgDeb(e)+mgRest(e),base,mg:b}}
-/* today's estimate for the whole staff (the Estimate check tile) */
-function mgCheck(){const n=mgNow(),r=mgRole();if(!r||!n.who)return null;let est=0,rep=0;OV.employees.forEach(e=>{if(e===n.who||e.position===r)return;est+=mgBonus(mgBaseIn(e,e.position),n.M);rep+=Number(e.mgmt)||0});return {est,rep}}
+let b;if(isMgr||(r&&p===r))b=0;else if(p===e.position&&M===Mnow&&mgSettled(e)===(Number(e.settled)||0))b=Number(e.mgmt)||0;else b=mgBonus(base,M);
+return {tot:base+b+mgDebP(e)+mgRest(e),base,mg:b}}
+/* each employee's planning "now": their current role under today's manager, with the planning options */
+function mgNowTot(e,n){const pr=mgProj(e,e.position,n.Mp,!!(n.who&&e===n.who),n.M);return pr?pr:{tot:e.eff==null?0:Number(e.eff),mg:Number(e.mgmt)||0}}
+/* today's estimate for the whole staff against Torn's real figures (the Estimate check tile) */
+function mgCheck(){const n=mgNow(),r=mgRole();if(!r||!n.who)return null;let est=0,rep=0;OV.employees.forEach(e=>{if(e===n.who||e.position===r)return;est+=mgBonus(mgBaseIn(e,e.position,true),n.M);rep+=Number(e.mgmt)||0});return {est,rep}}
 /* the optimal roster under the plan; with no slots set yet it mirrors the current roster's shape (as the script).
    Dec 26 2026: management counted - when the plan has a manager slot, every eligible employee is tried as the manager
    (their total sets everyone's bonus) and the rest are assigned around them; the best overall arrangement wins. */
@@ -3433,7 +3455,7 @@ function asBuild(){const c=asCfg(),emps=OV.employees.filter(e=>!c.excluded.inclu
 const any=ps.some(p=>Number(c.slots[p])>0),sl=[];
 ps.forEach(p=>{let n=Number(c.slots[p]);if(!any)n=OV.employees.filter(e=>e.position===p).length;n=Math.max(0,Math.min(50,n||0));for(let i=0;i<n;i++)sl.push(p)});
 if(!sl.length)return {rows:[],slotList:[],totalNow:0,totalNew:0,unassigned:[],mgNow:0,mgNew:0};
-const r=mgRole(),Mnow=mgNow().M,mi=r?sl.indexOf(r):-1;
+const r=mgRole(),mN=mgNow(),Mnow=mN.M,mi=r?sl.indexOf(r):-1,nowOf={};OV.employees.forEach(e=>{nowOf[String(e.id)]=mgNowTot(e,mN)});
 const wOf=p=>{const w=c.usePriority?asWeight(p):1;return isNaN(w)||w<=0?1:w};
 const pinAdj=(e,p,y)=>{const pin=c.pins[String(e.id)];return pin?(pin===p?y+1e6:y-1e6):y};
 /* Dec 27 2026 ROLE PRIORITY = PROTECT HIGHER ROLES. User: "Secretary is currently supposed to be a higher priority than
@@ -3445,7 +3467,7 @@ const pinAdj=(e,p,y)=>{const pin=c.pins[String(e.id)];return pin?(pin===p?y+1e6:
    lowest role; a forced role (pin, 1e6) still wins. Weights still order the choices that pass. */
 const FLOOR_PEN=1e4,fls={};
 if(c.usePriority){const used=asOrder().filter(p=>sl.includes(p)),low=used[used.length-1];
-used.forEach(p=>{if(p!==low)fls[p]=OV.employees.filter(e=>e.position===p).map(e=>Number(e.eff)||0).sort((a,b)=>b-a)})}
+used.forEach(p=>{if(p!==low)fls[p]=OV.employees.filter(e=>e.position===p).map(e=>nowOf[String(e.id)].tot).sort((a,b)=>b-a)})}
 const seat={},slotFl=sl.map(p=>{const k=seat[p]||0;seat[p]=k+1;return fls[p]&&k<fls[p].length?fls[p][k]:null});
 const flAdj=(j,tot,y)=>slotFl[j]!==null&&tot<slotFl[j]?y-FLOOR_PEN:y;
 /* one assignment with manager cand (or none) fixed in slot mi */
@@ -3459,8 +3481,8 @@ let best=null;if(mi>=0){const pinned=emps.filter(e=>c.pins[String(e.id)]===r),po
 pool.forEach(e=>{const o=solve(e);if(!best||o.score>best.score)best=o})}
 if(!best)best=solve(null);
 const byId={};best.rows.forEach(x=>{byId[String(x.e.id)]=x});
-const rows=emps.map(e=>{const x=byId[String(e.id)]||{to:null,pr:null},now=e.eff==null?0:e.eff,nw=x.pr?x.pr.tot:null;
-return {id:e.id,name:e.name||e.id,from:e.position||"—",to:x.to,nowEff:now,newEff:nw,delta:nw===null?null:nw-now,pinned:!!c.pins[String(e.id)],mgNow:Number(e.mgmt)||0,mgNew:x.pr?x.pr.mg:null}});
+const rows=emps.map(e=>{const x=byId[String(e.id)]||{to:null,pr:null},nt=nowOf[String(e.id)],now=nt.tot,nw=x.pr?x.pr.tot:null;
+return {id:e.id,name:e.name||e.id,from:e.position||"—",to:x.to,nowEff:now,newEff:nw,delta:nw===null?null:nw-now,pinned:!!c.pins[String(e.id)],mgNow:nt.mg,mgNew:x.pr?x.pr.mg:null}});
 return {rows,slotList:sl,totalNow:rows.reduce((t,r)=>t+(r.nowEff||0),0),totalNew:rows.reduce((t,r)=>t+(r.newEff===null?0:r.newEff),0),unassigned:rows.filter(r=>!r.to).map(r=>r.name),
 mgRole:r,mgNow:rows.reduce((t,r)=>t+r.mgNow,0),mgNew:rows.reduce((t,r)=>t+(r.mgNew||0),0),mgr:best.cand?(best.cand.name||best.cand.id):null,mgSlots:sl.filter(p=>p===r).length}}
 /* save a director's plan into their synced settings (null = reset); a viewer's changes stay on screen only */
@@ -3514,7 +3536,7 @@ if(diffs.length&&AS){const sur=b.rows.filter(r=>r.delta<0),sho=b.rows.filter(r=>
 /* Dec 26 2026: "Eff after" includes the estimated management bonus under the current manager; moves into or out of the
    manager role are left to Employees > Best manager (they change everyone's bonus) */
 const mN=mgNow(),mR=mgRole();
-sur.forEach(sp=>{if(mR&&sp.pos===mR)return;OV.employees.filter(e=>e.position===sp.pos).forEach(e=>{sho.forEach(sf=>{if(mR&&sf.pos===mR)return;const now=Number(e.eff)||0,pr=mR?mgProj(e,sf.pos,mN.M,false,mN.M):null,to=pr?pr.tot:effInPos(e,sf.pos);if(to===null)return;cand.push({name:e.name||e.id,from:sp.pos,to:sf.pos,now,after:Math.round(to),delta:Math.round(to)-now})})})});
+sur.forEach(sp=>{if(mR&&sp.pos===mR)return;OV.employees.filter(e=>e.position===sp.pos).forEach(e=>{sho.forEach(sf=>{if(mR&&sf.pos===mR)return;const now=mR?mgNowTot(e,mN).tot:(Number(e.eff)||0),pr=mR?mgProj(e,sf.pos,mN.Mp,false,mN.M):null,to=pr?pr.tot:effInPos(e,sf.pos);if(to===null)return;cand.push({name:e.name||e.id,from:sp.pos,to:sf.pos,now,after:Math.round(to),delta:Math.round(to)-now})})})});
 cand.sort((a,c)=>c.delta-a.delta);const pk=[],used={},fill={};sho.forEach(sf=>{fill[sf.pos]=sf.delta});cand.forEach(c=>{if(used[c.name]||!(fill[c.to]>0))return;used[c.name]=1;fill[c.to]--;pk.push(c)});
 if(pk.length){box.append(el("p","dim","Best employees to move, ranked by effectiveness change:"));const w2=el("div","tw"),t2=el("table");t2.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th><th>Eff after</th><th>Δ</th></tr>";
 pk.forEach(c=>{const tr=el("tr"),nm=el("td","l",c.name);nm.append(el("span","sub show-s","from "+c.from));const dl=el("td",c.delta>0?"ok":c.delta<0?"bad":"dim",(c.delta>0?"+":"")+c.delta);dl.style.fontWeight="700";
@@ -3528,7 +3550,7 @@ if(AS.err){app.append(el("p","dim",AS.err));return}
 const ps=asOrder();if(!ps.length){app.append(el("p","dim","No position requirements for this company type yet."));return}
 const c=asCfg(),plan=asBuild(),cur={};OV.employees.forEach(e=>{cur[e.position]=(cur[e.position]||0)+1});
 const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am",L.staff_from==="staff"?"Live reading "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),
-el("span","dim",asViewer()?"Plan: "+ME.viewing.owner_name+"'s (changes here are only tried, never saved).":AS.plan?"Plan: your synced plan.":"Plan: none saved yet. Slots follow your current roster."));app.append(s0);
+el("span","dim",asViewer()?"Plan: "+ME.viewing.owner_name+"'s (changes here are only tried, never saved).":AS.plan?"Plan: your synced plan.":"Plan: none saved yet. Slots follow your current roster."));app.append(s0,mgOptsBar());
 if(plan&&plan.rows.length){const mv=plan.rows.filter(r=>r.to&&r.to!==r.from),gain=plan.totalNew-plan.totalNow,g=el("div","grid g4");
 g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Total eff now",fmt(plan.totalNow)),tile("Total eff suggested",fmt(plan.totalNew),"ok"),tile("Change",(gain>=0?"+":"")+fmt(gain),gain>=0?"ok":"bad"));app.append(g);
 /* Dec 26 2026: management line ("Mgmt column + total line") - the estimated bonus total now and after, and who manages */
@@ -3567,7 +3589,7 @@ ap.onclick=()=>{const pl=asPlanCopy();ps.forEach(p=>{pl.slots[p]=Math.max(0,Numb
 mi.onclick=()=>{const pl=asPlanCopy();pl.slots={};ps.forEach(p=>{pl.slots[p]=cur[p]||0});asSave(pl)};
 rs.onclick=()=>{if(!confirm("Reset the roster plan (slots, priority order, forced roles)?"))return;asSave(null)};
 bt.append(ap,mi,rs);right.append(bt);cols.append(right,left);app.append(cols);
-app.append(el("p","s","Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan. Set a role in the To column to force that employee; leave it on auto to let the solver choose."+(mgRole()?" Management is estimated: each employee tried as "+mgRole()+" sets everyone's bonus (max 30 each, from their base effectiveness and the manager's total), and the best arrangement wins. Staying put under the same manager keeps Torn's own figure.":"")))}
+app.append(el("p","s","Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan. Set a role in the To column to force that employee; leave it on auto to let the solver choose."+(mgRole()?" Management is estimated: each employee tried as "+mgRole()+" sets everyone's bonus (max 30 each, from their base effectiveness and the manager's total), and the best arrangement wins. Staying put under the same manager keeps Torn's own figure.":"")+" Planning options: "+(MGO.clean?"addiction and inactivity ignored":"addiction and inactivity counted")+", "+(MGO.settle?"everyone at full settled-in":"settled-in as it is today")+" - Eff now uses the same options, so Change is only what the moves do."))}
 /* BEST MANAGER (Dec 26 2026). User: "Enable this equation into the script and HUB as a "Best Manager" selection, along
    with the amount of estimated management points they would add. Show examples of this." - approved layout: a third
    Employees view; tiles (manager now, best manager, Estimate check: "Keep it"); one row per employee tried as the
@@ -3583,10 +3605,10 @@ return {c,M,tot,mg,per,swapTo:cur&&cur!==c?c.position:null}}
 function drawBestManager(){if(!AS){app.append(el("p","dim","Loading position requirements…"));if(!ASLOAD)asLoad();return}
 if(AS.err){app.append(el("p","dim",AS.err));return}
 const r=mgRole();if(!r){app.append(el("p","dim","This company type has no manager role, so there's no management bonus."));return}
-const n=mgNow(),cur=n.who,base=OV.employees.reduce((t,e)=>t+(Number(e.eff)||0),0),sg=v=>v>0?"+"+v:v<0?"−"+(-v):"0";
+const n=mgNow(),cur=n.who,base=OV.employees.reduce((t,e)=>t+mgNowTot(e,n).tot,0),sg=v=>v>0?"+"+v:v<0?"−"+(-v):"0";
 const sc=OV.employees.map(e=>bmScen(e,cur,n.M)).filter(Boolean);if(!sc.length){app.append(el("p","dim","No employee data to compare yet."));return}
 const best=sc.slice().sort((a,b)=>b.tot-a.tot)[0],next=sc.filter(x=>x!==best).sort((a,b)=>b.tot-a.tot)[0],now=cur?sc.find(x=>x.c===cur):null,chk=mgCheck();
-const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am","Estimate"),el("span","dim","from the "+(L.staff_from==="staff"?"live reading "+T(L.staff_at):"daily record "+(L.day?md(L.day):""))+" · "+(cur?"each candidate swaps roles with "+(cur.name||cur.id)+", everyone else keeps their role.":"no "+r+" today: each candidate moves into the role, everyone else stays.")));app.append(s0);
+const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am","Estimate"),el("span","dim","from the "+(L.staff_from==="staff"?"live reading "+T(L.staff_at):"daily record "+(L.day?md(L.day):""))+" · "+(cur?"each candidate swaps roles with "+(cur.name||cur.id)+", everyone else keeps their role.":"no "+r+" today: each candidate moves into the role, everyone else stays.")));app.append(s0,mgOptsBar());
 const g=el("div","grid g3");
 g.append(tile(r+" now",cur?String(cur.name||cur.id):"None","",cur?"adds "+(now?now.mg:0)+" management points":"no management bonus today"),
 tile("Best manager",String(best.c.name||best.c.id),"ok",best.c===cur?(next?"keep · next best "+(next.c.name||next.c.id)+" "+sg(next.tot-base):"keep"):sg(best.tot-base)+" company eff"),

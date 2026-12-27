@@ -455,6 +455,8 @@ ok("merits" in ov.employees[0] && "edu" in ov.employees[0] && "mgmt" in ov.emplo
 ok(homeT.includes("function drawBestManager(") && homeT.includes('["manager","Best manager"]') && homeT.includes("Estimate check") && homeT.includes("pool.forEach(e=>{const o=solve(e)"),
   "page: Best manager view (with Estimate check) and the Suggested roster tries each employee as the manager");
 ok(homeT.includes("const FLOOR_PEN=1e4,fls={}") && homeT.includes("flAdj(idx[q],pr.tot,pinAdj(e,p,pr.tot*wOf(p)))"), "page: Role priority protects higher roles (a floor per seat, only the lowest role gives ground)");
+ok(homeT.includes('localStorage.getItem("tcd_plan_opts")') && homeT.includes("const mgDebP=e=>MGO.clean?0:mgDeb(e)") && homeT.includes("Math.max(Number(e.settled)||0,SETTLE_FULL)") && homeT.includes("mgBaseIn(e,e.position,true),n.M)"),
+  "page: planning options (ignore addiction & inactivity, full settled-in) - the Estimate check stays on Torn's real figures");
 // ---- Dec 22 2026: HR Management (BUS2110) from the API + the efficiency check after each daily read ----
 { const kvv = k => { const r = q("SELECT v FROM kv WHERE k = ?", k)[0]; return r ? JSON.parse(r.v) : null; };
   // Director6 (666) hasn't completed BUS2110: no bonus; Wren (Guard, man 1000 / end 2000) = 45 + 45 = 90, Torn says 92
