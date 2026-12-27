@@ -3436,12 +3436,24 @@ if(!sl.length)return {rows:[],slotList:[],totalNow:0,totalNew:0,unassigned:[],mg
 const r=mgRole(),Mnow=mgNow().M,mi=r?sl.indexOf(r):-1;
 const wOf=p=>{const w=c.usePriority?asWeight(p):1;return isNaN(w)||w<=0?1:w};
 const pinAdj=(e,p,y)=>{const pin=c.pins[String(e.id)];return pin?(pin===p?y+1e6:y-1e6):y};
+/* Dec 27 2026 ROLE PRIORITY = PROTECT HIGHER ROLES. User: "Secretary is currently supposed to be a higher priority than
+   Mill Operator, however its suggesting that I switch my higher ranked Secretary over to Mill Operator, because of the
+   slight increase of effectiveness" -> chose "Protect higher roles" judged on "Total effectiveness". Weights alone let a
+   large enough gain lower down outweigh a loss higher up, so in priority mode every role except the lowest-priority one
+   in the plan gets a floor per seat: today's totals of its current holders, strongest first (seat 1 = the best holder's
+   total, seat 2 = the next...). A seat filled below its floor is penalised (FLOOR_PEN) so the solver only weakens the
+   lowest role; a forced role (pin, 1e6) still wins. Weights still order the choices that pass. */
+const FLOOR_PEN=1e4,fls={};
+if(c.usePriority){const used=asOrder().filter(p=>sl.includes(p)),low=used[used.length-1];
+used.forEach(p=>{if(p!==low)fls[p]=OV.employees.filter(e=>e.position===p).map(e=>Number(e.eff)||0).sort((a,b)=>b-a)})}
+const seat={},slotFl=sl.map(p=>{const k=seat[p]||0;seat[p]=k+1;return fls[p]&&k<fls[p].length?fls[p][k]:null});
+const flAdj=(j,tot,y)=>slotFl[j]!==null&&tot<slotFl[j]?y-FLOOR_PEN:y;
 /* one assignment with manager cand (or none) fixed in slot mi */
-function solve(cand){const M=cand?mgProj(cand,r,0,true,Mnow).tot:0,others=cand?emps.filter(e=>e!==cand):emps,slots=cand?sl.filter((p,k)=>k!==mi):sl;
+function solve(cand){const M=cand?mgProj(cand,r,0,true,Mnow).tot:0,others=cand?emps.filter(e=>e!==cand):emps,idx=sl.map((p,k)=>k).filter(k=>!cand||k!==mi),slots=idx.map(k=>sl[k]);
 const out={cand,M,score:0,rows:[]};
-if(cand){const pr=mgProj(cand,r,0,true,Mnow);out.score+=pinAdj(cand,r,pr.tot*wOf(r));out.rows.push({e:cand,to:r,pr})}
+if(cand){const pr=mgProj(cand,r,0,true,Mnow);out.score+=flAdj(mi,pr.tot,pinAdj(cand,r,pr.tot*wOf(r)));out.rows.push({e:cand,to:r,pr})}
 if(!others.length||!slots.length){others.forEach(e=>out.rows.push({e,to:null,pr:null}));return out}
-const val=[],raw=[];others.forEach(e=>{const rv=[],rr=[];slots.forEach(p=>{let pr=mgProj(e,p,M,false,Mnow);if(!pr)pr={tot:0,base:0,mg:0};rr.push(pr);rv.push(pinAdj(e,p,pr.tot*wOf(p)))});val.push(rv);raw.push(rr)});
+const val=[],raw=[];others.forEach(e=>{const rv=[],rr=[];slots.forEach((p,q)=>{let pr=mgProj(e,p,M,false,Mnow);if(!pr)pr={tot:0,base:0,mg:0};rr.push(pr);rv.push(flAdj(idx[q],pr.tot,pinAdj(e,p,pr.tot*wOf(p))))});val.push(rv);raw.push(rr)});
 const as=hungarian(val);others.forEach((e,i)=>{const j=as[i];if(j>=0){out.score+=val[i][j];out.rows.push({e,to:slots[j],pr:raw[i][j]})}else out.rows.push({e,to:null,pr:null})});return out}
 let best=null;if(mi>=0){const pinned=emps.filter(e=>c.pins[String(e.id)]===r),pool=pinned.length?pinned:emps.filter(e=>!c.pins[String(e.id)]);
 pool.forEach(e=>{const o=solve(e);if(!best||o.score>best.score)best=o})}
@@ -3540,7 +3552,7 @@ const cols=el("div","cols c2r");cols.style.marginTop="6px";const left=el("div"),
 left.append(el("h2","","Benchmark vs higher-rated companies"),benchCard());
 right.append(el("h2","","Optimisation mode"));const sg=el("div","seg");[[false,"Maximum total effectiveness"],[true,"Respect role priority"]].forEach(x=>{const b=el("button",c.usePriority===x[0]?"on":"",x[1]);b.type="button";
 b.onclick=()=>{if(c.usePriority===x[0])return;const pl=asPlanCopy();pl.usePriority=x[0];asSave(pl)};sg.append(b)});right.append(sg);
-right.append(el("p","dim",c.usePriority?"Roles higher in the list below are weighted more heavily, so the solver will give up some total effectiveness to strengthen them.":"Every role counts equally: the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected."));
+right.append(el("p","dim",c.usePriority?"Higher roles are protected: no seat in a role above your lowest-priority one ends up weaker than today (by total effectiveness). Only the lowest role in the list can give ground; within that, roles higher up are weighted more.":"Every role counts equally: the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected."));
 const h2=el("h2","",c.usePriority?"Role slots & priority ":"Role slots ");h2.append(el("span","dim",c.usePriority?"highest priority first":"order ignored in this mode"));right.append(h2);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>Slots</th></tr>";const inputs={};
 ps.forEach((p,i)=>{const tr=el("tr"),pc=el("td","l");
