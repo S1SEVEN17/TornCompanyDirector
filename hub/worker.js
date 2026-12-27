@@ -2844,14 +2844,22 @@ function stkLedger(){const box=el("div");STK.products.forEach(p=>{const u=p.unit
 const wk=rows.slice(0,7),vol=wk.reduce((t,d)=>t+(d.items[p.name].sold||0),0),val=wk.reduce((t,d)=>t+(d.items[p.name].worth||0),0);
 const g=el("div","grid");g.append(tile("Sold · last "+wk.length+" days",qty(vol,u),"ok",wk.length?md(wk[wk.length-1].day)+" – "+md(wk[0].day):""),tile("Average price",vol>0?money(Math.round(val/vol))+(u?"/"+u:""):"—","","sales value ÷ amount sold"),(()=>{const t=tile("Total sales value","","amber",wk.length+" recorded days"),v=t.querySelector(".v");v.append(el("span","hide-s",money(val)),el("span","show-s",ms(val)));return t})());box.append(g);
 const w=el("div","tw"),t=el("table");/* Dec 19 2026 ("2. Yes"): Net change = made (received) - sold that day, so stock building up (+) or running down (-) shows */
-t.innerHTML="<tr><th class='l'>Day</th><th>Sold</th><th>Price</th><th>Sales value</th><th>Net change</th><th class='hide-s'>Customers</th></tr>";
-rows.slice(0,showAll?400:14).forEach(d=>{const it=d.items[p.name],tr=el("tr"),a=el("td","l");a.append(el("b","",wd(d.day)+" "+md(d.day)));if(it.out)a.append(el("span","tag","Sold out"));if(d.source==="import")a.append(el("span","tag","Imported"));
-const pc=el("td","");pc.append(document.createTextNode(it.avg!=null?money(it.avg):"—"));if(it.price!=null&&it.avg!=null&&it.price!==it.avg)pc.append(el("span","sub","listed "+money(it.price)));else if(it.avg==null&&it.price!=null)pc.append(el("span","sub","listed "+money(it.price)));
-const nc=it.made!=null&&it.sold!=null?it.made-it.sold:null,ncTd=el("td",nc==null?"dim":nc>0?"ok":nc<0?"bad":"",nc==null?"—":(nc>0?"+":nc<0?"−":"")+qty(Math.abs(nc),u));if(nc==null)ncTd.title="Needs the day before's record";
-const sv=el("td","amber");sv.append(el("span","hide-s",money(it.worth)),el("span","show-s",ms(it.worth)));a.style.whiteSpace="nowrap";
-tr.append(a,el("td","ok",qty(it.sold,u)),pc,sv,ncTd,el("td","hide-s",d.customers==null?"—":fmt(d.customers)));t.append(tr)});
+/* Dec 27 2026 (user: "History rows need to show: Date, Made, Sold, Remaining Stock(+/- net change), Sales Price, Sales
+   Value, Customers."): Made / received column; Remaining stock = the day's closing stock with the net change under it
+   (made - sold, or the change from the day before's closing stock when Torn gave no made figure). On a phone the price
+   moves under the sales value and the customers under the date, so the row fits. */
+t.innerHTML="<tr><th class='l'>Date</th><th>"+(p.producer?"Made":"Received")+"</th><th>Sold</th><th>Remaining stock</th><th class='hide-s'>Sales price</th><th>Sales value</th><th class='hide-s'>Customers</th></tr>";
+rows.slice(0,showAll?400:14).forEach((d,ri)=>{const it=d.items[p.name],tr=el("tr"),a=el("td","l");a.append(el("b","",wd(d.day)+" "+md(d.day)));if(it.out)a.append(el("span","tag","Sold out"));if(d.source==="import")a.append(el("span","tag","Imported"));
+if(d.customers!=null)a.append(el("span","sub show-s",fmt(d.customers)+(d.customers===1?" customer":" customers")));
+const pc=el("td","hide-s");pc.append(document.createTextNode(it.avg!=null?money(it.avg):"—"));if(it.price!=null&&it.avg!=null&&it.price!==it.avg)pc.append(el("span","sub","listed "+money(it.price)));else if(it.avg==null&&it.price!=null)pc.append(el("span","sub","listed "+money(it.price)));
+/* net change: made - sold; without Torn's made figure, the change from the previous stored day's closing stock (only when that day is the day before) */
+const pd=rows[ri+1],pIn=pd&&addD(pd.day,1)===d.day&&pd.items[p.name]?pd.items[p.name].in:null;
+const nc=it.made!=null&&it.sold!=null?it.made-it.sold:(it.in!=null&&pIn!=null?it.in-pIn:null);
+const rs=el("td","");rs.append(document.createTextNode(qty(it.in,u)));const ns=el("span","sub "+(nc==null?"dim":nc>0?"ok":nc<0?"bad":"dim"),nc==null?"—":nc===0?"±0":(nc>0?"+":"−")+qty(Math.abs(nc),u));if(nc==null)ns.title="Needs the day before's record";else if(nc)ns.style.color=nc>0?"#4ade80":"#f87171";rs.append(ns);
+const sv=el("td","amber");sv.append(el("span","hide-s",money(it.worth)),el("span","show-s",ms(it.worth)));if(it.avg!=null)sv.append(el("span","sub show-s","@ "+money(it.avg)));a.style.whiteSpace="nowrap";
+tr.append(a,el("td","",qty(it.made,u)),el("td","ok",qty(it.sold,u)),rs,pc,sv,el("td","hide-s",d.customers==null?"—":fmt(d.customers)));t.append(tr)});
 w.append(t);box.append(w);if(rows.length>14){const b=el("button","b2",showAll?"Show the last 14 days":"Show all "+rows.length+" days");b.type="button";b.style.marginTop="8px";b.onclick=()=>{showAll=!showAll;draw()};box.append(b)}});
-box.append(el("p","dim","Price = what it actually sold at on average that day (sales value ÷ amount sold); the listed price is shown under it when different."));return box}
+box.append(el("p","dim","Remaining stock = closing stock that day, with the net change under it (made − sold). Sales price = what it actually sold at on average that day (sales value ÷ amount sold); the listed price is shown under it when different."));return box}
 /* (Dec 19 2026: the Stock page's price testing - suggested price + price table -, production rate, weeks and the old
    every-day table were removed with the Stock page revamp; the Hub's op stock still returns that data for the script) */
 /* Dec 15 2026 (suggestion 6): what the next storage size costs and how fast it would pay for itself */
