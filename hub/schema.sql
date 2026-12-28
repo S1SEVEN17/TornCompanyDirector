@@ -220,3 +220,9 @@ CREATE TABLE IF NOT EXISTS recruit_contact (
   by_pid      INTEGER,
   PRIMARY KEY (company_id, player_id)
 );
+-- faction_name (Dec 28 2026): faction id -> name from Torn's daily faction snapshot, for the Recruitment list; replaced by each new file
+CREATE TABLE IF NOT EXISTS faction_name (
+  id    INTEGER PRIMARY KEY,
+  name  TEXT NOT NULL,
+  day   TEXT NOT NULL                      -- the UTC day of the file it came from
+);

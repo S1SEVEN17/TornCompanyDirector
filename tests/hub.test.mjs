@@ -53,7 +53,7 @@ const vwEmps = [
    effectiveness: {working_stats: 80, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 95}, v: 1000},
   {id: 102, name: "Ysolde", position: {id: 2, name: "Trainer"}, stats: {manual_labor: 900, intelligence: 900, endurance: 900}, wage: 90000,
    effectiveness: {working_stats: 70, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 85}, v: 800}];
-let userSnapCalls = 0, recruitLeft = false;
+let userSnapCalls = 0, recruitLeft = false, facSnapCalls = 0;
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
@@ -117,6 +117,13 @@ globalThis.fetch = async url => {
       [5003, "Gamma", "Male", ago(1000), 60, "Champion", 1, 0, 0, "", "", 0, 0, 1, "Multiple accounts", 3000 + dn, 300].join(","),
       [5004, "Delta", "Male", ago(200), 35, "Average", 0, 0, 900, "", "", 0, 0, 0, "", 4000 + dn, 80].join(","),
       [5005, "Echo", "Female", ago(10), 2, "Beginner", 0, 0, 0, "", "", 0, 1, 0, "", 5000 + dn, 3].join(",")];
+    return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
+  }
+  // Dec 28 2026: Torn's daily faction snapshot (CSV, Recruitment faction names) - column names assumed (id, name, ...)
+  if (u.pathname === "/v2/faction/snapshot") {
+    facSnapCalls++;
+    const dn = Math.floor(Date.now() / 864e5);   // respect changes each day, so each UTC day has a new file
+    const L = ["id,name,tag,respect,members", [77, '"Heart, ""Breakers"""', "HB", 1000000 + dn, 90].join(","), [88, "Other Fac", "OF", 5000, 10].join(",")];
     return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
   }
   if (u.pathname === "/v2/company/search") {
@@ -396,7 +403,7 @@ const nextDay = new Date(Date.parse(fday0 + "T12:00:00Z") + 864e5).toISOString()
 const atN = (hh, mm) => Date.parse(nextDay + "T" + hh + ":" + mm + ":00Z");
 const rows900 = () => q("SELECT day, source, trains_left, staff_at FROM company_day WHERE company_id = 900 ORDER BY day");
 // (Dec 27 2026: the daily player snapshot for Recruitment is left out of these counts - it has its own checks below)
-const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); calls = calls.filter(c => !c.startsWith("/v2/user/snapshot")); };
+const tick = async (hh, mm) => { Date.now = () => atN(hh, mm); calls = []; await worker.scheduled({scheduledTime: Date.now()}, env, ctx); await settle(); calls = calls.filter(c => !c.startsWith("/v2/user/snapshot") && !c.startsWith("/v2/faction/snapshot")); };
 const ALL = "/company/?profile,detailed,employees,stock,applications,news";
 // the reading the script would send: Torn's own answer to the same combined call (the mock, with Director6's key)
 const scriptReading = async () => (await fetch("https://api.torn.com/company/?selections=profile,detailed,employees,stock,applications,news&key=FFFFFFFFFFFFFFFF&comment=TornCompanyDirector")).json();
@@ -442,14 +449,17 @@ ok(calls.length === 0, "21:00: hourly backup skipped - the script's reading is n
 {
   const n0 = userSnapCalls, pool = () => q("SELECT id FROM recruit_pool ORDER BY id").map(r => r.id);
   ok(pool().length === 4 && !pool().includes(5003) && userSnapCalls > 0, "player snapshot saved: every player but the one in federal jail (4 of 5)");
-  const n1 = userSnapCalls; await tick("21", "30");
+  const n1 = userSnapCalls, fc1 = facSnapCalls; await tick("21", "30");
   ok(userSnapCalls === n1, "player snapshot: no second call the same UTC day");
+  ok(facSnapCalls === fc1 && fc1 === q("SELECT COUNT(*) n FROM run_log WHERE kind = 'factionsnap' AND note LIKE 'saved%'")[0].n, "faction snapshot: one call per UTC day, none again the same day");
   const R = o => post("/api", Object.assign({s: f1.session, op: "recruits"}, o || {}));
   const r0 = await R({});
   ok(r0.ok && r0.pool === 4 && r0.rows.map(x => x.id).join() === "5001,5005" && r0.rows[0].age >= 399 && r0.rows[0].age <= 400 && r0.rows[0].company === 0,
     "recruits: unemployed by default, level high to low, account age in days; own staff (company 900) left out");
   const r1 = await R({emp: "employed"});
   ok(r1.rows.length === 1 && r1.rows[0].id === 5002 && r1.rows[0].name === 'Beta, "Jr"' && r1.rows[0].company === 2002 && r1.rows[0].faction === 77, "recruits: employed - quoted name, employer and faction");
+  // Dec 28 2026: faction names from the daily faction snapshot (one call per UTC day)
+  ok(r1.rows[0].faction_name === 'Heart, "Breakers"' && q("SELECT COUNT(*) n FROM faction_name")[0].n === 2, "faction snapshot: names saved (quoted name read right) and shown for each player's faction");
   const r2 = await R({emp: "all", lvMin: 3, lvMax: 30, ageMin: 20, ageMax: 500});
   ok(r2.total === 2 && r2.rows.map(x => x.id).join() === "5001,5002", "recruits: level range 3-30 and account age 20-500 days");
   const r3 = await R({emp: "all", sort: "age", dir: "asc"});
@@ -502,7 +512,7 @@ ok("merits" in ov.employees[0] && "edu" in ov.employees[0] && "mgmt" in ov.emplo
 ok(homeT.includes("function drawBestManager(") && homeT.includes('["manager","Best manager"]') && homeT.includes("Estimate check") && homeT.includes("pool.forEach(e=>{const o=solve(e)"),
   "page: Best manager view (with Estimate check) and the Suggested roster tries each employee as the manager");
 ok(homeT.includes("const FLOOR_PEN=1e4,fls={}") && homeT.includes("flAdj(idx[q],pr.tot,pinAdj(e,p,pr.tot*wOf(p)))"), "page: Role priority protects higher roles (a floor per seat, only the lowest role gives ground)");
-ok(homeT.includes('["recruit","Recruitment"]') && homeT.includes("function drawRecruit(") && homeT.includes('api("recruit_mark"') && homeT.includes('cbx("left","left a company in the last 7 days")'), "page: Recruitment tab (filters, checkboxes, contacted marks)");
+ok(homeT.includes('["recruit","Recruitment"]') && homeT.includes("function drawRecruit(") && homeT.includes('api("recruit_mark"') && homeT.includes('cbx("left","left a company in the last 7 days")') && homeT.includes('p.faction_name||"Faction "+p.faction'), "page: Recruitment tab (filters, checkboxes, contacted marks)");
 ok(homeT.includes('localStorage.getItem("tcd_plan_opts")') && homeT.includes("const mgDebP=e=>MGO.clean?0:mgDeb(e)") && homeT.includes("Math.max(Number(e.settled)||0,SETTLE_FULL)") && homeT.includes("mgBaseIn(e,e.position,true),n.M)"),
   "page: planning options (ignore addiction & inactivity, full settled-in) - the Estimate check stays on Torn's real figures");
 // ---- Dec 22 2026: HR Management (BUS2110) from the API + the efficiency check after each daily read ----

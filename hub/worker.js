@@ -1822,6 +1822,75 @@ async function pullUserSnapshot(env) {
   return "fail";
 }
 
+// FACTION NAMES (Dec 28 2026). User: "Recruitment tab. Factions are showing up as their ID, is there a way to pull the
+// faction names without excessive API pulls?" then "faction snapshot is the way to go. build and deploy this."
+// Torn v2 faction/snapshot: ONE call returns Torn's daily CSV of factions. Pulled once per UTC day at the :00 / :30
+// ticks after the player list, never in the 18:xx window, with the same rules as pullUserSnapshot (any working stored
+// key, a file identical to the last saved one isn't saved again and the next tick tries again). Only faction id -> name
+// is kept, in faction_name, replaced by each new file (rows not in the newest file are removed). The Recruitment list
+// joins it, so a faction created after the newest file shows its id until the next day's file.
+// The CSV's column names weren't visible when this was built: the id is read from "id" (or "faction_id") and the name
+// from "name" (or "faction_name"); if neither is there the log line lists the header so it can be fixed.
+const FSNAP_CHUNK = 500, FSNAP_BATCH = 40;
+async function fsnapNeeded(env) {
+  const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'fsnap:day'").first();
+  return !r || !r.v || r.v < utcDay();
+}
+async function pullFactionSnapshot(env) {
+  const users = (await env.DB.prepare("SELECT * FROM users WHERE key_state = 'ok' AND key_sealed IS NOT NULL ORDER BY last_pull DESC").all()).results || [];
+  let lastErr = "no usable key";
+  for (const u of users) {
+    let key; try { key = await openKey(env, u.key_sealed); } catch (e) { continue; }
+    let text;
+    try {
+      // [Torn API call - TornCompanyDirector] v2 faction/snapshot - Torn's daily CSV of factions (Recruitment faction names)
+      const r = await fetch(`https://api.torn.com/v2/faction/snapshot?comment=${API_COMMENT}&key=${encodeURIComponent(key)}`, {headers: {"User-Agent": "tcd-hub"}});
+      text = await r.text();
+      if (text.trimStart().startsWith("{")) {   // Torn answers errors as JSON
+        let d; try { d = JSON.parse(text); } catch (e) { throw new Error("Torn answered with something unreadable (" + r.status + ")"); }
+        if (d && d.error) { const e = new Error(d.error.error || "Torn error " + d.error.code); e.code = Number(d.error.code); throw e; }
+        throw new Error("Torn answered without a CSV (" + r.status + ")");
+      }
+      if (!r.ok) throw new Error("Torn answered " + r.status);
+    } catch (e) {
+      lastErr = e.code ? "Torn " + e.code : e.message;
+      if (await keyFailed(env, u, e)) continue;          // that key is out - try the next player's
+      break;                                            // anything else (too many requests, Torn down): next tick
+    }
+    const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(text)))].map(b => b.toString(16).padStart(2, "0")).join("");
+    const prev = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'fsnap:hash'").first();
+    if (prev && prev.v === hash) { await log(env, "factionsnap", true, `unchanged | ${text.length.toLocaleString("en-US")} bytes`); return "unchanged"; }
+    let col = null, ic = -1, nc = -1, head = "";
+    const list = [];
+    csvEach(text, f => {
+      if (!col) { col = {}; f.forEach((h, i) => { col[h.trim().toLowerCase()] = i; }); head = f.map(h => h.trim()).join(", ").slice(0, 300);
+        ic = col.id ?? col.faction_id ?? -1; nc = col.name ?? col.faction_name ?? -1; return; }
+      if (ic < 0 || nc < 0) return;
+      const id = num(f[ic]), name = String(f[nc] || "").trim();
+      if (id && name) list.push([id, name.slice(0, 80)]);
+    });
+    text = null;
+    if (!col || ic < 0 || nc < 0) { await log(env, "factionsnap", false, "fail: no id / name column (header: " + (head || "none") + ")"); return "fail: columns"; }
+    if (!list.length) { await log(env, "factionsnap", false, "fail: the CSV had no factions"); return "fail: empty"; }
+    const day = utcDay(), now = Date.now();
+    const ins = `INSERT INTO faction_name (id, name, day) SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), ? FROM json_each(?) WHERE true
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, day = excluded.day`;
+    let st = [];
+    for (let i = 0; i < list.length; i += FSNAP_CHUNK) {
+      st.push(env.DB.prepare(ins).bind(day, JSON.stringify(list.slice(i, i + FSNAP_CHUNK))));
+      if (st.length >= FSNAP_BATCH) { await env.DB.batch(st); st = []; }
+    }
+    st.push(env.DB.prepare("DELETE FROM faction_name WHERE day < ?").bind(day));   // replaced by the newest file
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('fsnap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
+    st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('fsnap:day', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, day));
+    await env.DB.batch(st);
+    await log(env, "factionsnap", true, `saved ${list.length.toLocaleString("en-US")} faction names`);
+    return "saved";
+  }
+  await log(env, "factionsnap", false, "fail: " + lastErr);
+  return "fail";
+}
+
 // COMPANY SNAPSHOT RETENTION (Dec 27 2026). User asked for "a reasonable sized cache ... I want to preserve the
 // already-collected data, but I also don't want to overload the server with excess unnecessary data" and chose "2":
 // every company type a Hub company belongs to is kept for good; every other type keeps FIELD_KEEP_DAYS report days
@@ -2664,7 +2733,8 @@ async function doApi(env, ctx, req) {
         (SELECT f.name FROM field_day f WHERE f.company_id = p.left_company ORDER BY f.day DESC LIMIT 1) left_company_name,
         (SELECT f.name FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_name,
         (SELECT f.type FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_type,
-        (SELECT f.rating FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_rating
+        (SELECT f.rating FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_rating,
+        (SELECT n.name FROM faction_name n WHERE n.id = p.faction) faction_name
       ${from} ORDER BY ${sortCol} ${dir}, p.id LIMIT 50 OFFSET ?`).bind(u.company_id || -1, ...args, off).all()).results || [];
     const pool = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(latest).first();
     const cc = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_contact WHERE company_id = ?").bind(u.company_id || -1).first();
@@ -3315,7 +3385,8 @@ const lt=p.left_recent?"Left "+(p.left_company_name||"company "+p.left_company)+
 if(lt)c0.append(el("span","sub show-s",lt));
 if(p.company){const ca=el("a","rl2",p.company_name||"Company "+p.company);ca.href="https://www.torn.com/joblist.php#/p=corpinfo&ID="+p.company;ca.target="_blank";ca.rel="noopener";ce.append(ca);
 const sub=[p.company_type_name,p.company_rating!=null?p.company_rating+"★":null].filter(Boolean).join(" · ");if(sub)ce.append(el("span","sub",sub))}else ce.append(el("span","ok","Unemployed"));if(lt){const ls=el("span","sub",lt);ls.style.color="#f0c060";ce.append(ls)}
-const fe=el("td","l hide-s");if(p.faction){const fa=el("a","rl2","Faction "+p.faction);fa.href="https://www.torn.com/factions.php?step=profile&ID="+p.faction;fa.target="_blank";fa.rel="noopener";fe.append(fa)}else fe.append(el("span","dim","—"));
+/* Dec 28 2026: the faction's name from Torn's daily faction snapshot (id in the tooltip); a faction newer than that file shows its id */
+const fe=el("td","l hide-s");if(p.faction){const fa=el("a","rl2",p.faction_name||"Faction "+p.faction);fa.title="Faction ID "+p.faction;fa.href="https://www.torn.com/factions.php?step=profile&ID="+p.faction;fa.target="_blank";fa.rel="noopener";fe.append(fa)}else fe.append(el("span","dim","—"));
 const ag=el("td","",p.age==null?"—":fmt(p.age)+"d");if(p.signed_up&&!narrow)ag.append(el("span","sub","since "+new Date(p.signed_up*1000).toISOString().slice(0,10)));
 const ct=el("td",""),cb=el("div","rcb");ct.append(cb);const msg=el("a","b5 sm","Message");msg.href="https://www.torn.com/messages.php#/p=compose&XID="+p.id;msg.target="_blank";msg.rel="noopener";
 if(p.contacted_at){const tg=el("span","tag ok","Contacted "+md(new Date(p.contacted_at).toISOString().slice(0,10)));const x=el("button","b5 sm","✕");x.type="button";x.title="Undo";x.setAttribute("aria-label","Unmark "+(p.name||p.id));x.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-left:4px";
@@ -4209,6 +4280,8 @@ export default {
       if ((m === 0 || m === 30) && await snapNeeded(env)) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
       // Dec 27 2026: Recruitment - Torn's daily player snapshot (pullUserSnapshot), once per UTC day, never in the 18:xx window
       if ((m === 0 || m === 30) && h !== REPORT_HOUR && await usnapNeeded(env)) await pullUserSnapshot(env).catch(e => log(env, "usersnap", false, "crashed: " + (e && e.message)));
+      // Dec 28 2026: faction names for Recruitment - Torn's daily faction snapshot (pullFactionSnapshot), same rules
+      if ((m === 0 || m === 30) && h !== REPORT_HOUR && await fsnapNeeded(env)) await pullFactionSnapshot(env).catch(e => log(env, "factionsnap", false, "crashed: " + (e && e.message)));
       // Dec 25 2026: the scheduled Rankings band reads are gone - user: "Require a manual refresh to update the rankings
       // information. Outside of manual refreshes, use the midnight snapshots to provide rankings." (op rank_refresh)
     })());
