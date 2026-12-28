@@ -234,3 +234,11 @@ CREATE TABLE IF NOT EXISTS recruit_check (
   data        TEXT NOT NULL,
   PRIMARY KEY (company_id, player_id)
 );
+-- recruit_hide (Dec 28 2026): each signed-in player's own Recruitment hide list (independent per director), kept for good
+CREATE TABLE IF NOT EXISTS recruit_hide (
+  pid        INTEGER NOT NULL,             -- the director who hid them
+  player_id  INTEGER NOT NULL,
+  name       TEXT,
+  at         INTEGER NOT NULL,
+  PRIMARY KEY (pid, player_id)
+);

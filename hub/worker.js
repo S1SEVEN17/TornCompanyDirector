@@ -2755,12 +2755,19 @@ async function doApi(env, ctx, req) {
     else if (emp === "employed") where.push("COALESCE(p.company, 0) <> 0");
     const ctd = b.contacted === "all" || b.contacted === "only" ? b.contacted : "hide";   // the page's default: Hide contacted
     if (ctd === "hide") where.push("c.player_id IS NULL"); else if (ctd === "only") where.push("c.player_id IS NOT NULL");
+    // Dec 28 2026 HIDE LIST - user: "Add a hide/ignore list for players on the recruitment list. This should be retained
+    // and continue to apply even after later updates to the list. Hidden players should be independent between
+    // different directors/users." recruit_hide is keyed by the signed-in player (u.pid), never pruned, and joined to
+    // every list; hidden = "hide" (default) leaves them out, "only" lists just them (to unhide).
+    const hid = b.hidden === "only" ? "only" : "hide";
+    where.push(hid === "only" ? "h.player_id IS NOT NULL" : "h.player_id IS NULL");
     const sortCol = {level: "p.level", age: "p.signed_up", awards: "p.awards"}[b.sort] || "p.level";
     // account age sorts on signed_up the other way round (older account = smaller timestamp)
     let dir = b.dir === "asc" ? "ASC" : "DESC"; if (sortCol === "p.signed_up") dir = dir === "ASC" ? "DESC" : "ASC";
     const off = cl(b.offset, 0, 100000, 0);
-    const from = `FROM recruit_pool p LEFT JOIN recruit_contact c ON c.company_id = ? AND c.player_id = p.id WHERE ${where.join(" AND ")}`;
-    const tot = await env.DB.prepare(`SELECT COUNT(*) n ${from}`).bind(u.company_id || -1, ...args).first();
+    const from = `FROM recruit_pool p LEFT JOIN recruit_contact c ON c.company_id = ? AND c.player_id = p.id
+      LEFT JOIN recruit_hide h ON h.pid = ? AND h.player_id = p.id WHERE ${where.join(" AND ")}`;
+    const tot = await env.DB.prepare(`SELECT COUNT(*) n ${from}`).bind(u.company_id || -1, u.pid, ...args).first();
     const rows = (await env.DB.prepare(`SELECT p.id, p.name, p.level, p.signed_up, p.company, p.faction, p.awards, p.donator, p.spouse, p.left_day, p.left_company, c.at contacted_at,
         p.job, p.act_mask, p.act_day, ${CITY_SQL} city_job,
         (SELECT f.name FROM field_day f WHERE f.company_id = p.left_company ORDER BY f.day DESC LIMIT 1) left_company_name,
@@ -2768,9 +2775,10 @@ async function doApi(env, ctx, req) {
         (SELECT f.type FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_type,
         (SELECT f.rating FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_rating,
         (SELECT n.name FROM faction_name n WHERE n.id = p.faction) faction_name
-      ${from} ORDER BY ${sortCol} ${dir}, p.id LIMIT 50 OFFSET ?`).bind(u.company_id || -1, ...args, off).all()).results || [];
+      ${from} ORDER BY ${sortCol} ${dir}, p.id LIMIT 50 OFFSET ?`).bind(u.company_id || -1, u.pid, ...args, off).all()).results || [];
     const pool = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(latest).first();
     const cc = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_contact WHERE company_id = ?").bind(u.company_id || -1).first();
+    const hc = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_hide WHERE pid = ?").bind(u.pid).first();   // your hidden players (in today's list or not)
     // company type names for the employer column (Torn's public company list, cached on the Hub)
     let types = {}; try { const ref = await env.DB.prepare("SELECT v FROM kv WHERE k = 'ref:all'").first();
       const list = ref ? (JSON.parse(ref.v) || {}).companies : null, arr = Array.isArray(list) ? list : list ? Object.values(list) : [];
@@ -2797,7 +2805,7 @@ async function doApi(env, ctx, req) {
       while (m) { c += m & 1; m >>= 1; }
       r.active = actOf ? c : null; r.city_job = !!r.city_job; delete r.act_mask; delete r.act_day;
     });
-    return json({ok: true, day: meta ? meta.v : null, saved_at: meta ? meta.at : null, pool: pool ? pool.n : 0, contacted: cc ? cc.n : 0, left_days: RECRUIT_LEFT_DAYS,
+    return json({ok: true, day: meta ? meta.v : null, saved_at: meta ? meta.at : null, pool: pool ? pool.n : 0, contacted: cc ? cc.n : 0, left_days: RECRUIT_LEFT_DAYS, hidden: hc ? hc.n : 0,
       act_of: actOf, act_max: RECRUIT_ACT_DAYS, act_base: ab ? ab.v : null,
       total: tot ? tot.n : 0, offset: off, rows: rows.map(r => Object.assign(r, {age: r.signed_up ? Math.max(0, Math.floor((nowS - r.signed_up) / 86400)) : null}))});
   }
@@ -2859,6 +2867,15 @@ async function doApi(env, ctx, req) {
     await env.DB.prepare(`INSERT INTO recruit_check (company_id, player_id, at, data) VALUES (?, ?, ?, ?)
       ON CONFLICT(company_id, player_id) DO UPDATE SET at = excluded.at, data = excluded.data`).bind(u.company_id || -1, id, res.at, JSON.stringify(res)).run();
     return json(Object.assign({ok: true}, res));
+  }
+  // Dec 28 2026 hide / unhide a player on YOUR Recruitment list (recruit_hide, per signed-in player, kept for good)
+  if (op === "recruit_hide") {
+    const no = directorOnly(); if (no) return no;
+    const id = Math.round(Number(b.id)); if (!(id > 0)) return fail("no player");
+    if (b.on === false) await env.DB.prepare("DELETE FROM recruit_hide WHERE pid = ? AND player_id = ?").bind(u.pid, id).run();
+    else await env.DB.prepare(`INSERT INTO recruit_hide (pid, player_id, name, at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(pid, player_id) DO UPDATE SET at = excluded.at, name = excluded.name`).bind(u.pid, id, String(b.name || "").slice(0, 40), Date.now()).run();
+    return json({ok: true});
   }
   if (op === "recruit_mark") {
     const no = directorOnly(); if (no) return no;
@@ -3457,7 +3474,7 @@ let LAB=null,LABLOAD=false;
    page; the filters are remembered on this browser in tcd_recruit_f), each with links to their profile and to write
    them a Torn message (Torn has no company invites and the API can't send mail), and Mark contacted (op recruit_mark,
    kept per company on the Hub). Director only; Torn keeps work stats private, so the list can't show them. */
-let RC=null,RCLOAD=false,RCF={emp:"unemployed",lvMin:"",lvMax:"",ageMin:"",ageMax:"",contacted:"hide",donator:false,faction:false,married:false,left:false,sort:"level",dir:"desc",offset:0};
+let RC=null,RCLOAD=false,RCF={emp:"unemployed",lvMin:"",lvMax:"",ageMin:"",ageMax:"",contacted:"hide",hidden:"hide",donator:false,faction:false,married:false,left:false,sort:"level",dir:"desc",offset:0};
 try{const f=JSON.parse(localStorage.getItem("tcd_recruit_f")||"null");if(f)RCF=Object.assign(RCF,f,{offset:0})}catch(e){}
 function rcSave(){try{localStorage.setItem("tcd_recruit_f",JSON.stringify(Object.assign({},RCF,{offset:0})))}catch(e){}}
 async function loadRecruits(){RCLOAD=true;try{RC=await api("recruits",RCF)}catch(e){RC={ok:false,error:"Couldn't load the player list."}}RCLOAD=false;if(TAB==="recruit")draw()}
@@ -3469,7 +3486,9 @@ const seg=(k,opts)=>{const s=el("div","seg");opts.forEach(o=>{const b=el("button
 const nin=(k,ph,lab)=>{const i=el("input");i.type="number";i.inputMode="numeric";i.min="0";i.placeholder=ph;i.value=RCF[k];i.setAttribute("aria-label",lab);i.onchange=()=>rcSet(k,i.value.trim());return i};
 const grp=(t,...xs)=>{const g=el("div","rcg");g.append(el("div","k",t));const row=el("div","rcr");xs.forEach((x,ix)=>{if(ix)row.append(el("span","dim","to"));row.append(x)});g.append(row);return g};
 r1.append(grp("Employment",seg("emp",[["unemployed","Unemployed"],["city","City job"],["employed","Employed"],["all","All"]])),grp("Level",nin("lvMin","1","Lowest level"),nin("lvMax","100","Highest level")),
-grp("Account age (days)",nin("ageMin","0","Youngest account in days"),nin("ageMax","any","Oldest account in days")),grp("Contacted",seg("contacted",[["hide","Hide"],["all","Show"],["only","Only"]])));
+grp("Account age (days)",nin("ageMin","0","Youngest account in days"),nin("ageMax","any","Oldest account in days")),grp("Contacted",seg("contacted",[["hide","Hide"],["all","Show"],["only","Only"]])),
+/* Dec 28 2026 hide list: your hidden players stay out of every list until you unhide them (Hidden › Only to see them) */
+grp("Hidden",seg("hidden",[["hide","Hide"],["only","Only"]])));
 /* Dec 27 2026 checkboxes (user: "Checkboxes - Donator, Faction, Married." + "Recently Left a Company") - ticked = only those players */
 const cbx=(k,l)=>{const lb=el("label","rcc"),i=el("input");i.type="checkbox";i.checked=!!RCF[k];i.onchange=()=>rcSet(k,i.checked);lb.append(i,document.createTextNode(" "+l));return lb};
 const r2=el("div","rcf");r2.style.marginTop="12px";const g2=el("div","rcg");g2.append(el("div","k","Only players who"));const cr=el("div","rcr rcw");
@@ -3481,7 +3500,7 @@ if(!RC.ok){app.append(el("p","bad",RC.error||"Couldn't load the player list."));
 const pullBtn=()=>{const pb=el("button","b2","Pull player list now");pb.type="button";pb.onclick=async()=>{pb.disabled=true;pb.textContent="Pulling… (about a minute)";
 const r=await api("recruit_pull");say(r.ok?(r.result==="saved"?"Player list saved: "+fmt(r.pool)+" players.":"Torn's list hasn't changed since the last pull ("+fmt(r.pool)+" players)."):(r.error||"Couldn't pull the player list."),!!r.ok);RC=null;loadRecruits();draw()};return pb};
 if(!RC.pool){app.append(el("p","dim","No player list yet. The Hub reads Torn's daily list of active players once a day; it shows here after the first read."),pullBtn());return}
-const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"+(RC.act_of?" · active days counted over the last "+RC.act_of+(RC.act_of===1?" day":" days")+(RC.act_of<RC.act_max?" (builds to "+RC.act_max+")":""):" · active days start counting with the next daily list")));const sb=pullBtn();sb.className="b5 sm";sb.style.marginLeft="auto";st.append(sb);app.append(st);
+const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted"+(RC.hidden?" · "+fmt(RC.hidden)+" hidden by you":"")+" · players in federal jail and your own staff are left out"+(RC.act_of?" · active days counted over the last "+RC.act_of+(RC.act_of===1?" day":" days")+(RC.act_of<RC.act_max?" (builds to "+RC.act_max+")":""):" · active days start counting with the next daily list")));const sb=pullBtn();sb.className="b5 sm";sb.style.marginLeft="auto";st.append(sb);app.append(st);
 /* table: click Level / Account age / Awards to sort */
 const w=el("div","tw rct");w.style.marginTop="10px";const t=el("table"),hr=el("tr"),narrow=window.matchMedia("(max-width:600px)").matches;
 const sortTh=(k,l,cls)=>{const th=el("th",cls,l+(RCF.sort===k?(RCF.dir==="desc"?" ▼":" ▲"):""));th.style.cursor="pointer";if(RCF.sort===k)th.style.color="#f0c060";th.onclick=()=>{if(RCF.sort===k)RCF.dir=RCF.dir==="desc"?"asc":"desc";else{RCF.sort=k;RCF.dir="desc"}rcSet("offset",0)};return th};
@@ -3505,13 +3524,17 @@ row("Activity streak",[["Current",dy(S.streak)],["Best",dy(S.best_streak)]]);
 row("Drugs",[["Xanax taken",nv(S.xanax)],["Drugs taken",nv(S.drugs)],["Rehabs",nv(S.rehabs)]]);
 p._box=box}}
 /* Dec 28 2026 Check now (op recruit_check - 1 Torn call per click on your stored key), under the player's name */
-const chk=el("button","b5 sm",p.chk?"Recheck":"Check now");chk.type="button";chk.title="Read this player's last action and status from Torn (1 API call)";chk.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-top:4px;display:block;white-space:nowrap;font-size:13px";
+const chk=el("button","b5 sm",p.chk?"Recheck":"Check now");chk.type="button";chk.title="Read this player's last action and status from Torn (1 API call)";chk.style.cssText="min-height:26px;width:auto;padding:0 8px;white-space:nowrap;font-size:13px";
 chk.onclick=async()=>{chk.disabled=true;chk.textContent="Checking…";const r=await api("recruit_check",{id:p.id});if(r.ok)p.chk=r;else say(r.error||"Couldn't check this player.",false);draw()};
 c0.append(el("span","sub show-s",emp+(p.faction?" · in a faction":"")));
 const ce=el("td","l hide-s");
 /* recently left (Dec 27 2026): "Left <company> · <date>" under the employment */
 const lt=p.left_recent?"Left "+(p.left_company_name||"company "+p.left_company)+" · "+md(p.left_day):"";
-if(lt)c0.append(el("span","sub show-s",lt));c0.append(chk);
+if(lt)c0.append(el("span","sub show-s",lt));
+/* Dec 28 2026 Hide / Unhide (op recruit_hide) beside Check now: your own hide list; hiding takes the row off this list straight away */
+const hd=RCF.hidden==="only",hb=el("button","b5 sm",hd?"Unhide":"Hide");hb.type="button";hb.title=hd?"Show this player in your lists again":"Hide this player from your Recruitment lists (only for you; Hidden › Only to undo)";hb.style.cssText=chk.style.cssText;
+hb.onclick=async()=>{hb.disabled=true;const r=await api("recruit_hide",{id:p.id,name:p.name,on:!hd});if(r.ok){RC.rows=RC.rows.filter(x=>x!==p);RC.total=Math.max(0,RC.total-1);RC.hidden=Math.max(0,RC.hidden+(hd?-1:1));say(hd?(p.name||p.id)+" is back in your lists.":(p.name||p.id)+" hidden. Hidden › Only shows your hidden players.",true)}else say(r.error||"Couldn't change that.",false);draw()};
+const ab=el("div","");ab.style.cssText="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap";ab.append(chk,hb);c0.append(ab);
 if(p.company){const ca=el("a","rl2",p.company_name||"Company "+p.company);ca.href="https://www.torn.com/joblist.php#/p=corpinfo&ID="+p.company;ca.target="_blank";ca.rel="noopener";ce.append(ca);
 const sub=[p.company_type_name,p.company_rating!=null?p.company_rating+"★":null].filter(Boolean).join(" · ");if(sub)ce.append(el("span","sub",sub))}else if(p.city_job){ce.append(el("span","","City job"),el("span","sub",p.job))}else ce.append(el("span","ok","Unemployed"));if(lt){const ls=el("span","sub",lt);ls.style.color="#f0c060";ce.append(ls)}
 /* Dec 28 2026: the faction's name from Torn's daily faction snapshot (id in the tooltip); a faction newer than that file shows its id */

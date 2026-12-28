@@ -994,6 +994,24 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
   listFreeze = null; echoGrocer = false;
 }
 
+// ---- Dec 28 2026: HIDE LIST - per signed-in director, kept through new player lists ----
+{
+  const all0 = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"});
+  const h1 = await post("/api", {s: f1.session, op: "recruit_hide", id: 5001, name: "Alpha", on: true});
+  const all1 = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"}), only1 = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all", hidden: "only"});
+  ok(h1.ok && !all1.rows.some(x => x.id === 5001) && all1.total === all0.total - 1 && only1.rows.map(x => x.id).join() === "5001" && all1.hidden === 1,
+    "hide list: a hidden player leaves the list; Hidden > Only shows just them");
+  await post("/api", {s: f1.session, op: "recruit_pull"});
+  const all2 = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"});
+  ok(!all2.rows.some(x => x.id === 5001), "hide list: still hidden after a new player list");
+  env.DB._db.prepare("INSERT INTO recruit_hide (pid, player_id, name, at) VALUES (424242, 5002, 'Beta', 1)").run();   // another director hides Beta
+  const mine = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"});
+  ok(mine.rows.some(x => x.id === 5002) && mine.hidden === 1, "hide list: another director's hidden players don't affect yours");
+  env.DB._db.prepare("DELETE FROM recruit_hide WHERE pid = 424242").run();
+  const h2 = await post("/api", {s: f1.session, op: "recruit_hide", id: 5001, on: false}), all3 = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"});
+  ok(h2.ok && all3.rows.some(x => x.id === 5001) && all3.hidden === 0, "hide list: Unhide brings them back");
+}
+
 // ---- Dec 28 2026: CHECK NOW - one player's last action + status from Torn (1 call, director only, 1 per 3 s) ----
 {
   const cc0 = calls.length; const k1 = await post("/api", {s: f1.session, op: "recruit_check", id: 5001}); const oneCall = calls.length - cc0; const k2 = await post("/api", {s: f1.session, op: "recruit_check", id: 5002});
@@ -1004,7 +1022,7 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
   const kr = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"}), a1 = kr.rows.find(x => x.id === 5001);
   ok(a1 && a1.chk && a1.chk.stats && a1.chk.stats.trains === 42 && a1.chk.last_action.status === "Idle" && a1.chk.at === k1.at, "check now: the result is kept and comes back with the player list (after a refresh)");
 }
-ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"'), "page: City job filter, Check now, Active N/14 days");
+ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"') && homeT.includes('grp("Hidden",seg("hidden"'), "page: City job filter, Check now, Active N/14 days");
 
 // 7b. FactionRecruits (Dec 28 2026): the faction Hub's read-only link to the saved player list (service binding)
 {
