@@ -1731,6 +1731,19 @@ async function pullSnapshot(env) {
 // RECRUIT_KEEP_DAYS (Dec 27 2026, user chose "1" of the cache plan: 14 days for players who drop off the list;
 // contacted marks are kept for good)
 const USNAP_CHUNK = 500, USNAP_BATCH = 40, RECRUIT_KEEP_DAYS = 14, RECRUIT_LEFT_DAYS = 7;
+// Dec 28 2026 CITY JOBS (user picked "City job filter"): the file's job column; a player with no company whose job is
+// one of Torn's city jobs (JobTypeEnum in Torn's v2 spec) is in a city job - Unemployed now means no company and no
+// city job. The column's exact values weren't visible when this was built (assumed the job names, any case); each
+// saved file logs its most common job values so this can be checked.
+// Dec 28 2026 ACTIVE DAYS - user: "Add daily tracking for the 14 day window that players are cached. Show "Active
+// 3/14 Days", 14 being the total number of cache'd days until we reach the max." Each player's time_played is kept
+// (tp); when a new day's file shows it went up, that day counts as active. act_mask holds the last RECRUIT_ACT_DAYS
+// days as bits (bit 0 = act_day, the day of the player's newest file; each newer file shifts it by the days between).
+// The "of" number is the days tracked so far (kv usnap:actbase = the first file with time_played), up to 14.
+// No backfill: Torn's snapshot only serves the current file (its `timestamp` parameter only gets past the API's
+// short cache), so the count builds up from the first file after this change.
+const CITY_JOBS = ["army", "casino", "education", "grocer", "law", "medical"], RECRUIT_ACT_DAYS = 14;
+const CITY_SQL = "LOWER(TRIM(COALESCE(p.job, ''))) IN (" + CITY_JOBS.map(j => "'" + j + "'").join(", ") + ")";
 const utcDay = ms => new Date(ms === undefined ? Date.now() : ms).toISOString().slice(0, 10);
 async function usnapNeeded(env) {
   const r = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:day'").first();
@@ -1785,25 +1798,35 @@ async function pullUserSnapshot(env) {
     const prev = await env.DB.prepare("SELECT at, v FROM kv WHERE k = 'usnap:hash'").first();
     if (prev && prev.v === hash) { await log(env, "usersnap", true, `unchanged | ${text.length.toLocaleString("en-US")} bytes`); return "unchanged"; }
     let col = null, bad = false, fed = 0;
-    const list = [];
+    const list = [], jobs = {};
     csvEach(text, f => {
       if (!col) { col = {}; f.forEach((h, i) => { col[h.trim()] = i; }); if (["id", "level", "signed_up", "company"].some(c => col[c] === undefined)) bad = true; return; }
       if (bad) return;
       const g = c => (col[c] === undefined ? null : f[col[c]]);
       const id = num(g("id")); if (!id) return;
       const fv = g("fed"); if (fv && fv !== "0" && fv.toLowerCase() !== "false") { fed++; return; }
-      list.push([id, String(g("name") || ""), num(g("level")), num(g("signed_up")), num(g("company")) || 0, num(g("faction")) || 0, num(g("awards")), num(g("donator")), num(g("spouse")) || 0]);
+      const job = String(g("job") || "").trim().slice(0, 40), tpv = g("time_played");
+      if (job) jobs[job] = (jobs[job] || 0) + 1;
+      list.push([id, String(g("name") || ""), num(g("level")), num(g("signed_up")), num(g("company")) || 0, num(g("faction")) || 0, num(g("awards")), num(g("donator")), num(g("spouse")) || 0,
+        job, tpv === null || tpv === "" ? null : num(tpv)]);
     });
+    const hasTp = !!col && col.time_played !== undefined;
     text = null;
     if (bad || !col) { await log(env, "usersnap", false, "fail: the CSV is missing columns"); return "fail: columns"; }
     if (!list.length) { await log(env, "usersnap", false, "fail: the CSV had no players"); return "fail: empty"; }
     const day = utcDay(), now = Date.now();
-    const ins = `INSERT INTO recruit_pool (id, name, level, signed_up, company, faction, awards, donator, spouse, day)
+    // Dec 28 2026: + job, tp (time_played) and the active-day bits (see RECRUIT_ACT_DAYS): shift by the days since the
+    // player's last file, then set today's bit if time played went up since then
+    const ins = `INSERT INTO recruit_pool (id, name, level, signed_up, company, faction, awards, donator, spouse, job, tp, act_mask, act_day, day)
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]'), json_extract(value, '$[3]'),
-        json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'), ?
-      FROM json_each(?) WHERE true
+        json_extract(value, '$[4]'), json_extract(value, '$[5]'), json_extract(value, '$[6]'), json_extract(value, '$[7]'), json_extract(value, '$[8]'),
+        json_extract(value, '$[9]'), json_extract(value, '$[10]'), 0, ?1, ?1
+      FROM json_each(?2) WHERE true
       ON CONFLICT(id) DO UPDATE SET name = excluded.name, level = excluded.level, signed_up = excluded.signed_up, company = excluded.company,
-        faction = excluded.faction, awards = excluded.awards, donator = excluded.donator, spouse = excluded.spouse, day = excluded.day,
+        faction = excluded.faction, awards = excluded.awards, donator = excluded.donator, spouse = excluded.spouse, day = excluded.day, job = excluded.job,
+        tp = COALESCE(excluded.tp, recruit_pool.tp), act_day = excluded.day,
+        act_mask = (((COALESCE(recruit_pool.act_mask, 0) << MIN(${RECRUIT_ACT_DAYS}, MAX(0, CAST(ROUND(julianday(excluded.day) - julianday(COALESCE(recruit_pool.act_day, excluded.day))) AS INTEGER)))) & ${(1 << RECRUIT_ACT_DAYS) - 1})
+          | (CASE WHEN recruit_pool.tp IS NOT NULL AND excluded.tp > recruit_pool.tp THEN 1 ELSE 0 END)),
         left_day = CASE WHEN COALESCE(recruit_pool.company, 0) <> 0 AND COALESCE(excluded.company, 0) <> COALESCE(recruit_pool.company, 0) THEN excluded.day ELSE recruit_pool.left_day END,
         left_company = CASE WHEN COALESCE(recruit_pool.company, 0) <> 0 AND COALESCE(excluded.company, 0) <> COALESCE(recruit_pool.company, 0) THEN recruit_pool.company ELSE recruit_pool.left_company END`;
     let st = [];
@@ -1812,10 +1835,12 @@ async function pullUserSnapshot(env) {
       if (st.length >= USNAP_BATCH) { await env.DB.batch(st); st = []; }
     }
     st.push(env.DB.prepare("DELETE FROM recruit_pool WHERE day < ?").bind(utcDay(now - RECRUIT_KEEP_DAYS * 864e5)));
+    if (hasTp) st.push(env.DB.prepare("INSERT OR IGNORE INTO kv (k, at, v) VALUES ('usnap:actbase', ?, ?)").bind(now, day));   // first file with time played
     st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
     st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:day', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, day));
     await env.DB.batch(st);
-    await log(env, "usersnap", true, `saved ${list.length.toLocaleString("en-US")} players (${fed.toLocaleString("en-US")} in federal jail left out)`);
+    const topJobs = Object.entries(jobs).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => k + " " + n.toLocaleString("en-US")).join(", ");
+    await log(env, "usersnap", true, `saved ${list.length.toLocaleString("en-US")} players (${fed.toLocaleString("en-US")} in federal jail left out)${hasTp ? "" : " | no time_played column"} | jobs: ${topJobs || "none"}`);
     return "saved";
   }
   await log(env, "usersnap", false, "fail: " + lastErr);
@@ -2719,8 +2744,11 @@ async function doApi(env, ctx, req) {
     if (b.faction === true) where.push("COALESCE(p.faction, 0) <> 0");
     if (b.married === true) where.push("COALESCE(p.spouse, 0) <> 0");
     if (b.left === true && latest) { where.push("p.left_day >= ?"); args.push(utcDay(Date.parse(latest + "T12:00:00Z") - RECRUIT_LEFT_DAYS * 864e5)); }
-    const emp = b.emp === "employed" || b.emp === "all" ? b.emp : "unemployed";   // the page's default: Unemployed
-    if (emp === "unemployed") where.push("COALESCE(p.company, 0) = 0"); else if (emp === "employed") where.push("COALESCE(p.company, 0) <> 0");
+    const emp = b.emp === "employed" || b.emp === "all" || b.emp === "city" ? b.emp : "unemployed";   // the page's default: Unemployed
+    // Dec 28 2026: Unemployed = no company and no city job; City job = no company, one of Torn's city jobs
+    if (emp === "unemployed") where.push("COALESCE(p.company, 0) = 0 AND NOT " + CITY_SQL);
+    else if (emp === "city") where.push("COALESCE(p.company, 0) = 0 AND " + CITY_SQL);
+    else if (emp === "employed") where.push("COALESCE(p.company, 0) <> 0");
     const ctd = b.contacted === "all" || b.contacted === "only" ? b.contacted : "hide";   // the page's default: Hide contacted
     if (ctd === "hide") where.push("c.player_id IS NULL"); else if (ctd === "only") where.push("c.player_id IS NOT NULL");
     const sortCol = {level: "p.level", age: "p.signed_up", awards: "p.awards"}[b.sort] || "p.level";
@@ -2730,6 +2758,7 @@ async function doApi(env, ctx, req) {
     const from = `FROM recruit_pool p LEFT JOIN recruit_contact c ON c.company_id = ? AND c.player_id = p.id WHERE ${where.join(" AND ")}`;
     const tot = await env.DB.prepare(`SELECT COUNT(*) n ${from}`).bind(u.company_id || -1, ...args).first();
     const rows = (await env.DB.prepare(`SELECT p.id, p.name, p.level, p.signed_up, p.company, p.faction, p.awards, p.donator, p.spouse, p.left_day, p.left_company, c.at contacted_at,
+        p.job, p.act_mask, p.act_day, ${CITY_SQL} city_job,
         (SELECT f.name FROM field_day f WHERE f.company_id = p.left_company ORDER BY f.day DESC LIMIT 1) left_company_name,
         (SELECT f.name FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_name,
         (SELECT f.type FROM field_day f WHERE f.company_id = p.company ORDER BY f.day DESC LIMIT 1) company_type,
@@ -2746,7 +2775,19 @@ async function doApi(env, ctx, req) {
     // "left recently" for each row: within RECRUIT_LEFT_DAYS of the newest file
     const leftFrom = latest ? utcDay(Date.parse(latest + "T12:00:00Z") - RECRUIT_LEFT_DAYS * 864e5) : "9999";
     rows.forEach(r => { r.left_recent = !!(r.left_day && r.left_day >= leftFrom); });
+    // Dec 28 2026 active days: of = days tracked since the first file with time played (up to RECRUIT_ACT_DAYS); each
+    // player's bits are lined up with the newest file (a player missing from the newest files shifts by the gap)
+    const ab = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:actbase'").first();
+    const dd = (a, z) => Math.round((Date.parse(z + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
+    const actOf = ab && ab.v && latest ? Math.max(0, Math.min(RECRUIT_ACT_DAYS, dd(ab.v, latest))) : 0;
+    rows.forEach(r => {
+      const sh = r.act_day && latest ? Math.max(0, dd(r.act_day, latest)) : RECRUIT_ACT_DAYS;
+      let m = sh >= RECRUIT_ACT_DAYS ? 0 : ((Number(r.act_mask) || 0) << sh) & ((1 << actOf) - 1), c = 0;
+      while (m) { c += m & 1; m >>= 1; }
+      r.active = actOf ? c : null; r.city_job = !!r.city_job; delete r.act_mask; delete r.act_day;
+    });
     return json({ok: true, day: meta ? meta.v : null, saved_at: meta ? meta.at : null, pool: pool ? pool.n : 0, contacted: cc ? cc.n : 0, left_days: RECRUIT_LEFT_DAYS,
+      act_of: actOf, act_max: RECRUIT_ACT_DAYS, act_base: ab ? ab.v : null,
       total: tot ? tot.n : 0, offset: off, rows: rows.map(r => Object.assign(r, {age: r.signed_up ? Math.max(0, Math.floor((nowS - r.signed_up) / 86400)) : null}))});
   }
   // Dec 27 2026 (user: "Pull the API request without waiting for the scheduled check." then "add the manual button
@@ -2762,6 +2803,24 @@ async function doApi(env, ctx, req) {
     const pool = await env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(meta ? meta.v : "").first();
     const okr = result === "saved" || result === "unchanged";
     return json({ok: okr, result, day: meta ? meta.v : null, pool: pool ? pool.n : 0, error: okr ? undefined : "Couldn't pull the player list (" + result + "). The Collection tab's log has the details."});
+  }
+  // Dec 28 2026 "Check now" (user picked it from the Recruitment suggestions): one player's last action and status,
+  // read live from Torn with the director's stored key - 1 call per click, at most one every 3 seconds per director.
+  if (op === "recruit_check") {
+    const no = directorOnly(); if (no) return no;
+    const id = Math.round(Number(b.id)); if (!(id > 0)) return fail("no player");
+    const last = await env.DB.prepare("SELECT at FROM kv WHERE k = ?").bind("rchk:" + u.pid).first();
+    if (last && Date.now() - last.at < 3000) return fail("One check every few seconds - try again in a moment.", 429);
+    await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, '') ON CONFLICT(k) DO UPDATE SET at = excluded.at").bind("rchk:" + u.pid, Date.now()).run();
+    if (u.key_state !== "ok" || !u.key_sealed) return keyGone();
+    let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return keyGone(); }
+    let d;
+    // [Torn API call - TornCompanyDirector] v2 user/<id>/profile - a recruit's last action and status (Check now)
+    try { d = await torn(`https://api.torn.com/v2/user/${id}/profile?key=${encodeURIComponent(key)}`); }
+    catch (e) { if (KEY_DEAD.has(e.code)) { await keyFailed(env, u, e); return keyGone(); } return fail("Torn didn't answer: " + (e.message || "error"), 502); }
+    const pr = (d && d.profile) || {}, la = pr.last_action || {}, stt = pr.status || {};
+    return json({ok: true, id, at: Date.now(), last_action: {status: la.status || null, relative: la.relative || null, timestamp: la.timestamp || null},
+      status: {state: stt.state || null, description: stt.description || null, until: stt.until || null}});
   }
   if (op === "recruit_mark") {
     const no = directorOnly(); if (no) return no;
@@ -3357,7 +3416,7 @@ const fb=el("div","card"),r1=el("div","rcf");
 const seg=(k,opts)=>{const s=el("div","seg");opts.forEach(o=>{const b=el("button",RCF[k]===o[0]?"on":"",o[1]);b.type="button";b.onclick=()=>rcSet(k,o[0]);s.append(b)});return s};
 const nin=(k,ph,lab)=>{const i=el("input");i.type="number";i.inputMode="numeric";i.min="0";i.placeholder=ph;i.value=RCF[k];i.setAttribute("aria-label",lab);i.onchange=()=>rcSet(k,i.value.trim());return i};
 const grp=(t,...xs)=>{const g=el("div","rcg");g.append(el("div","k",t));const row=el("div","rcr");xs.forEach((x,ix)=>{if(ix)row.append(el("span","dim","to"));row.append(x)});g.append(row);return g};
-r1.append(grp("Employment",seg("emp",[["unemployed","Unemployed"],["employed","Employed"],["all","Both"]])),grp("Level",nin("lvMin","1","Lowest level"),nin("lvMax","100","Highest level")),
+r1.append(grp("Employment",seg("emp",[["unemployed","Unemployed"],["city","City job"],["employed","Employed"],["all","All"]])),grp("Level",nin("lvMin","1","Lowest level"),nin("lvMax","100","Highest level")),
 grp("Account age (days)",nin("ageMin","0","Youngest account in days"),nin("ageMax","any","Oldest account in days")),grp("Contacted",seg("contacted",[["hide","Hide"],["all","Show"],["only","Only"]])));
 /* Dec 27 2026 checkboxes (user: "Checkboxes - Donator, Faction, Married." + "Recently Left a Company") - ticked = only those players */
 const cbx=(k,l)=>{const lb=el("label","rcc"),i=el("input");i.type="checkbox";i.checked=!!RCF[k];i.onchange=()=>rcSet(k,i.checked);lb.append(i,document.createTextNode(" "+l));return lb};
@@ -3370,25 +3429,34 @@ if(!RC.ok){app.append(el("p","bad",RC.error||"Couldn't load the player list."));
 const pullBtn=()=>{const pb=el("button","b2","Pull player list now");pb.type="button";pb.onclick=async()=>{pb.disabled=true;pb.textContent="Pulling… (about a minute)";
 const r=await api("recruit_pull");say(r.ok?(r.result==="saved"?"Player list saved: "+fmt(r.pool)+" players.":"Torn's list hasn't changed since the last pull ("+fmt(r.pool)+" players)."):(r.error||"Couldn't pull the player list."),!!r.ok);RC=null;loadRecruits();draw()};return pb};
 if(!RC.pool){app.append(el("p","dim","No player list yet. The Hub reads Torn's daily list of active players once a day; it shows here after the first read."),pullBtn());return}
-const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"));const sb=pullBtn();sb.className="b5 sm";sb.style.marginLeft="auto";st.append(sb);app.append(st);
+const st=el("div","strip");st.append(el("span","tag am",fmt(RC.total)+(RC.total===1?" player":" players")),el("span","dim","of "+fmt(RC.pool)+" active players in Torn's list of "+(RC.day?md(RC.day):"—")+" · "+fmt(RC.contacted)+" contacted · players in federal jail and your own staff are left out"+(RC.act_of?" · active days counted over the last "+RC.act_of+(RC.act_of===1?" day":" days")+(RC.act_of<RC.act_max?" (builds to "+RC.act_max+")":""):" · active days start counting with the next daily list")));const sb=pullBtn();sb.className="b5 sm";sb.style.marginLeft="auto";st.append(sb);app.append(st);
 /* table: click Level / Account age / Awards to sort */
 const w=el("div","tw rct");w.style.marginTop="10px";const t=el("table"),hr=el("tr"),narrow=window.matchMedia("(max-width:600px)").matches;
 const sortTh=(k,l,cls)=>{const th=el("th",cls,l+(RCF.sort===k?(RCF.dir==="desc"?" ▼":" ▲"):""));th.style.cursor="pointer";if(RCF.sort===k)th.style.color="#f0c060";th.onclick=()=>{if(RCF.sort===k)RCF.dir=RCF.dir==="desc"?"asc":"desc";else{RCF.sort=k;RCF.dir="desc"}rcSet("offset",0)};return th};
 hr.append(el("th","l","Player"),sortTh("level","Level",""),sortTh("age","Account age",""),el("th","l hide-s","Employment"),el("th","l hide-s","Faction"),sortTh("awards","Awards","hide-s"),el("th","","Contact"));t.append(hr);
 if(!RC.rows.length){const tr=el("tr"),td=el("td","dim","No players match these filters.");td.colSpan=7;tr.append(td);t.append(tr)}
 RC.rows.forEach(p=>{const tr=el("tr"),c0=el("td","l"),a=el("a","rl",p.name||("#"+p.id));a.href="https://www.torn.com/profiles.php?XID="+p.id;a.target="_blank";a.rel="noopener";c0.append(a,el("span","dim"," ["+p.id+"]"));
-const emp=p.company?(p.company_name||"Company "+p.company)+(p.company_type_name?" · "+p.company_type_name:"")+(p.company_rating!=null?" · "+p.company_rating+"★":""):"Unemployed";
+const emp=p.company?(p.company_name||"Company "+p.company)+(p.company_type_name?" · "+p.company_type_name:"")+(p.company_rating!=null?" · "+p.company_rating+"★":""):p.city_job?"City job · "+p.job:"Unemployed";
+/* Dec 28 2026: active days (time played went up that day) - "Active 3/14 days" */
+if(RC.act_of&&p.active!=null){const av=el("span","sub","Active "+p.active+"/"+RC.act_of+" days");if(p.active===0)av.style.color="#8a8a94";c0.append(av)}
+/* Dec 28 2026 Check now result: last action + status, read from Torn when clicked */
+if(p.chk){const k=p.chk,la=k.last_action||{},s2=k.status||{},cs=el("span","sub"),dot=el("span","",la.status==="Online"?"● ":la.status==="Idle"?"● ":"○ ");dot.style.color=la.status==="Online"?"#4ade80":la.status==="Idle"?"#f0c060":"#8a8a94";
+cs.append(dot,document.createTextNode((la.status==="Online"?"Online now":"Last action "+(la.relative||"unknown"))+(s2.state&&s2.state!=="Okay"?" · "+(s2.description||s2.state):"")));c0.append(cs)}
+/* Dec 28 2026 Check now (op recruit_check - 1 Torn call per click on your stored key), under the player's name */
+const chk=el("button","b5 sm",p.chk?"Recheck":"Check now");chk.type="button";chk.title="Read this player's last action and status from Torn (1 API call)";chk.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-top:4px;display:block;white-space:nowrap;font-size:13px";
+chk.onclick=async()=>{chk.disabled=true;chk.textContent="Checking…";const r=await api("recruit_check",{id:p.id});if(r.ok)p.chk=r;else say(r.error||"Couldn't check this player.",false);draw()};
 c0.append(el("span","sub show-s",emp+(p.faction?" · in a faction":"")));
 const ce=el("td","l hide-s");
 /* recently left (Dec 27 2026): "Left <company> · <date>" under the employment */
 const lt=p.left_recent?"Left "+(p.left_company_name||"company "+p.left_company)+" · "+md(p.left_day):"";
-if(lt)c0.append(el("span","sub show-s",lt));
+if(lt)c0.append(el("span","sub show-s",lt));c0.append(chk);
 if(p.company){const ca=el("a","rl2",p.company_name||"Company "+p.company);ca.href="https://www.torn.com/joblist.php#/p=corpinfo&ID="+p.company;ca.target="_blank";ca.rel="noopener";ce.append(ca);
-const sub=[p.company_type_name,p.company_rating!=null?p.company_rating+"★":null].filter(Boolean).join(" · ");if(sub)ce.append(el("span","sub",sub))}else ce.append(el("span","ok","Unemployed"));if(lt){const ls=el("span","sub",lt);ls.style.color="#f0c060";ce.append(ls)}
+const sub=[p.company_type_name,p.company_rating!=null?p.company_rating+"★":null].filter(Boolean).join(" · ");if(sub)ce.append(el("span","sub",sub))}else if(p.city_job){ce.append(el("span","","City job"),el("span","sub",p.job))}else ce.append(el("span","ok","Unemployed"));if(lt){const ls=el("span","sub",lt);ls.style.color="#f0c060";ce.append(ls)}
 /* Dec 28 2026: the faction's name from Torn's daily faction snapshot (id in the tooltip); a faction newer than that file shows its id */
 const fe=el("td","l hide-s");if(p.faction){const fa=el("a","rl2",p.faction_name||"Faction "+p.faction);fa.title="Faction ID "+p.faction;fa.href="https://www.torn.com/factions.php?step=profile&ID="+p.faction;fa.target="_blank";fa.rel="noopener";fe.append(fa)}else fe.append(el("span","dim","—"));
 const ag=el("td","",p.age==null?"—":fmt(p.age)+"d");if(p.signed_up&&!narrow)ag.append(el("span","sub","since "+new Date(p.signed_up*1000).toISOString().slice(0,10)));
 const ct=el("td",""),cb=el("div","rcb");ct.append(cb);const msg=el("a","b5 sm","Message");msg.href="https://www.torn.com/messages.php#/p=compose&XID="+p.id;msg.target="_blank";msg.rel="noopener";
+
 if(p.contacted_at){const tg=el("span","tag ok","Contacted "+md(new Date(p.contacted_at).toISOString().slice(0,10)));const x=el("button","b5 sm","✕");x.type="button";x.title="Undo";x.setAttribute("aria-label","Unmark "+(p.name||p.id));x.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-left:4px";
 x.onclick=async()=>{x.disabled=true;const r=await api("recruit_mark",{id:p.id,on:false});if(r.ok){p.contacted_at=null;RC.contacted=Math.max(0,RC.contacted-1)}draw()};const tw=el("span");tw.style.whiteSpace="nowrap";tw.append(tg,x);cb.append(msg,tw)}
 else{const mk=el("button","b5 sm","Mark contacted");mk.type="button";mk.onclick=async()=>{mk.disabled=true;const r=await api("recruit_mark",{id:p.id,name:p.name,on:true});if(r.ok){p.contacted_at=Date.now();RC.contacted++}draw()};cb.append(msg,mk)}

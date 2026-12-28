@@ -53,7 +53,7 @@ const vwEmps = [
    effectiveness: {working_stats: 80, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 95}, v: 1000},
   {id: 102, name: "Ysolde", position: {id: 2, name: "Trainer"}, stats: {manual_labor: 900, intelligence: 900, endurance: 900}, wage: 90000,
    effectiveness: {working_stats: 70, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 85}, v: 800}];
-let userSnapCalls = 0, recruitLeft = false, facSnapCalls = 0, listFreeze = null;   // listFreeze: the day number Torn's player / faction files are stuck on
+let userSnapCalls = 0, recruitLeft = false, facSnapCalls = 0, listFreeze = null, echoGrocer = false;   // listFreeze: the day number Torn's player / faction files are stuck on; echoGrocer: Echo takes a city job (Grocer)
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
@@ -65,6 +65,9 @@ globalThis.fetch = async url => {
     /education/.test(u.searchParams.get("selections") || "") ? {education_completed: hrmDone.has(who.pid) ? [2, 11, 23] : [2, 11]} : {}));
   const um = /^\/user\/(\d+)$/.exec(u.pathname);
   if (um) return um[1] === "404" ? J({error: {code: 6, error: "Incorrect ID"}}) : J({player_id: Number(um[1]), name: "P" + um[1], level: 12, age: 300, last_action: {timestamp: 1, status: "Offline"}, job: {job: "None"}, status: {state: "Okay"}, secret: "not passed on"});
+  // Dec 28 2026: Recruitment "Check now" - a player's profile (last action + status)
+  const pm = /^\/v2\/user\/(\d+)\/profile$/.exec(u.pathname);
+  if (pm) return J({profile: {id: Number(pm[1]), name: "P" + pm[1], last_action: {status: "Idle", relative: "5 minutes ago", timestamp: 1}, status: {state: "Hospital", description: "In hospital for 20 mins", until: 2}}});
   if (u.pathname === "/v2/company/applications") return J({applications: [{user: {id: 9, name: "Applicant"}, status: "active"}]});
   if (u.pathname === "/v2/company/news") return J({news: [{id: "n1", text: "Saturday report: We had a total of 73 customers and made a gross income of $78,300,000.", timestamp: 1}]});
   // Dec 22 2026: HR Management (BUS2110) - Torn's course list and each player's completed courses (only the director 974757 has it)
@@ -116,7 +119,7 @@ globalThis.fetch = async url => {
       [5002, '"Beta, ""Jr"""', "Female", ago(30), 5, "Beginner", 0, 77, recruitLeft ? 0 : 2002, "", "", 0, 0, 0, "", 2000 + dn, 10].join(","),
       [5003, "Gamma", "Male", ago(1000), 60, "Champion", 1, 0, 0, "", "", 0, 0, 1, "Multiple accounts", 3000 + dn, 300].join(","),
       [5004, "Delta", "Male", ago(200), 35, "Average", 0, 0, 900, "", "", 0, 0, 0, "", 4000 + dn, 80].join(","),
-      [5005, "Echo", "Female", ago(10), 2, "Beginner", 0, 0, 0, "", "", 0, 1, 0, "", 5000 + dn, 3].join(",")];
+      [5005, "Echo", "Female", ago(10), 2, "Beginner", 0, 0, 0, echoGrocer ? "Grocer" : "", "", 0, 1, 0, "", 5000 + dn, 3].join(",")];
     return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
   }
   // Dec 28 2026: Torn's daily faction snapshot (CSV, Recruitment faction names) - column names assumed (id, name, ...)
@@ -955,13 +958,36 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
     "midnight capture: the 00:30 check finds the new files and saves both");
   await run(at(0, 45)); await run(at(1, 0)); await run(at(3, 0)); await run(at(18, 30)); await run(at(23, 30));
   ok(userSnapCalls === u0 + 3 && facSnapCalls === f0 + 3, "midnight capture: one capture per day - no more checks once the day's file is saved");
+  // Dec 28 2026 ACTIVE DAYS: time played went up on every saved day after the first file (the mock adds to it each day)
+  const base = q("SELECT v FROM kv WHERE k = 'usnap:actbase'")[0].v, dd = (a, z) => Math.round((Date.parse(z + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
+  const savedDays = [...new Set(q("SELECT at FROM run_log WHERE kind = 'usersnap' AND note LIKE 'saved%'").map(r => new Date(r.at).toISOString().slice(0, 10)))];
+  const of = Math.min(14, dd(base, today)), want = savedDays.filter(d => d > base && dd(d, today) < of).length;
+  const ra = await post("/api", {s: f1.session, op: "recruits", emp: "all"}), alpha = ra.rows.find(x => x.id === 5001);
+  ok(ra.act_of === of && ra.act_max === 14 && alpha && alpha.active === want && want >= 2 && !("act_mask" in alpha),
+    "active days: Alpha active " + (alpha && alpha.active) + "/" + ra.act_of + " (a day counts when time played went up; of = days tracked so far, up to 14)");
+  // Dec 28 2026 CITY JOBS: Echo takes a Grocer job in the next file -> out of Unemployed, in City job
+  echoGrocer = true; listFreeze = null;
+  await post("/api", {s: f1.session, op: "recruit_pull"});
+  const cu = await post("/api", {s: f1.session, op: "recruits"}), cc = await post("/api", {s: f1.session, op: "recruits", emp: "city"});
+  ok(!cu.rows.some(x => x.id === 5005) && cc.rows.map(x => x.id).join() === "5005" && cc.rows[0].city_job === true && cc.rows[0].job === "Grocer",
+    "city jobs: a Grocer leaves Unemployed and shows under City job");
+  ok(q("SELECT note FROM run_log WHERE kind = 'usersnap' ORDER BY id DESC LIMIT 1")[0].note.includes("jobs: Grocer 1"), "city jobs: the log lists the job values in the file");
   // next day Torn is late: 15-minute checks until 02:00, then every 30 minutes (02:15 is not a check)
   listFreeze = Math.floor(D / 864e5);
   const E = D + 864e5, at2 = (hh, mm) => E + hh * 3600e3 + mm * 60e3, u1 = userSnapCalls;
   for (const [hh, mm] of [[0, 0], [0, 15], [0, 30], [0, 45], [1, 0], [1, 15], [1, 30], [1, 45], [2, 0], [2, 15], [2, 30]]) await run(at2(hh, mm));
   ok(userSnapCalls === u1 + 10, "midnight capture: a late file is checked every 15 minutes until 02:00, then every 30 minutes (" + (userSnapCalls - u1) + " checks)");
-  listFreeze = null;
+  listFreeze = null; echoGrocer = false;
 }
+
+// ---- Dec 28 2026: CHECK NOW - one player's last action + status from Torn (1 call, director only, 1 per 3 s) ----
+{
+  const k1 = await post("/api", {s: f1.session, op: "recruit_check", id: 5001}), k2 = await post("/api", {s: f1.session, op: "recruit_check", id: 5002});
+  ok(k1.ok && k1.last_action.status === "Idle" && k1.last_action.relative === "5 minutes ago" && k1.status.state === "Hospital" && k1.status.description === "In hospital for 20 mins",
+    "check now: last action and status read from Torn");
+  ok(!k2.ok && k2.status === 429, "check now: a second check within 3 seconds waits");
+}
+ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"'), "page: City job filter, Check now, Active N/14 days");
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
