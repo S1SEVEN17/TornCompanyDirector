@@ -67,6 +67,10 @@ globalThis.fetch = async url => {
   if (um) return um[1] === "404" ? J({error: {code: 6, error: "Incorrect ID"}}) : J({player_id: Number(um[1]), name: "P" + um[1], level: 12, age: 300, last_action: {timestamp: 1, status: "Offline"}, job: {job: "None"}, status: {state: "Okay"}, secret: "not passed on"});
   // Dec 28 2026: Recruitment "Check now" - a player's profile (last action + status)
   const pm = /^\/v2\/user\/(\d+)\/profile$/.exec(u.pathname);
+  // Dec 28 2026: Check now reads profile + personalstats in one call (Torn's "popular" personal stats shape)
+  const pc = /^\/v2\/user\/(\d+)$/.exec(u.pathname);
+  if (pc && /profile/.test(u.searchParams.get("selections") || "")) return J({profile: {id: Number(pc[1]), name: "P" + pc[1], last_action: {status: "Idle", relative: "5 minutes ago", timestamp: 1}, status: {state: "Hospital", description: "In hospital for 20 mins", until: 2}},
+    personalstats: {jobs: {job_points_used: 1230, trains_received: 42}, drugs: {xanax: 1204, total: 1350, overdoses: 3, rehabilitations: {amount: 18, fees: 9e6}}, other: {activity: {time: 9e6, streak: {best: 340, current: 12}}}}});
   if (pm) return J({profile: {id: Number(pm[1]), name: "P" + pm[1], last_action: {status: "Idle", relative: "5 minutes ago", timestamp: 1}, status: {state: "Hospital", description: "In hospital for 20 mins", until: 2}}});
   if (u.pathname === "/v2/company/applications") return J({applications: [{user: {id: 9, name: "Applicant"}, status: "active"}]});
   if (u.pathname === "/v2/company/news") return J({news: [{id: "n1", text: "Saturday report: We had a total of 73 customers and made a gross income of $78,300,000.", timestamp: 1}]});
@@ -982,12 +986,13 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
 
 // ---- Dec 28 2026: CHECK NOW - one player's last action + status from Torn (1 call, director only, 1 per 3 s) ----
 {
-  const k1 = await post("/api", {s: f1.session, op: "recruit_check", id: 5001}), k2 = await post("/api", {s: f1.session, op: "recruit_check", id: 5002});
-  ok(k1.ok && k1.last_action.status === "Idle" && k1.last_action.relative === "5 minutes ago" && k1.status.state === "Hospital" && k1.status.description === "In hospital for 20 mins",
-    "check now: last action and status read from Torn");
+  const cc0 = calls.length; const k1 = await post("/api", {s: f1.session, op: "recruit_check", id: 5001}); const oneCall = calls.length - cc0; const k2 = await post("/api", {s: f1.session, op: "recruit_check", id: 5002});
+  ok(k1.ok && k1.last_action.status === "Idle" && k1.last_action.relative === "5 minutes ago" && k1.status.state === "Hospital" && k1.status.description === "In hospital for 20 mins"
+    && JSON.stringify(k1.stats) === JSON.stringify({trains: 42, job_points: 1230, streak: 12, best_streak: 340, xanax: 1204, drugs: 1350, rehabs: 18}) && oneCall === 1,
+    "check now: last action, status, trains, job points, activity streaks, Xanax, drugs and rehabs - one Torn call");
   ok(!k2.ok && k2.status === 429, "check now: a second check within 3 seconds waits");
 }
-ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"'), "page: City job filter, Check now, Active N/14 days");
+ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{"), "page: City job filter, Check now, Active N/14 days");
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);

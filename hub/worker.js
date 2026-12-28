@@ -2814,13 +2814,29 @@ async function doApi(env, ctx, req) {
     await env.DB.prepare("INSERT INTO kv (k, at, v) VALUES (?, ?, '') ON CONFLICT(k) DO UPDATE SET at = excluded.at").bind("rchk:" + u.pid, Date.now()).run();
     if (u.key_state !== "ok" || !u.key_sealed) return keyGone();
     let key; try { key = await openKey(env, u.key_sealed); } catch (e) { return keyGone(); }
+    // Dec 28 2026 - user: "Add Company History, Trains Received and Job Points used. Current/Best Activity streak.
+    // Xanax taken, drugs taken, rehabs." The profile and the player's public personal stats come in ONE call
+    // (selections=profile,personalstats; with no stat/cat Torn answers its "popular" set, which holds jobs, drugs and
+    // activity). If Torn answers without one of the two parts, that part is read on its own (a 2nd call).
     let d;
-    // [Torn API call - TornCompanyDirector] v2 user/<id>/profile - a recruit's last action and status (Check now)
-    try { d = await torn(`https://api.torn.com/v2/user/${id}/profile?key=${encodeURIComponent(key)}`); }
-    catch (e) { if (KEY_DEAD.has(e.code)) { await keyFailed(env, u, e); return keyGone(); } return fail("Torn didn't answer: " + (e.message || "error"), 502); }
-    const pr = (d && d.profile) || {}, la = pr.last_action || {}, stt = pr.status || {};
+    try {
+      // [Torn API call - TornCompanyDirector] v2 user/<id> profile + personalstats - a recruit's last action, status, trains, activity, drugs (Check now)
+      d = await torn(`https://api.torn.com/v2/user/${id}?selections=profile,personalstats&key=${encodeURIComponent(key)}`);
+      // [Torn API call - TornCompanyDirector] v2 user/<id>/profile - only if the combined call came back without it
+      if (!d || !d.profile) d = Object.assign({}, d, await torn(`https://api.torn.com/v2/user/${id}/profile?key=${encodeURIComponent(key)}`));
+      // [Torn API call - TornCompanyDirector] v2 user/<id>/personalstats - only if the combined call came back without it
+      if (!d.personalstats) d = Object.assign({}, d, await torn(`https://api.torn.com/v2/user/${id}/personalstats?key=${encodeURIComponent(key)}`).catch(() => ({})));
+    } catch (e) { if (KEY_DEAD.has(e.code)) { await keyFailed(env, u, e); return keyGone(); } return fail("Torn didn't answer: " + (e.message || "error"), 502); }
+    const pr = (d && d.profile) || {}, la = pr.last_action || {}, stt = pr.status || {}, ps = d.personalstats;
+    // personal stats: the nested "popular" shape (jobs / drugs / other.activity), or a list of {name, value}
+    const flat = {}; if (Array.isArray(ps)) ps.forEach(x => { if (x && x.name) flat[x.name] = x.value; });
+    const pick = (path, name) => { if (Array.isArray(ps)) return flat[name] ?? null; let o = ps; for (const k of path) { if (o == null) return null; o = o[k]; } return typeof o === "number" ? o : null; };
+    const rehab = pick(["drugs", "rehabilitations", "amount"], "rehabs") ?? pick(["drugs", "rehabilitations"], "rehabs");
+    const stats = ps ? {trains: pick(["jobs", "trains_received"], "trainsreceived"), job_points: pick(["jobs", "job_points_used"], "jobpointsused"),
+      streak: pick(["other", "activity", "streak", "current"], "activestreak"), best_streak: pick(["other", "activity", "streak", "best"], "bestactivestreak"),
+      xanax: pick(["drugs", "xanax"], "xantaken"), drugs: pick(["drugs", "total"], "drugsused"), rehabs: rehab} : null;
     return json({ok: true, id, at: Date.now(), last_action: {status: la.status || null, relative: la.relative || null, timestamp: la.timestamp || null},
-      status: {state: stt.state || null, description: stt.description || null, until: stt.until || null}});
+      status: {state: stt.state || null, description: stt.description || null, until: stt.until || null}, stats});
   }
   if (op === "recruit_mark") {
     const no = directorOnly(); if (no) return no;
@@ -3118,7 +3134,12 @@ button.cd.on{background:#f0a020;color:#141418;border-color:#f0a020}button.cd:hov
 .rcr input[type=number]{width:84px;height:38px;max-width:none;padding:4px 8px;margin:0}
 .rcw{flex-wrap:wrap;gap:8px 18px}.rcc{display:inline-flex;align-items:center;gap:6px;font-size:14px;color:#e8e8ea;cursor:pointer;margin:0}.rcc input{width:18px;height:18px;margin:0;accent-color:#f0c060;max-width:none}
 .rct a.rl{color:#f0c060;text-decoration:none;font-weight:700}.rct a.rl:hover{text-decoration:underline}.rct a.rl2{color:#e8e8ea;text-decoration:none}.rct a.rl2:hover{color:#f0c060}
-.rcb{display:flex;flex-direction:column;align-items:flex-end;gap:5px}.rcb .b5.sm{min-height:30px;padding:0 10px;font-size:12px;width:auto;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;text-decoration:none;box-sizing:border-box}
+.rcb{display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.rck{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin-top:7px;padding:8px 10px;border:1px solid #2c2c36;border-radius:9px;background:#14141a;max-width:520px;white-space:normal}
+.rck .rk{color:#8a8a94;font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;padding-top:2px}
+.rck .rv{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px}.rck .ri{white-space:nowrap}.rck .rl3{color:#a6a6b0}.rck b{color:#ededf0;font-weight:600;font-variant-numeric:tabular-nums}
+tr.rckp td{border-bottom:0!important}tr.rckr td{padding-top:0!important}tr.rckr .rck{margin-top:0}
+@media (max-width:600px){.rck{gap:4px 10px;padding:7px 9px;max-width:none}.rck .rk{font-size:10px;padding-top:3px}.rck .rv{font-size:12px;gap:1px 12px}}.rcb .b5.sm{min-height:30px;padding:0 10px;font-size:12px;width:auto;white-space:nowrap;display:inline-flex;align-items:center;justify-content:center;border-radius:8px;text-decoration:none;box-sizing:border-box}
 .warn.am{background:#2a2414;border-color:#f0a020}.warn.am b{color:#f0c060}
 .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#a6a6b0;margin-top:6px}.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
 .narrowcol{max-width:600px}
@@ -3441,7 +3462,14 @@ const emp=p.company?(p.company_name||"Company "+p.company)+(p.company_type_name?
 if(RC.act_of&&p.active!=null){const av=el("span","sub","Active "+p.active+"/"+RC.act_of+" days");if(p.active===0)av.style.color="#8a8a94";c0.append(av)}
 /* Dec 28 2026 Check now result: last action + status, read from Torn when clicked */
 if(p.chk){const k=p.chk,la=k.last_action||{},s2=k.status||{},cs=el("span","sub"),dot=el("span","",la.status==="Online"?"● ":la.status==="Idle"?"● ":"○ ");dot.style.color=la.status==="Online"?"#4ade80":la.status==="Idle"?"#f0c060":"#8a8a94";
-cs.append(dot,document.createTextNode((la.status==="Online"?"Online now":"Last action "+(la.relative||"unknown"))+(s2.state&&s2.state!=="Okay"?" · "+(s2.description||s2.state):"")));c0.append(cs)}
+cs.append(dot,document.createTextNode((la.status==="Online"?"Online now":"Last action "+(la.relative||"unknown"))+(s2.state&&s2.state!=="Okay"?" · "+(s2.description||s2.state):"")));c0.append(cs);
+/* Dec 28 2026: Company history, Activity and Drugs from the player's public personal stats (same check) */
+const S=k.stats;if(S){const box=el("div","rck"),nv=v=>v==null?"—":fmt(v),dy=v=>v==null?"—":fmt(v)+(v===1?" day":" days");
+const row=(lab,items)=>{box.append(el("div","rk",lab));const vv=el("div","rv");items.forEach(([l,v])=>{const it=el("span","ri");it.append(el("span","rl3",l+" "),el("b","",v));vv.append(it)});box.append(vv)};
+row("Company history",[["Trains received",nv(S.trains)],["Job points used",nv(S.job_points)]]);
+row("Activity streak",[["Current",dy(S.streak)],["Best",dy(S.best_streak)]]);
+row("Drugs",[["Xanax taken",nv(S.xanax)],["Drugs taken",nv(S.drugs)],["Rehabs",nv(S.rehabs)]]);
+p._box=box}}
 /* Dec 28 2026 Check now (op recruit_check - 1 Torn call per click on your stored key), under the player's name */
 const chk=el("button","b5 sm",p.chk?"Recheck":"Check now");chk.type="button";chk.title="Read this player's last action and status from Torn (1 API call)";chk.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-top:4px;display:block;white-space:nowrap;font-size:13px";
 chk.onclick=async()=>{chk.disabled=true;chk.textContent="Checking…";const r=await api("recruit_check",{id:p.id});if(r.ok)p.chk=r;else say(r.error||"Couldn't check this player.",false);draw()};
@@ -3460,7 +3488,9 @@ const ct=el("td",""),cb=el("div","rcb");ct.append(cb);const msg=el("a","b5 sm","
 if(p.contacted_at){const tg=el("span","tag ok","Contacted "+md(new Date(p.contacted_at).toISOString().slice(0,10)));const x=el("button","b5 sm","✕");x.type="button";x.title="Undo";x.setAttribute("aria-label","Unmark "+(p.name||p.id));x.style.cssText="min-height:26px;width:auto;padding:0 8px;margin-left:4px";
 x.onclick=async()=>{x.disabled=true;const r=await api("recruit_mark",{id:p.id,on:false});if(r.ok){p.contacted_at=null;RC.contacted=Math.max(0,RC.contacted-1)}draw()};const tw=el("span");tw.style.whiteSpace="nowrap";tw.append(tg,x);cb.append(msg,tw)}
 else{const mk=el("button","b5 sm","Mark contacted");mk.type="button";mk.onclick=async()=>{mk.disabled=true;const r=await api("recruit_mark",{id:p.id,name:p.name,on:true});if(r.ok){p.contacted_at=Date.now();RC.contacted++}draw()};cb.append(msg,mk)}
-tr.append(c0,el("td","",String(p.level==null?"—":p.level)),ag,ce,fe,el("td","hide-s",p.awards==null?"—":fmt(p.awards)),ct);t.append(tr)});
+tr.append(c0,el("td","",String(p.level==null?"—":p.level)),ag,ce,fe,el("td","hide-s",p.awards==null?"—":fmt(p.awards)),ct);t.append(tr);
+/* the checked stats get their own full-width row under the player, so the table keeps its columns on a phone */
+if(p._box){const dr=el("tr","rckr"),dt=el("td","l");dt.colSpan=7;dt.append(p._box);dr.append(dt);t.append(dr);tr.classList.add("rckp")}});
 w.append(t);app.append(w);
 /* pages of 50 */
 if(RC.total>50){const pg=el("div","strip");const pv=el("button","b2","‹ Previous");pv.type="button";pv.disabled=RC.offset<=0;pv.onclick=()=>rcSet("offset",Math.max(0,RC.offset-50));
