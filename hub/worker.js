@@ -4400,7 +4400,7 @@ async function runSnapshotNow(env, req) {
 // Workers in this account that are bound to it. It answers ONE thing: a page of recruit_pool (the daily Torn
 // user/snapshot this Hub already saves). No Torn call, no write, nothing from users / keys / companies.
 // players(f): f = {noFaction, donator, exceptFaction, levelMin, levelMax, ageMinDays, ageMaxDays, sort: level|age|name,
-//   dir: asc|desc, offset, limit (<= 50), skip: [player ids to leave out, <= 5000]}
+//   dir: asc|desc, offset, limit (<= 50), skip: [player ids to leave out, <= 20000]}
 //   -> {day, pool, total, offset, act_of, act_max, rows: [{id, name, level, signed_up, faction, donator, company, spouse, active}]}
 // Dec 28 2026 (user: "Activity can be updated from snapshot records, if available"): active = the player's active days
 // (time played went up) over the last act_of days - the same count as this Hub's own Recruitment list (op recruits);
@@ -4421,7 +4421,8 @@ export class FactionRecruits extends WorkerEntrypoint {
     if (f.noFaction === true) where.push("COALESCE(faction, 0) = 0");
     const exF = cl(f.exceptFaction, 0, 1e9, 0); if (exF) { where.push("COALESCE(faction, 0) <> ?"); args.push(exF); }
     if (f.donator === true) where.push("COALESCE(donator, 0) <> 0");
-    const skip = Array.isArray(f.skip) ? f.skip.map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 5000) : [];
+    // (Dec 28 2026) up to 20000 - the faction Hub's hidden / don't-contact players must stay hidden as that list grows
+    const skip = Array.isArray(f.skip) ? f.skip.map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 20000) : [];
     if (skip.length) { where.push("id NOT IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(skip)); }
     const col = {level: "level", age: "signed_up", name: "name COLLATE NOCASE"}[f.sort] || "level";
     // account age sorts on signed_up the other way round (older account = smaller timestamp)
