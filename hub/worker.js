@@ -2818,14 +2818,19 @@ async function doApi(env, ctx, req) {
     // Xanax taken, drugs taken, rehabs." The profile and the player's public personal stats come in ONE call
     // (selections=profile,personalstats; with no stat/cat Torn answers its "popular" set, which holds jobs, drugs and
     // activity). If Torn answers without one of the two parts, that part is read on its own (a 2nd call).
+    // Dec 28 2026 fix: the first live check answered "Incorrect category" - personalstats needs a category when it is
+    // asked for with another selection, so the call names cat=popular (the set holding jobs, drugs and activity). If
+    // the combined call is still refused (anything but a dead key), the profile and the stats are read separately.
     let d;
     try {
-      // [Torn API call - TornCompanyDirector] v2 user/<id> profile + personalstats - a recruit's last action, status, trains, activity, drugs (Check now)
-      d = await torn(`https://api.torn.com/v2/user/${id}?selections=profile,personalstats&key=${encodeURIComponent(key)}`);
+      try {
+        // [Torn API call - TornCompanyDirector] v2 user/<id> profile + personalstats (cat=popular) - a recruit's last action, status, trains, activity, drugs (Check now)
+        d = await torn(`https://api.torn.com/v2/user/${id}?selections=profile,personalstats&cat=popular&key=${encodeURIComponent(key)}`);
+      } catch (e) { if (KEY_DEAD.has(e.code)) throw e; d = {}; }
       // [Torn API call - TornCompanyDirector] v2 user/<id>/profile - only if the combined call came back without it
       if (!d || !d.profile) d = Object.assign({}, d, await torn(`https://api.torn.com/v2/user/${id}/profile?key=${encodeURIComponent(key)}`));
-      // [Torn API call - TornCompanyDirector] v2 user/<id>/personalstats - only if the combined call came back without it
-      if (!d.personalstats) d = Object.assign({}, d, await torn(`https://api.torn.com/v2/user/${id}/personalstats?key=${encodeURIComponent(key)}`).catch(() => ({})));
+      // [Torn API call - TornCompanyDirector] v2 user/<id>/personalstats (cat=popular) - only if the combined call came back without it
+      if (!d.personalstats) d = Object.assign({}, d, await torn(`https://api.torn.com/v2/user/${id}/personalstats?cat=popular&key=${encodeURIComponent(key)}`).catch(() => ({})));
     } catch (e) { if (KEY_DEAD.has(e.code)) { await keyFailed(env, u, e); return keyGone(); } return fail("Torn didn't answer: " + (e.message || "error"), 502); }
     const pr = (d && d.profile) || {}, la = pr.last_action || {}, stt = pr.status || {}, ps = d.personalstats;
     // personal stats: the nested "popular" shape (jobs / drugs / other.activity), or a list of {name, value}

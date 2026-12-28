@@ -69,6 +69,7 @@ globalThis.fetch = async url => {
   const pm = /^\/v2\/user\/(\d+)\/profile$/.exec(u.pathname);
   // Dec 28 2026: Check now reads profile + personalstats in one call (Torn's "popular" personal stats shape)
   const pc = /^\/v2\/user\/(\d+)$/.exec(u.pathname);
+  if (pc && /personalstats/.test(u.searchParams.get("selections") || "") && !u.searchParams.get("cat")) return J({error: {code: 3, error: "Incorrect category"}});   // as Torn answered live
   if (pc && /profile/.test(u.searchParams.get("selections") || "")) return J({profile: {id: Number(pc[1]), name: "P" + pc[1], last_action: {status: "Idle", relative: "5 minutes ago", timestamp: 1}, status: {state: "Hospital", description: "In hospital for 20 mins", until: 2}},
     personalstats: {jobs: {job_points_used: 1230, trains_received: 42}, drugs: {xanax: 1204, total: 1350, overdoses: 3, rehabilitations: {amount: 18, fees: 9e6}}, other: {activity: {time: 9e6, streak: {best: 340, current: 12}}}}});
   if (pm) return J({profile: {id: Number(pm[1]), name: "P" + pm[1], last_action: {status: "Idle", relative: "5 minutes ago", timestamp: 1}, status: {state: "Hospital", description: "In hospital for 20 mins", until: 2}}});
