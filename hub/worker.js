@@ -66,6 +66,7 @@
 //   - The script shows ONLY Hub snapshots (no live Torn calls from the device); its "Refresh Hub" button re-reads
 //     the Hub with a cooldown kept in the script.
 // =====================================================================================================
+import {WorkerEntrypoint} from "cloudflare:workers";   // (Dec 28 2026) FactionRecruits - the faction Hub's read-only link
 
 const API_COMMENT = "TornCompanyDirector";
 const SESSION_DAYS = 30;
@@ -4363,6 +4364,50 @@ async function runSnapshotNow(env, req) {
   const result = await pullSnapshot(env);
   const last = await env.DB.prepare("SELECT note FROM run_log WHERE kind = 'snapshot' ORDER BY id DESC LIMIT 1").first();
   return json({ok: !String(result).startsWith("fail"), result, log: last ? last.note : null});
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 🗂 FACTION RECRUITS - read-only link for the Heart Breakers faction Hub (Dec 28 2026). User: "Can I use the same
+// user/snapshot data from the Company Console Script HUB as the recruitment tool database? I don't want to re-pull
+// this data if I can use the already-saved data. This only needs to be available on the HUB." Chose the private link
+// between the two Hubs; filters: no faction, level range, account age range, donator ("we can add more later"); no
+// extra snapshot columns kept.
+// The faction Hub's Worker (hb-gate, same Cloudflare account) reaches this class through a service binding with
+// entrypoint = "FactionRecruits". A named entrypoint has no URL of its own - nothing on the internet can call it, only
+// Workers in this account that are bound to it. It answers ONE thing: a page of recruit_pool (the daily Torn
+// user/snapshot this Hub already saves). No Torn call, no write, nothing from users / keys / companies.
+// players(f): f = {noFaction, donator, exceptFaction, levelMin, levelMax, ageMinDays, ageMaxDays, sort: level|age|name,
+//   dir: asc|desc, offset, limit (<= 50), skip: [player ids to leave out, <= 5000]}
+//   -> {day, pool, total, offset, rows: [{id, name, level, signed_up, faction, donator, company, spouse}]}
+// ---------------------------------------------------------------------------------------------------------------
+export class FactionRecruits extends WorkerEntrypoint {
+  async players(f) {
+    f = f && typeof f === "object" ? f : {};
+    const env = this.env;
+    const meta = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:day'").first(), latest = meta ? meta.v : "";
+    if (!latest) return {day: null, pool: 0, total: 0, offset: 0, rows: []};
+    const cl = (v, lo, hi, d) => { const n = Math.round(Number(v)); return v === "" || v === null || v === undefined || isNaN(n) ? d : Math.max(lo, Math.min(hi, n)); };
+    const lvMin = cl(f.levelMin, 1, 100, 1), lvMax = cl(f.levelMax, 1, 100, 100);
+    const ageMin = cl(f.ageMinDays, 0, 100000, 0), ageMax = cl(f.ageMaxDays, 0, 100000, 100000);
+    const nowS = Math.floor(Date.now() / 1000);
+    const where = ["day = ?", "level BETWEEN ? AND ?", "signed_up BETWEEN ? AND ?"];
+    const args = [latest, Math.min(lvMin, lvMax), Math.max(lvMin, lvMax), nowS - Math.max(ageMin, ageMax) * 86400 - 86399, nowS - Math.min(ageMin, ageMax) * 86400];
+    if (f.noFaction === true) where.push("COALESCE(faction, 0) = 0");
+    const exF = cl(f.exceptFaction, 0, 1e9, 0); if (exF) { where.push("COALESCE(faction, 0) <> ?"); args.push(exF); }
+    if (f.donator === true) where.push("COALESCE(donator, 0) <> 0");
+    const skip = Array.isArray(f.skip) ? f.skip.map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 5000) : [];
+    if (skip.length) { where.push("id NOT IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(skip)); }
+    const col = {level: "level", age: "signed_up", name: "name COLLATE NOCASE"}[f.sort] || "level";
+    // account age sorts on signed_up the other way round (older account = smaller timestamp)
+    let dir = f.dir === "asc" ? "ASC" : "DESC"; if (col === "signed_up") dir = dir === "ASC" ? "DESC" : "ASC";
+    const lim = cl(f.limit, 1, 50, 50), off = cl(f.offset, 0, 1e6, 0), w = where.join(" AND ");
+    const [pool, tot, rows] = await Promise.all([
+      env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(latest).first(),
+      env.DB.prepare(`SELECT COUNT(*) n FROM recruit_pool WHERE ${w}`).bind(...args).first(),
+      env.DB.prepare(`SELECT id, name, level, signed_up, faction, donator, company, spouse FROM recruit_pool WHERE ${w}
+        ORDER BY ${col} ${dir}, id LIMIT ? OFFSET ?`).bind(...args, lim, off).all()]);
+    return {day: latest, pool: pool ? pool.n : 0, total: tot ? tot.n : 0, offset: off, rows: (rows && rows.results) || []};
+  }
 }
 
 export default {

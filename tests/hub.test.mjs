@@ -4,8 +4,16 @@ import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { register } from "node:module";
 const here = path.dirname(fileURLToPath(import.meta.url));
-const worker = (await import(path.join(here, "../hub/worker.js"))).default;
+// (Dec 28 2026) worker.js imports WorkerEntrypoint from "cloudflare:workers" (the faction Hub's FactionRecruits link),
+// which only exists on Cloudflare - this resolve hook hands Node a stand-in class with the same constructor (ctx, env).
+register("data:text/javascript," + encodeURIComponent(`export async function resolve(s, c, next) {
+  if (s === "cloudflare:workers") return {shortCircuit: true, url: "data:text/javascript," + encodeURIComponent(
+    "export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }")};
+  return next(s, c); }`));
+const workerMod = await import(path.join(here, "../hub/worker.js"));
+const worker = workerMod.default;
 // A fixed clock: 18:40 TCT today - inside the 18:05-19:00 daily read window, and after 18:30 so the field is read too.
 const T0 = Date.parse(new Date().toISOString().slice(0, 10) + "T18:40:00Z");
 Date.now = () => T0;
@@ -997,6 +1005,22 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
   ok(a1 && a1.chk && a1.chk.stats && a1.chk.stats.trains === 42 && a1.chk.last_action.status === "Idle" && a1.chk.at === k1.at, "check now: the result is kept and comes back with the player list (after a refresh)");
 }
 ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"'), "page: City job filter, Check now, Active N/14 days");
+
+// 7b. FactionRecruits (Dec 28 2026): the faction Hub's read-only link to the saved player list (service binding)
+{
+  const fr = new workerMod.FactionRecruits(ctx, env);
+  const day = (await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:day'").first() || {}).v;
+  const all = await fr.players({});
+  ok(day ? all.day === day && all.pool > 0 && all.total === all.pool && all.rows.length === Math.min(50, all.pool) : all.day === null && all.rows.length === 0,
+    "faction link: newest day's players, 50 a page");
+  ok(all.rows.every(r => Object.keys(r).join() === "id,name,level,signed_up,faction,donator,company,spouse"), "faction link: only the list's own columns");
+  const nf = await fr.players({noFaction: true, donator: true, levelMin: 1, levelMax: 100});
+  ok(nf.rows.every(r => !Number(r.faction) && Number(r.donator)), "faction link: no faction + donator filters");
+  if (all.rows.length) {
+    const sk = await fr.players({skip: [all.rows[0].id]});
+    ok(sk.total === all.total - 1 && !sk.rows.some(r => r.id === all.rows[0].id), "faction link: don't-contact ids left out");
+  }
+}
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
