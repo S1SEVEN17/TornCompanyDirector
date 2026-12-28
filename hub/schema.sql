@@ -226,3 +226,11 @@ CREATE TABLE IF NOT EXISTS faction_name (
   name  TEXT NOT NULL,
   day   TEXT NOT NULL                      -- the UTC day of the file it came from
 );
+-- recruit_check (Dec 28 2026): each company's last Recruitment "Check now" result per player (JSON), kept 14 days
+CREATE TABLE IF NOT EXISTS recruit_check (
+  company_id  INTEGER NOT NULL,
+  player_id   INTEGER NOT NULL,
+  at          INTEGER NOT NULL,            -- ms
+  data        TEXT NOT NULL,
+  PRIMARY KEY (company_id, player_id)
+);

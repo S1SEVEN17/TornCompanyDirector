@@ -1835,6 +1835,7 @@ async function pullUserSnapshot(env) {
       if (st.length >= USNAP_BATCH) { await env.DB.batch(st); st = []; }
     }
     st.push(env.DB.prepare("DELETE FROM recruit_pool WHERE day < ?").bind(utcDay(now - RECRUIT_KEEP_DAYS * 864e5)));
+    st.push(env.DB.prepare("DELETE FROM recruit_check WHERE at < ?").bind(now - RECRUIT_KEEP_DAYS * 864e5));   // Check now results: 14 days
     if (hasTp) st.push(env.DB.prepare("INSERT OR IGNORE INTO kv (k, at, v) VALUES ('usnap:actbase', ?, ?)").bind(now, day));   // first file with time played
     st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:hash', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, hash));
     st.push(env.DB.prepare("INSERT INTO kv (k, at, v) VALUES ('usnap:day', ?, ?) ON CONFLICT(k) DO UPDATE SET at = excluded.at, v = excluded.v").bind(now, day));
@@ -2775,6 +2776,13 @@ async function doApi(env, ctx, req) {
     // "left recently" for each row: within RECRUIT_LEFT_DAYS of the newest file
     const leftFrom = latest ? utcDay(Date.parse(latest + "T12:00:00Z") - RECRUIT_LEFT_DAYS * 864e5) : "9999";
     rows.forEach(r => { r.left_recent = !!(r.left_day && r.left_day >= leftFrom); });
+    // Dec 28 2026: each player's last Check now result (recruit_check), so it is still shown after a refresh
+    if (rows.length) {
+      const ck = (await env.DB.prepare("SELECT player_id, data FROM recruit_check WHERE company_id = ? AND player_id IN (SELECT value FROM json_each(?))")
+        .bind(u.company_id || -1, JSON.stringify(rows.map(r => r.id))).all()).results || [];
+      const byId = {}; ck.forEach(c => { try { byId[c.player_id] = JSON.parse(c.data); } catch (e) { /* skip a bad row */ } });
+      rows.forEach(r => { if (byId[r.id]) r.chk = byId[r.id]; });
+    }
     // Dec 28 2026 active days: of = days tracked since the first file with time played (up to RECRUIT_ACT_DAYS); each
     // player's bits are lined up with the newest file (a player missing from the newest files shifts by the gap)
     const ab = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:actbase'").first();
@@ -2840,8 +2848,14 @@ async function doApi(env, ctx, req) {
     const stats = ps ? {trains: pick(["jobs", "trains_received"], "trainsreceived"), job_points: pick(["jobs", "job_points_used"], "jobpointsused"),
       streak: pick(["other", "activity", "streak", "current"], "activestreak"), best_streak: pick(["other", "activity", "streak", "best"], "bestactivestreak"),
       xanax: pick(["drugs", "xanax"], "xantaken"), drugs: pick(["drugs", "total"], "drugsused"), rehabs: rehab} : null;
-    return json({ok: true, id, at: Date.now(), last_action: {status: la.status || null, relative: la.relative || null, timestamp: la.timestamp || null},
-      status: {state: stt.state || null, description: stt.description || null, until: stt.until || null}, stats});
+    const res = {id, at: Date.now(), last_action: {status: la.status || null, relative: la.relative || null, timestamp: la.timestamp || null},
+      status: {state: stt.state || null, description: stt.description || null, until: stt.until || null}, stats};
+    // Dec 28 2026 - user: "Cache results from API pulls for each member when they are pulled so that they are still
+    // visible after a refresh." Each check is kept per company (recruit_check) and comes back with the player list;
+    // kept RECRUIT_KEEP_DAYS like the list itself (trimmed with each new player list).
+    await env.DB.prepare(`INSERT INTO recruit_check (company_id, player_id, at, data) VALUES (?, ?, ?, ?)
+      ON CONFLICT(company_id, player_id) DO UPDATE SET at = excluded.at, data = excluded.data`).bind(u.company_id || -1, id, res.at, JSON.stringify(res)).run();
+    return json(Object.assign({ok: true}, res));
   }
   if (op === "recruit_mark") {
     const no = directorOnly(); if (no) return no;
@@ -3467,7 +3481,10 @@ const emp=p.company?(p.company_name||"Company "+p.company)+(p.company_type_name?
 if(RC.act_of&&p.active!=null){const av=el("span","sub","Active "+p.active+"/"+RC.act_of+" days");if(p.active===0)av.style.color="#8a8a94";c0.append(av)}
 /* Dec 28 2026 Check now result: last action + status, read from Torn when clicked */
 if(p.chk){const k=p.chk,la=k.last_action||{},s2=k.status||{},cs=el("span","sub"),dot=el("span","",la.status==="Online"?"● ":la.status==="Idle"?"● ":"○ ");dot.style.color=la.status==="Online"?"#4ade80":la.status==="Idle"?"#f0c060":"#8a8a94";
-cs.append(dot,document.createTextNode((la.status==="Online"?"Online now":"Last action "+(la.relative||"unknown"))+(s2.state&&s2.state!=="Okay"?" · "+(s2.description||s2.state):"")));c0.append(cs);
+/* Dec 28 2026: kept checks come back after a refresh - the last action is worked out from its time, and "checked X ago" says how old the reading is */
+const rel=sec=>sec<90?"just now":sec<5400?Math.round(sec/60)+" minutes ago":sec<129600?Math.round(sec/3600)+" hours ago":Math.round(sec/86400)+" days ago";
+const fresh=Date.now()-(k.at||0)<120000,laTxt=fresh&&la.status==="Online"?"Online now":fresh?"Last action "+(la.relative||"unknown"):(la.status==="Online"?"Online":"Last action "+(la.timestamp?rel(Math.max(0,(k.at/1000)-la.timestamp)):la.relative||"unknown"));
+cs.append(dot,document.createTextNode(laTxt+(s2.state&&s2.state!=="Okay"?" · "+(s2.description||s2.state):"")+(fresh?"":" · checked "+rel((Date.now()-k.at)/1000))));c0.append(cs);
 /* Dec 28 2026: Company history, Activity and Drugs from the player's public personal stats (same check) */
 const S=k.stats;if(S){const box=el("div","rck"),nv=v=>v==null?"—":fmt(v),dy=v=>v==null?"—":fmt(v)+(v===1?" day":" days");
 const row=(lab,items)=>{box.append(el("div","rk",lab));const vv=el("div","rv");items.forEach(([l,v])=>{const it=el("span","ri");it.append(el("span","rl3",l+" "),el("b","",v));vv.append(it)});box.append(vv)};
