@@ -1013,7 +1013,7 @@ ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",
   const all = await fr.players({});
   ok(day ? all.day === day && all.pool > 0 && all.total === all.pool && all.rows.length === Math.min(50, all.pool) : all.day === null && all.rows.length === 0,
     "faction link: newest day's players, 50 a page");
-  ok(all.rows.every(r => Object.keys(r).join() === "id,name,level,signed_up,faction,donator,company,spouse"), "faction link: only the list's own columns");
+  ok(all.rows.every(r => Object.keys(r).join() === "id,name,level,signed_up,faction,donator,company,spouse,active") && "act_of" in all, "faction link: only the list's own columns + active days");
   const nf = await fr.players({noFaction: true, donator: true, levelMin: 1, levelMax: 100});
   ok(nf.rows.every(r => !Number(r.faction) && Number(r.donator)), "faction link: no faction + donator filters");
   if (all.rows.length) {

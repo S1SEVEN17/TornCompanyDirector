@@ -4378,7 +4378,10 @@ async function runSnapshotNow(env, req) {
 // user/snapshot this Hub already saves). No Torn call, no write, nothing from users / keys / companies.
 // players(f): f = {noFaction, donator, exceptFaction, levelMin, levelMax, ageMinDays, ageMaxDays, sort: level|age|name,
 //   dir: asc|desc, offset, limit (<= 50), skip: [player ids to leave out, <= 5000]}
-//   -> {day, pool, total, offset, rows: [{id, name, level, signed_up, faction, donator, company, spouse}]}
+//   -> {day, pool, total, offset, act_of, act_max, rows: [{id, name, level, signed_up, faction, donator, company, spouse, active}]}
+// Dec 28 2026 (user: "Activity can be updated from snapshot records, if available"): active = the player's active days
+// (time played went up) over the last act_of days - the same count as this Hub's own Recruitment list (op recruits);
+// null until the first files with time played are in.
 // ---------------------------------------------------------------------------------------------------------------
 export class FactionRecruits extends WorkerEntrypoint {
   async players(f) {
@@ -4404,9 +4407,20 @@ export class FactionRecruits extends WorkerEntrypoint {
     const [pool, tot, rows] = await Promise.all([
       env.DB.prepare("SELECT COUNT(*) n FROM recruit_pool WHERE day = ?").bind(latest).first(),
       env.DB.prepare(`SELECT COUNT(*) n FROM recruit_pool WHERE ${w}`).bind(...args).first(),
-      env.DB.prepare(`SELECT id, name, level, signed_up, faction, donator, company, spouse FROM recruit_pool WHERE ${w}
+      env.DB.prepare(`SELECT id, name, level, signed_up, faction, donator, company, spouse, act_mask, act_day FROM recruit_pool WHERE ${w}
         ORDER BY ${col} ${dir}, id LIMIT ? OFFSET ?`).bind(...args, lim, off).all()]);
-    return {day: latest, pool: pool ? pool.n : 0, total: tot ? tot.n : 0, offset: off, rows: (rows && rows.results) || []};
+    // active days - lined up with the newest file exactly as in op "recruits"
+    const ab = await env.DB.prepare("SELECT v FROM kv WHERE k = 'usnap:actbase'").first();
+    const dd = (a, z) => Math.round((Date.parse(z + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / 864e5);
+    const actOf = ab && ab.v ? Math.max(0, Math.min(RECRUIT_ACT_DAYS, dd(ab.v, latest))) : 0;
+    const out = ((rows && rows.results) || []).map(r => {
+      const sh = r.act_day ? Math.max(0, dd(r.act_day, latest)) : RECRUIT_ACT_DAYS;
+      let m = sh >= RECRUIT_ACT_DAYS ? 0 : ((Number(r.act_mask) || 0) << sh) & ((1 << actOf) - 1), c = 0;
+      while (m) { c += m & 1; m >>= 1; }
+      return {id: r.id, name: r.name, level: r.level, signed_up: r.signed_up, faction: r.faction, donator: r.donator, company: r.company,
+        spouse: r.spouse, active: actOf ? c : null};
+    });
+    return {day: latest, pool: pool ? pool.n : 0, total: tot ? tot.n : 0, offset: off, act_of: actOf, act_max: RECRUIT_ACT_DAYS, rows: out};
   }
 }
 
