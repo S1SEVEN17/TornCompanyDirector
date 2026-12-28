@@ -4278,10 +4278,18 @@ export default {
       // (Back to hourly = drop "|| m === 30" once that is settled.)
       // Dec 19 2026: midnight-only (see snapNeeded) - was every :00 and :30 all day while its timing was being watched
       if ((m === 0 || m === 30) && await snapNeeded(env)) await pullSnapshot(env).catch(e => log(env, "snapshot", false, "crashed: " + (e && e.message)));
-      // Dec 27 2026: Recruitment - Torn's daily player snapshot (pullUserSnapshot), once per UTC day, never in the 18:xx window
-      if ((m === 0 || m === 30) && h !== REPORT_HOUR && await usnapNeeded(env)) await pullUserSnapshot(env).catch(e => log(env, "usersnap", false, "crashed: " + (e && e.message)));
-      // Dec 28 2026: faction names for Recruitment - Torn's daily faction snapshot (pullFactionSnapshot), same rules
-      if ((m === 0 || m === 30) && h !== REPORT_HOUR && await fsnapNeeded(env)) await pullFactionSnapshot(env).catch(e => log(env, "factionsnap", false, "crashed: " + (e && e.message)));
+      // Dec 27 2026: Recruitment - Torn's daily player snapshot (pullUserSnapshot) and (Dec 28) faction names
+      // (pullFactionSnapshot). Dec 28 2026 MIDNIGHT CAPTURE - user: "User and Faction snapshots can run at midnight TCT.
+      // Detect when a new snapshot is available and then capture it. These don't need to follow the same company
+      // update schedule." and chose: check every 15 minutes from midnight, slow to every 30 minutes after 2 hours, one
+      // capture per day. LIST_TICK: 00:00-01:45 every 15 minutes (cron "15,45 0-1"), then every :00 / :30. A list is
+      // only checked while it has no file saved for today's UTC day (usnapNeeded / fsnapNeeded); a file identical to
+      // the last saved one (Torn hasn't built today's yet) isn't saved and the next tick checks again; once today's
+      // file is saved, nothing more until the next midnight. 18:00 / 18:30 stay skipped (the daily report capture runs
+      // then) - only matters if Torn hasn't built the day's file by 18:00.
+      const listTick = h !== REPORT_HOUR && (h < 2 ? m % 15 === 0 : (m === 0 || m === 30));
+      if (listTick && await usnapNeeded(env)) await pullUserSnapshot(env).catch(e => log(env, "usersnap", false, "crashed: " + (e && e.message)));
+      if (listTick && await fsnapNeeded(env)) await pullFactionSnapshot(env).catch(e => log(env, "factionsnap", false, "crashed: " + (e && e.message)));
       // Dec 25 2026: the scheduled Rankings band reads are gone - user: "Require a manual refresh to update the rankings
       // information. Outside of manual refreshes, use the midnight snapshots to provide rankings." (op rank_refresh)
     })());

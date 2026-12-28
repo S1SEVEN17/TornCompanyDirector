@@ -16,6 +16,8 @@ workers_dev = true
 # Dec 17 2026 (user): "Run this command hourly" - every :00 also checks Torn's company snapshot; 18:00 was added so
 #   that hour is not skipped.
 [triggers]
-crons = ["0 18 * * *", "5-55/5 18 * * *", "0,30 0-17,19-23 * * *"]
+# Dec 28 2026 (user): the player and faction lists are checked every 15 minutes from midnight TCT - "15,45 0-1" adds
+#   00:15, 00:45, 01:15, 01:45 to the :00 / :30 runs (see listTick in worker.js scheduled()).
+crons = ["0 18 * * *", "5-55/5 18 * * *", "0,30 0-17,19-23 * * *", "15,45 0-1 * * *"]
 
 # Secret (put by the deploy from the repository secret of the same name): TCD_SECRET

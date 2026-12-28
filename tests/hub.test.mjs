@@ -53,7 +53,7 @@ const vwEmps = [
    effectiveness: {working_stats: 80, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 95}, v: 1000},
   {id: 102, name: "Ysolde", position: {id: 2, name: "Trainer"}, stats: {manual_labor: 900, intelligence: 900, endurance: 900}, wage: 90000,
    effectiveness: {working_stats: 70, settled_in: 10, merits: 0, management: 5, addiction: 0, inactivity: 0, book: 0, director_education: 0, wrong_gender: 0, total: 85}, v: 800}];
-let userSnapCalls = 0, recruitLeft = false, facSnapCalls = 0;
+let userSnapCalls = 0, recruitLeft = false, facSnapCalls = 0, listFreeze = null;   // listFreeze: the day number Torn's player / faction files are stuck on
 globalThis.fetch = async url => {
   const u = new URL(url); const key = u.searchParams.get("key"); const who = KEYS[key];
   calls.push(u.pathname + "?" + (u.searchParams.get("selections") || u.searchParams.get("offset") || "")); callKeys.push(key);
@@ -110,7 +110,7 @@ globalThis.fetch = async url => {
   // Dec 27 2026: Torn's daily player snapshot (CSV, Recruitment) - changes once per UTC day (time_played)
   if (u.pathname === "/v2/user/snapshot") {
     userSnapCalls++;
-    const nowS = Math.floor(Date.now() / 1000), dn = Math.floor(Date.now() / 864e5), ago = d => nowS - d * 86400;
+    const dn = listFreeze ?? Math.floor(Date.now() / 864e5), ago = d => (dn - d) * 86400;   // fixed within a file, like Torn's
     const L = ["id,name,gender,signed_up,level,rank,donator,faction,company,job,spouse,display_case,bazaar,fed,fed_reason,time_played,awards",
       [5001, "Alpha", "Male", ago(400), 20, "Average", 1, 0, 0, "", 6001, 1, 0, 0, "", 1000 + dn, 50].join(","),
       [5002, '"Beta, ""Jr"""', "Female", ago(30), 5, "Beginner", 0, 77, recruitLeft ? 0 : 2002, "", "", 0, 0, 0, "", 2000 + dn, 10].join(","),
@@ -122,7 +122,7 @@ globalThis.fetch = async url => {
   // Dec 28 2026: Torn's daily faction snapshot (CSV, Recruitment faction names) - column names assumed (id, name, ...)
   if (u.pathname === "/v2/faction/snapshot") {
     facSnapCalls++;
-    const dn = Math.floor(Date.now() / 864e5);   // respect changes each day, so each UTC day has a new file
+    const dn = listFreeze ?? Math.floor(Date.now() / 864e5);   // respect changes each day, so each UTC day has a new file
     const L = ["id,name,tag,respect,members", [77, '"Heart, ""Breakers"""', "HB", 1000000 + dn, 90].join(","), [88, "Other Fac", "OF", 5000, 10].join(",")];
     return new Response(L.join("\n") + "\n", {headers: {"content-type": "text/csv"}});
   }
@@ -936,6 +936,32 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
 }
 ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.includes("function nhReal(e)") && homeT.includes('"incl. "+nhN+" estimate"'),
   "page: new hires show an estimate (New · est., ~ totals that say they include estimates)");
+
+// ---- Dec 28 2026: MIDNIGHT CAPTURE - player + faction lists checked every 15 min from 00:00 TCT until Torn's new file
+//      appears, every 30 min after 02:00, nothing more once the day's file is saved ----
+{
+  const lastDay = q("SELECT v FROM kv WHERE k = 'usnap:day'")[0].v;
+  const D = Date.parse(lastDay + "T00:00:00Z") + 864e5, at = (hh, mm) => D + hh * 3600e3 + mm * 60e3;
+  const run = async t => { Date.now = () => t; await worker.scheduled({scheduledTime: t}, env, ctx); await settle(); };
+  listFreeze = Math.floor((D - 864e5) / 864e5);   // Torn still serves yesterday's files after midnight
+  const u0 = userSnapCalls, f0 = facSnapCalls;
+  await run(at(0, 0)); await run(at(0, 15));
+  ok(userSnapCalls === u0 + 2 && facSnapCalls === f0 + 2 && q("SELECT v FROM kv WHERE k = 'usnap:day'")[0].v === lastDay && q("SELECT v FROM kv WHERE k = 'fsnap:day'")[0].v === lastDay,
+    "midnight capture: 00:00 and 00:15 check both lists; yesterday's unchanged files aren't saved under today");
+  listFreeze = null;   // Torn builds today's files
+  await run(at(0, 30));
+  const today = new Date(D).toISOString().slice(0, 10);
+  ok(userSnapCalls === u0 + 3 && facSnapCalls === f0 + 3 && q("SELECT v FROM kv WHERE k = 'usnap:day'")[0].v === today && q("SELECT v FROM kv WHERE k = 'fsnap:day'")[0].v === today,
+    "midnight capture: the 00:30 check finds the new files and saves both");
+  await run(at(0, 45)); await run(at(1, 0)); await run(at(3, 0)); await run(at(18, 30)); await run(at(23, 30));
+  ok(userSnapCalls === u0 + 3 && facSnapCalls === f0 + 3, "midnight capture: one capture per day - no more checks once the day's file is saved");
+  // next day Torn is late: 15-minute checks until 02:00, then every 30 minutes (02:15 is not a check)
+  listFreeze = Math.floor(D / 864e5);
+  const E = D + 864e5, at2 = (hh, mm) => E + hh * 3600e3 + mm * 60e3, u1 = userSnapCalls;
+  for (const [hh, mm] of [[0, 0], [0, 15], [0, 30], [0, 45], [1, 0], [1, 15], [1, 30], [1, 45], [2, 0], [2, 15], [2, 30]]) await run(at2(hh, mm));
+  ok(userSnapCalls === u1 + 10, "midnight capture: a late file is checked every 15 minutes until 02:00, then every 30 minutes (" + (userSnapCalls - u1) + " checks)");
+  listFreeze = null;
+}
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
