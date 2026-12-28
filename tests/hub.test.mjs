@@ -259,7 +259,8 @@ ok(fld.ok && fld.companies.length === 232 && fld.companies[0].weekly_income >= f
 
 // 5. stars
 const st = await post("/api", {s: a.session, op: "stars"});
-ok(st.ok && st.latest && st.latest.ratings.length >= 2 && st.latest.ratings[0].rating === 10 && st.latest.ratings[0].low <= st.latest.ratings[0].high, "stars: per-rating low/high for the latest day");
+ok(st.ok && st.latest && st.latest.ratings.length >= 2 && st.latest.ratings[0].rating === 10 && st.latest.ratings[0].low <= st.latest.ratings[0].high
+  && st.latest.ratings.every(r => r.avg >= r.low && r.avg <= r.high), "stars: per-rating low/average/high for the latest day");
 
 // 6. next day: a dead key is retired, the other director is still collected, the field survives a 429
 const realNow = Date.now; Date.now = () => realNow() + 86400000;
@@ -995,7 +996,7 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
   const kr = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"}), a1 = kr.rows.find(x => x.id === 5001);
   ok(a1 && a1.chk && a1.chk.stats && a1.chk.stats.trains === 42 && a1.chk.last_action.status === "Idle" && a1.chk.at === k1.at, "check now: the result is kept and comes back with the player list (after a refresh)");
 }
-ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{"), "page: City job filter, Check now, Active N/14 days");
+ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"'), "page: City job filter, Check now, Active N/14 days");
 
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);

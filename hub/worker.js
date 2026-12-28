@@ -2557,7 +2557,9 @@ async function doApi(env, ctx, req) {
     const want = [...new Set([days[0], ...sundays].filter(Boolean))];
     const out = {};
     for (const d of want) {
-      const g = (await env.DB.prepare(`SELECT rating, COUNT(*) AS n, MIN(weekly_income) AS low, MAX(weekly_income) AS high
+      // Dec 28 2026: + avg - user: "I want the average to be the average of all the companies in that star rating for
+      // that week." (helps with outlier companies that stretch the lowest / highest)
+      const g = (await env.DB.prepare(`SELECT rating, COUNT(*) AS n, MIN(weekly_income) AS low, MAX(weekly_income) AS high, ROUND(AVG(weekly_income)) AS avg
           FROM field_day WHERE type = ? AND day = ? AND weekly_income > 0 GROUP BY rating ORDER BY rating DESC`).bind(u.company_type, d).all()).results || [];
       const mine = u.company_id ? await env.DB.prepare("SELECT rating, weekly_income FROM field_day WHERE type = ? AND day = ? AND company_id = ?").bind(u.company_type, d, u.company_id).first() : null;
       out[d] = {day: d, ratings: g, mine: mine || null};
@@ -3154,6 +3156,8 @@ button.cd.on{background:#f0a020;color:#141418;border-color:#f0a020}button.cd:hov
 .rcw{flex-wrap:wrap;gap:8px 18px}.rcc{display:inline-flex;align-items:center;gap:6px;font-size:14px;color:#e8e8ea;cursor:pointer;margin:0}.rcc input{width:18px;height:18px;margin:0;accent-color:#f0c060;max-width:none}
 .rct a.rl{color:#f0c060;text-decoration:none;font-weight:700}.rct a.rl:hover{text-decoration:underline}.rct a.rl2{color:#e8e8ea;text-decoration:none}.rct a.rl2:hover{color:#f0c060}
 .rcb{display:flex;flex-direction:column;align-items:flex-end;gap:5px}
+.estg{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:10px 0 4px;font-size:13.5px}.estg .ek{color:#8a8a94;font-size:11px;text-transform:uppercase;letter-spacing:.05em;padding-top:2px}
+@media (max-width:600px){.estg{grid-template-columns:1fr;gap:2px}.estg .ek{padding-top:6px}}
 .rck{display:grid;grid-template-columns:max-content 1fr;gap:5px 12px;margin-top:7px;padding:8px 10px;border:1px solid #2c2c36;border-radius:9px;background:#14141a;max-width:520px;white-space:normal}
 .rck .rk{color:#8a8a94;font-size:10.5px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;padding-top:2px}
 .rck .rv{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:12.5px}.rck .ri{white-space:nowrap}.rck .rl3{color:#a6a6b0}.rck b{color:#ededf0;font-weight:600;font-variant-numeric:tabular-nums}
@@ -3389,13 +3393,19 @@ const M=RR.me,B=RR.band,E=RR.estimate;const g=el("div","grid two");g.style.margi
 g.append(tile("Projected weekly",ms(M.projected),""),tile("Projected place",M.place+" of "+fmt(RR.total),"amber",B?B.place+" of "+B.size+" at "+B.rating+"★":""));c.append(g);
 if(E&&E.ready){const eb=el("div","estbox");eb.style.cssText="border-top:1px solid #2a2a31;margin-top:4px;padding-top:10px";
 const head=el("div");head.style.cssText="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap";
-head.append(el("span","dim","Estimated stars"),el("b",E.call==="up"?"ok":E.call==="down"?"bad":"amber",E.est+"★"),el("span",E.call==="up"?"ok":E.call==="down"?"bad":"dim",E.call==="up"?"likely up one":E.call==="down"?"likely down one":"likely stays"));
+/* Dec 28 2026 reworded - user: "the description under Estimated Stars needs reworded to be easier to understand."
+   Three labelled rows (dropping a star / going up / track record) and a plain "how it's worked out" note. Same numbers. */
+const R0=E.rating,R1=R0+1,per=v=>RR.leftDays>0?" (about "+ms(Math.round(v/RR.leftDays))+" a day)":"";
+head.append(el("span","dim","Estimated stars"),el("b",E.call==="up"?"ok":E.call==="down"?"bad":"amber",E.est+"★"),el("span",E.call==="up"?"ok":E.call==="down"?"bad":"dim",E.call==="up"?"likely up to "+E.est+"★":E.call==="down"?"likely down to "+E.est+"★":"likely stays at "+E.est+"★"));
 head.querySelector("b").style.fontSize="22px";eb.append(head);
-const ln=[];if(E.aboveDrop!=null)ln.push(ms(E.aboveDrop)+" above the drop line (the bottom "+E.dropShare+"% of "+E.rating+"★ usually drops)");
-if(E.belowHold!=null)ln.push(ms(E.belowHold)+" short of the lowest "+E.rating+"★ company that keeps its star");
-if(E.toUp!=null&&E.toUp>0)ln.push(ms(E.toUp)+" more to reach the up line"+(E.perDay!=null?", about "+ms(E.perDay)+" a day":""));else if(E.call==="up")ln.push("Above the up line: top "+E.upShare+"% of "+E.rating+"★ and above the lowest "+(E.rating+1)+"★ that holds");
-ln.forEach(x=>eb.append(el("p","",x)));
-const rec=E.record||[];eb.append(el("p","s","Based on how stars moved on "+E.sundays+" Sunday"+(E.sundays===1?"":"s")+" across every company type. Stars move at most one a week; going up is the less certain call."+(rec.length?" This estimate: right "+rec.filter(x=>x.right).length+" of the last "+rec.length+" Sunday"+(rec.length===1?"":"s")+".":"")));c.append(eb)}
+const gl=el("div","estg"),row=(k,parts)=>{const b2=el("div","");parts.forEach(x=>b2.append(typeof x==="string"?document.createTextNode(x):x));gl.append(el("div","ek",k),b2)};
+if(E.call==="down")row("Dropping a star",[el("span","bad","At risk")," — you're in the bottom "+E.dropShare+"% of "+R0+"★ companies, which usually drop a star."+(E.belowHold!=null?" "+ms(E.belowHold)+" more by Sunday"+per(E.belowHold)+" gets you out.":"")]);
+else row("Dropping a star",[el("span","ok","Safe")," — "+(E.aboveDrop!=null?ms(E.aboveDrop)+" ahead of the bottom "+E.dropShare+"% of "+R0+"★ companies, the ones that usually drop on Sunday.":"few "+R0+"★ companies drop a star.")]);
+const need="To go up you need to finish in the top "+E.upShare+"% of "+R0+"★ companies and beat the weakest "+R1+"★ company that keeps its star.";
+if(R0<10){if(E.call==="up")row("Going up to "+R1+"★",[el("span","ok","On track")," — you're in the top "+E.upShare+"% of "+R0+"★ companies and ahead of the weakest "+R1+"★ company that keeps its star."]);
+else if(E.toUp!=null&&E.toUp>0)row("Going up to "+R1+"★",[ms(E.toUp)+" more by Sunday"+(E.perDay!=null?", about "+ms(E.perDay)+" a day":"")+". "+need]);else row("Going up to "+R1+"★",[need])}
+const rec=E.record||[];if(rec.length)row("Track record",["Right "+rec.filter(x=>x.right).length+" of the last "+rec.length+" Sunday"+(rec.length===1?"":"s")+"."]);
+eb.append(gl,el("p","s","How it's worked out: from "+E.sundays+" Sunday"+(E.sundays===1?"":"s")+" of every company type — each Sunday about the bottom "+E.dropShare+"% of "+R0+"★ companies drop a star"+(R0<10?" and the top "+E.upShare+"% go up one":"")+". A company moves at most one star a week, and going up is harder to predict than dropping."));c.append(eb)}
 if(RR.gap)c.append(el("p","",RR.gap.perDay!=null?"To pass "+RR.gap.name+" ("+(M.place-1)+"): "+ms(RR.gap.amount)+" more by Sunday, about "+ms(RR.gap.perDay)+" a day.":"To pass "+RR.gap.name+": "+ms(RR.gap.amount)+" more."));
 c.append(el("p","s",RR.knownDays+" of 7 days reported; the other "+RR.leftDays+" at each company's own pace."));return c}
 /* THE SCRIPT (Dec 16 2026: "Add a download link to the HUB for the script. This should inform new users about the script
@@ -3426,8 +3436,9 @@ function starTable(){const box=el("div");if(!STR){box.append(el("p","dim","Loadi
 const W=(STR.weeks||[]).filter(Boolean);if(!W.length){box.append(el("p","dim","No Sunday report stored yet."));return box}
 const a=W[0],mine=a.mine&&a.mine.rating;box.append(el("p","s","Sun "+md(a.day)+" report"));
 const rs=STRALL||mine==null?a.ratings:a.ratings.filter(r=>r.rating>=mine&&r.rating<=mine+2);
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th class='l'>Stars</th><th>Lowest weekly</th><th>Highest weekly</th></tr>";
-rs.forEach(r=>{const tr=el("tr"),me=r.rating===mine;if(me)tr.style.background="#2a2110";tr.append(el("td","l"+(me?" amber":""),r.rating+"★"+(me?" (you)":"")),el("td",me?"amber":"",ms(r.low)),el("td","",ms(r.high)));t.append(tr)});w.append(t);box.append(w);
+const w=el("div","tw"),t=el("table");/* Dec 28 2026: Average weekly = the average of every company at that star that week (user's choice) */
+t.innerHTML="<tr><th class='l'>Stars</th><th>Lowest weekly</th><th>Average weekly</th><th>Highest weekly</th></tr>";
+rs.forEach(r=>{const tr=el("tr"),me=r.rating===mine;if(me)tr.style.background="#2a2110";tr.append(el("td","l"+(me?" amber":""),r.rating+"★"+(me?" (you)":"")),el("td",me?"amber":"",ms(r.low)),el("td","",r.avg==null?"—":ms(r.avg)),el("td","",ms(r.high)));t.append(tr)});w.append(t);box.append(w);
 const S0=RK&&(RK.sundays||[])[0];if(S0&&S0.day===a.day&&S0.place!=null)box.append(el("p","s","You finished "+S0.place+(S0.place%10===1&&S0.place%100!==11?"st":S0.place%10===2&&S0.place%100!==12?"nd":S0.place%10===3&&S0.place%100!==13?"rd":"th")+" at "+S0.rating+"★ · "+fmt(S0.up)+" companies went up a star, "+fmt(S0.down)+" went down. Ranges overlap, so a weekly figure alone doesn't decide a star."));
 if(mine!=null&&a.ratings.length>rs.length||STRALL){const b=el("button","b5",STRALL?"Show fewer":"Show all star levels");b.type="button";b.style.marginTop="4px";b.onclick=()=>{STRALL=!STRALL;draw()};box.append(b)}return box}
 /* ===== RANKINGS TAB (Dec 19 2026) - op rankings / rank_set. The user's decisions: its own tab; everyone of your type;
