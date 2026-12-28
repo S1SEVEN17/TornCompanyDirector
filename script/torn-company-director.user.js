@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.15.0
+// @version      0.16.0
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, hiring, finance, rankings and stock. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -53,6 +53,11 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.16.0 (Dec 28 2026): NEW HIRE ESTIMATES - an employee Torn hasn't reported yet (effectiveness 0, no breakdown)
+ *     shows an estimate until the next update: working stats from the equation + settled-in + your education + the
+ *     estimated management bonus (merits / addiction unknown). Current roster: "~58" with New · est.; Suggested roster
+ *     and Best manager use it too (est. tag, ~ totals that say they include estimates). The Hub records each estimate
+ *     next to Torn's first real numbers.
  *   - 0.15.0 (Dec 26 2026): MANAGEMENT ESTIMATE - the manager's bonus is worked out (rule fitted on FAFO's stored days,
  *     121 of 123 exact) and counted wherever roles change: Suggested roster tries each employee as the manager and
  *     shows a Mgmt column + "Management bonus now -> after" line; new Roster view "Best manager" (each employee as the
@@ -263,7 +268,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.15.0';
+        return '0.16.0';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -1629,7 +1634,18 @@
     const mgEff = e => e.effectiveness || {};
     const mgFixed = e => (Number(mgEff(e).settled_in) || 0) + (Number(mgEff(e).merits) || 0) + (Number(mgEff(e).director_education) || 0);
     const mgDeb = e => (Number(mgEff(e).addiction) || 0) + (Number(mgEff(e).inactivity) || 0);
-    const mgRest = e => (Number(mgEff(e).total) || 0) - ((Number(mgEff(e).working_stats) || 0) + mgFixed(e) + (Number(mgEff(e).management) || 0) + mgDeb(e));
+    // 0.16.0 NEW HIRE ESTIMATES (Dec 28 2026). User: "This user is showing 0 effectiveness, because they are a new
+    // employee ... How can we estimate their effectiveness in the currently set role in this case? Include estimated
+    // bonuses from management or other factors." then "1. Both 2. Yes, but show that there is an estimated value ...
+    // Estimates are only there to fill in the blank data before its actually received." nhU = Torn hasn't reported
+    // them yet (total 0, no part of the breakdown above 0). Their base = working stats from the equation (no Torn score
+    // to anchor to) + settled-in (0, or full with the planning option) + the company's director education (nhEdu: the
+    // most common value among reported employees); merits, addiction and inactivity unknown = 0; management by the rule.
+    // Shown as "~58" with an "est." tag; Torn's real numbers replace it at the next update. The Hub records each
+    // estimate next to Torn's first real numbers (collection log "New hire estimate"). Same rule on the Hub page.
+    const nhU = e => { const f = mgEff(e); return !(Number(f.total) > 0) && !['working_stats', 'settled_in', 'merits', 'director_education', 'management'].some(k => Number(f[k]) > 0); };
+    function nhEdu() { const c = {}; empList().forEach(e => { if (!nhU(e) && mgEff(e).director_education != null) { const v = mgEff(e).director_education; c[v] = (c[v] || 0) + 1; } }); return Number(Object.keys(c).sort((a, b) => c[b] - c[a])[0] || 0); }
+    const mgRest = e => nhU(e) ? 0 : (Number(mgEff(e).total) || 0) - ((Number(mgEff(e).working_stats) || 0) + mgFixed(e) + (Number(mgEff(e).management) || 0) + mgDeb(e));
     // PLANNING OPTIONS (Dec 27 2026, user: "Include #6, 7, 8." / "Only 6,7,8." with "Both on"): used by Suggested roster
     // and Best manager (never by Current roster, Hiring's Day one or the Estimate check, which stay Torn's own figures).
     //   #6 clean  - ignore addiction and inactivity: they're temporary, and the manager's debuffs would understate the
@@ -1652,6 +1668,7 @@
     // current role; real = Torn's settled-in as it is (Estimate check, Hiring), otherwise the planning options apply
     function mgBaseIn(e, pos, real) {
         const tg = modelWs(e, pos); if (tg === null) return null;
+        if (nhU(e)) return tg + (real ? 0 : mgSettled(e)) + nhEdu();   // new hire: the equation + settled-in + education
         const here = modelWs(e, e.position);
         return (here === null ? tg : (Number(mgEff(e).working_stats) || 0) + (tg - here))
             + (real ? (Number(mgEff(e).settled_in) || 0) : mgSettled(e)) + (Number(mgEff(e).merits) || 0) + (Number(mgEff(e).director_education) || 0);
@@ -1661,8 +1678,9 @@
     function mgNow() {
         const r = mgRole(); if (!r) return { M: 0, Mp: 0, who: null };
         let b = null;
-        empList().forEach(e => { if (e.position === r && (!b || (Number(mgEff(e).total) || 0) > (Number(mgEff(b).total) || 0))) b = e; });
-        const M = b ? (Number(mgEff(b).total) || 0) : 0, pr = b ? mgProj(b, r, 0, true, M) : null;
+        const tot = e => nhU(e) ? (mgBaseIn(e, r, true) || 0) : (Number(mgEff(e).total) || 0);   // a new manager: his estimate
+        empList().forEach(e => { if (e.position === r && (!b || tot(e) > tot(b))) b = e; });
+        const M = b ? tot(b) : 0, pr = b ? mgProj(b, r, 0, true, M) : null;
         return { M, Mp: pr ? pr.tot : M, who: b };
     }
     // projected total of employee e in position pos under a manager whose (planning) total is M (isMgr: e is that
@@ -1673,7 +1691,7 @@
         const r = mgRole();
         let b;
         if (isMgr || (r && pos === r)) b = 0;
-        else if (pos === e.position && M === Mnow && mgSettled(e) === (Number(mgEff(e).settled_in) || 0)) b = Number(mgEff(e).management) || 0;
+        else if (!nhU(e) && pos === e.position && M === Mnow && mgSettled(e) === (Number(mgEff(e).settled_in) || 0)) b = Number(mgEff(e).management) || 0;
         else b = mgBonus(base, M);
         return { tot: base + b + mgDebP(e) + mgRest(e), base, mg: b };
     }
@@ -1686,8 +1704,14 @@
     function mgCheck() {
         const n = mgNow(), r = mgRole(); if (!r || !n.who) return null;
         let est = 0, rep = 0;
-        empList().forEach(e => { if (String(e.id) === String(n.who.id) || e.position === r) return; est += mgBonus(mgBaseIn(e, e.position, true), n.M); rep += Number(mgEff(e).management) || 0; });
+        empList().forEach(e => { if (String(e.id) === String(n.who.id) || e.position === r || nhU(e)) return; est += mgBonus(mgBaseIn(e, e.position, true), n.M); rep += Number(mgEff(e).management) || 0; });
         return { est, rep };
+    }
+    // a new hire's estimate as Torn would show it today (settled-in 0, today's manager): the Current roster's "~58"
+    function nhReal(e) {
+        const r = mgRole(), n = mgNow(), w = modelWs(e, e.position); if (w === null) return null;
+        const edu = nhEdu(), base = w + edu, isM = !!(r && e.position === r), mg = isM ? 0 : mgBonus(base, n.M);
+        return { tot: base + mg, ws: w, edu, mg, mgr: n.who ? (n.who.name || n.who.id) : null };
     }
 
     // Hungarian algorithm (maximisation via negation). cost[i][j] = value of worker i
@@ -3548,8 +3572,8 @@
     const ROSTER_ACCESSORS = {
         name:    e => (e.name || e.id || '').toLowerCase(),
         position:e => (e.position || '').toLowerCase(),
-        total:   e => e.effectiveness?.total ?? 0,
-        ws:      e => e.effectiveness?.working_stats ?? 0,
+        total:   e => e._new ? e._new.tot : (e.effectiveness?.total ?? 0),   // 0.16.0: a new hire sorts by the estimate
+        ws:      e => e._new ? e._new.ws : (e.effectiveness?.working_stats ?? 0),
         settle:  e => e.effectiveness?.settled_in ?? 0,
         merit:   e => e.effectiveness?.merits ?? 0,
         edu:     e => e.effectiveness?.director_education ?? 0,
@@ -3627,7 +3651,7 @@
         const short = p => ({ 'Production Foreman': 'Prod. Foreman', 'Sales Executive': 'Sales Exec' }[p] || p);
         const rows = sc.map(x => {
             const d = x.tot - base, id = String(x.c.id), open = ui.bmOpen === id;
-            const tags = (isCur(x) ? ' <span class="tcd-flag n">now</span>' : '') + (x === best ? ' <span class="tcd-flag ok">best</span>' : '');
+            const tags = (nhU(x.c) ? ' <span class="tcd-flag warn" title="estimated until Torn reports this new employee">est.</span>' : '') + (isCur(x) ? ' <span class="tcd-flag n">now</span>' : '') + (x === best ? ' <span class="tcd-flag ok">best</span>' : '');
             const dc = d === 0 ? '<span class="z">—</span>' : d < 0 ? `<span class="neg">${sg(d)}</span>` : sg(d);
             const cells = narrow
                 ? [`<b>${nm(x)}</b>${tags}<span class="sub">${escapeHTML(short(x.c.position || '—'))} · ${x.M} as mgr</span>`, '+' + x.mg, `<b>${fmt(x.tot)}</b>`, dc]
@@ -3644,7 +3668,7 @@
             return { cells, attrs: ` data-row="1" data-bm="${escapeAttr(id)}"`, cls: open ? 'sel' : '', detail };
         });
         body.innerHTML = tabs + planOptsBar() + tiles
-            + `<div class="tcd-note" style="margin:8px 0 4px;">${cur ? 'Each candidate swaps roles with ' + escapeHTML(cur.name || cur.id) + '; everyone else keeps their role.' : 'No ' + escapeHTML(r) + ' today: each candidate moves into the role; everyone else stays.'} Tap a row for who gains what.</div>`
+            + `<div class="tcd-note" style="margin:8px 0 4px;">${cur ? 'Each candidate swaps roles with ' + escapeHTML(cur.name || cur.id) + '; everyone else keeps their role.' : 'No ' + escapeHTML(r) + ' today: each candidate moves into the role; everyone else stays.'} Tap a row for who gains what.${emps.some(nhU) ? ' Includes estimates (est.) for new employees Torn hasn\'t reported yet.' : ''}</div>`
             + sheetHTML({ cols, rows, sortKey: ui.bmSort.key, dir: ui.bmSort.dir, sortable: true })
             + `<div class="tcd-note" style="margin-top:6px;">Estimate · As manager = their effectiveness in the ${escapeHTML(r)} role · Mgmt pts = the management bonus they'd give everyone else (each employee max 30). Rule fitted on FAFO Mining Corp's stored days: 121 of 123 exact; the Estimate check shows whether it still matches Torn for this company.</div>`;
         wireSheetSort(body, ui.bmSort, { name: 1, role: 1 }); wirePlanOpts(body);
@@ -3658,9 +3682,12 @@
     // swipes sideways with the Name column pinned. ▲ = below the position's base requirements (reported stats).
     function renderCurrentRoster(body, tabs) {
         const emps = empList();
+        // 0.16.0: a new hire Torn hasn't reported yet shows the estimate (nhReal) - "~58" and New · est. - and it
+        // counts toward the tiles and totals, which then say they include estimates
         emps.forEach(e => {
             const eff = e.effectiveness || {};
-            e._total = eff.total ?? 0; e._last = (e.last_action && e.last_action.timestamp) || 0;
+            e._new = nhU(e) ? (nhReal(e) || { tot: 0, ws: 0, edu: 0, mg: 0 }) : null;
+            e._total = e._new ? e._new.tot : (eff.total ?? 0); e._last = (e.last_action && e.last_action.timestamp) || 0;
             e._addiction = eff.addiction ?? 0; e._inact = eff.inactivity ?? 0;
             e._below = reqStatsFor(e.position).some(r => belowReq(e[STAT_FIELD[r.stat]], r.req));
         });
@@ -3674,10 +3701,12 @@
         const pf = (state.data && state.data.profile) || {};
         const cap = Number(pf.employees_capacity) || null;
         const below = emps.filter(e => e._below).map(e => e.name || String(e.id));
+        const nNew = emps.filter(e => e._new).length, estS = nNew ? 'incl. ' + nNew + ' estimate' + (nNew === 1 ? '' : 's') : '';
+        const EST = v => `<i style="color:#f0c060 !important;">${v}</i>`;
         const tile = (k, v, cls, sub) => `<div class="tcd-card"><div class="k">${k}</div><div class="v ${cls || ''}">${v}</div>${sub ? `<div class="k" style="margin-top:2px;text-transform:none;letter-spacing:0;">${sub}</div>` : ''}</div>`;
         const tiles = `<div class="tcd-cards" style="grid-template-columns:repeat(3,1fr);">
             ${tile('Employees', cap ? emps.length + ' of ' + cap : String(emps.length), '', cap ? (cap - emps.length > 0 ? (cap - emps.length) + ' place' + (cap - emps.length === 1 ? '' : 's') + ' free' : 'full') : '')}
-            ${tile('Avg effectiveness', avg, 'amber', avgClean !== avg ? avgClean + ' without penalties' : 'no penalties')}
+            ${tile('Avg effectiveness', (nNew ? '~' : '') + avg, 'amber', (avgClean !== avg ? avgClean + ' without penalties' : 'no penalties') + (nNew ? ' · ' + estS : ''))}
             ${tile('Below requirements', below.length, below.length ? '' : 'good', below.length ? escapeHTML(below.slice(0, 3).join(', ') + (below.length > 3 ? ' +' + (below.length - 3) : '')) : 'everyone meets them')}
         </div>`;
         const cols = [
@@ -3686,6 +3715,13 @@
             { k: 'mgmt', label: 'Mgmt' }, { k: 'addict', label: 'Addict' }, { k: 'inact', label: 'Inactive' }, { k: 'last', label: 'Seen' },
         ];
         const rows = emps.map(e => { const eff = eOf(e);
+            if (e._new) { const x = e._new;   // new hire: estimated cells (~), unknown ones 0?
+                return { cells: [
+                    `<b>${escapeHTML(e.name || e.id)}</b> <span class="tcd-flag warn" title="Torn hasn't reported this employee's effectiveness yet - estimated until the next update">New · est.</span>`,
+                    `<span title="${escapeAttr(e.position || '')}">${escapeHTML(e.position || '—')}</span>`,
+                    `<b>${EST('~' + fmt(x.tot))}</b>`, EST('~' + x.ws), sheetNum(0, true), EST('0?'), sheetNum(x.edu, true), EST('~' + x.mg), EST('0?'), sheetNum(0),
+                    e._last ? ago(e._last) : '—',
+                ] }; }
             return { cells: [
                 `<b>${escapeHTML(e.name || e.id)}</b>${e._below ? ' <span style="color:#f0a020 !important;" title="below requirements">▲</span>' : ''}`,
                 `<span title="${escapeAttr(e.position || '')}">${escapeHTML(e.position || '—')}</span>`,
@@ -3695,13 +3731,13 @@
                 sheetNum(e._addiction), sheetNum(e._inact),
                 e._last ? ago(e._last) : '—',
             ] }; });
-        const total = ['Totals', '', fmt(tTotal), sheetNum(sumOf(e => eOf(e).working_stats), true), sheetNum(sumOf(e => eOf(e).settled_in), true),
+        const total = ['Totals', '', (nNew ? '~' : '') + fmt(tTotal), sheetNum(sumOf(e => eOf(e).working_stats), true), sheetNum(sumOf(e => eOf(e).settled_in), true),
             sheetNum(sumOf(e => eOf(e).merits), true), sheetNum(sumOf(e => eOf(e).director_education), true), sheetNum(sumOf(e => eOf(e).management), true),
             sheetNum(tAddict), sheetNum(tInact), ''];
         body.innerHTML = tabs + tiles
             + `<div class="tcd-note" style="margin:8px 0 4px;">Click a column heading to sort, again to reverse.${ui.narrow ? ' Swipe sideways for more columns.' : ''}</div>`
             + sheetHTML({ cols, rows, total, sortKey: ui.sort.key, dir: ui.sort.dir, sortable: true })
-            + `<div class="tcd-note" style="margin-top:6px;"><span style="color:#f0a020 !important;">▲</span> below requirements · penalties in red · Eff = Stats + Settled + Merits + Edu + Mgmt, minus Addict and Inactive.</div>`;
+            + `<div class="tcd-note" style="margin-top:6px;"><span style="color:#f0a020 !important;">▲</span> below requirements · penalties in red · Eff = Stats + Settled + Merits + Edu + Mgmt, minus Addict and Inactive.${nNew ? ' New · est. = Torn hasn\'t reported that employee yet: working stats from the equation + your education + the estimated management bonus (settled-in 0; merits and addiction not known yet, 0?). Torn\'s numbers replace it at the next update; totals marked ~ include it.' : ''}</div>`;
         wireSheetSort(body, ui.sort, { name: 1, position: 1 });
     }
 
@@ -3872,27 +3908,31 @@
             const mgTxt = r => r.mgNew === null ? '—' : r.mgNew === r.mgNow ? String(r.mgNow) : r.mgNow + ' → ' + r.mgNew;
             const mgCol = r => r.mgNew === null || r.mgNew === r.mgNow ? '#a6a6b0' : r.mgNew > r.mgNow ? '#4ade80' : '#f87171';
             const sorted = plan.rows.slice().sort((a, b) => (b.delta ?? -1e9) - (a.delta ?? -1e9));
+            // 0.16.0: new hires Torn hasn't reported yet - est. tag, "~" figures (their "now" is the estimate)
+            const newIds = new Set(emps.filter(nhU).map(e => String(e.id))), nNew = newIds.size;
+            const estTag = id => newIds.has(id) ? ' <span class="tcd-flag warn" title="estimated until Torn reports this new employee">est.</span>' : '';
+            const ev = (id, v) => newIds.has(id) && v !== '—' ? `<i style="color:#f0c060 !important;">~${v}</i>` : v;
             const rows = sorted.map(r => { const id = String(r.id), on = pick === id;
                 return `<tr data-pick="${escapeAttr(id)}" style="cursor:pointer;${on ? 'background:#2a2414;' : ''}">
-                    <td>${escapeHTML(r.name)}</td><td>${escapeHTML(r.from)}</td>
+                    <td>${escapeHTML(r.name)}${estTag(id)}</td><td>${escapeHTML(r.from)}</td>
                     <td>${on ? pinSel(id, r) : toTxt(id, r)}</td>
-                    <td class="num">${r.nowEff}</td>${plan.mg ? `<td class="num" style="color:${mgCol(r)} !important;">${mgTxt(r)}</td>` : ''}<td class="num">${r.newEff === null ? '—' : fmt(r.newEff)}</td>
+                    <td class="num">${ev(id, fmt(r.nowEff))}</td>${plan.mg ? `<td class="num" style="color:${mgCol(r)} !important;">${mgTxt(r)}</td>` : ''}<td class="num">${ev(id, r.newEff === null ? '—' : fmt(r.newEff))}</td>
                     <td class="num" style="color:${dCol(r)} !important;">${r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta)}</td></tr>`; }).join('');
             const sugCards = !ui.narrow ? '' : sorted.map(r => {
                 const id = String(r.id), on = pick === id, moved = r.to && r.to !== r.from;
                 const c = (k, v, style) => `<div class="tcd-hcell"><div class="k">${k}</div><div class="v"${style ? ` style="${style}"` : ''}>${v}</div></div>`;
                 return `<div class="tcd-hcard" data-pick="${escapeAttr(id)}" style="cursor:pointer;${moved || on ? 'border-color:#f0a020;' : ''}">
-                    <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;"><b style="font-size:13.5px;">${escapeHTML(r.name)}</b>
+                    <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;"><b style="font-size:13.5px;">${escapeHTML(r.name)}</b>${estTag(id)}
                         <span class="tcd-hc-dim">from ${escapeHTML(r.from)}${plan.mg && r.mgNew !== null && (r.mgNow || r.mgNew) ? ` · mgmt <span style="color:${mgCol(r)} !important;">${mgTxt(r)}</span>` : ''}</span></div>
                     <div class="tcd-hc-dim" style="margin:2px 0 4px;">To ${on ? pinSel(id, r) : toTxt(id, r)}</div>
-                    <div class="tcd-hc3">${c('Eff now', r.nowEff)}${c('Eff after', r.newEff === null ? '—' : fmt(r.newEff))}${c('Change', r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta), 'color:' + dCol(r) + ' !important;')}</div>
+                    <div class="tcd-hc3">${c('Eff now', ev(id, fmt(r.nowEff)))}${c('Eff after', ev(id, r.newEff === null ? '—' : fmt(r.newEff)))}${c('Change', r.delta === null ? '—' : (r.delta > 0 ? '+' : '') + fmt(r.delta), 'color:' + dCol(r) + ' !important;')}</div>
                 </div>`; }).join('');
             const gain = plan.totalNew - plan.totalNow;
             resultHTML = `
                 <div class="tcd-cards" style="grid-template-columns:repeat(4,1fr);margin:10px 0;">
                     <div class="tcd-card"><div class="k">Slots configured</div><div class="v amber">${totalSlots}</div></div>
-                    <div class="tcd-card"><div class="k">Total eff now</div><div class="v">${plan.totalNow.toFixed(0)}</div></div>
-                    <div class="tcd-card"><div class="k">Total eff suggested</div><div class="v good">${plan.totalNew.toFixed(0)}</div></div>
+                    <div class="tcd-card"><div class="k">Total eff now</div><div class="v">${nNew ? '~' : ''}${plan.totalNow.toFixed(0)}</div>${nNew ? `<div class="k" style="margin-top:2px;text-transform:none;letter-spacing:0;">incl. ${nNew} estimate${nNew === 1 ? '' : 's'}</div>` : ''}</div>
+                    <div class="tcd-card"><div class="k">Total eff suggested</div><div class="v good">${nNew ? '~' : ''}${plan.totalNew.toFixed(0)}</div>${nNew ? `<div class="k" style="margin-top:2px;text-transform:none;letter-spacing:0;">incl. ${nNew} estimate${nNew === 1 ? '' : 's'}</div>` : ''}</div>
                     <div class="tcd-card"><div class="k">Change</div><div class="v ${gain>=0?'good':'bad'}">${gain>=0?'+':''}${fmt(gain)}</div></div>
                 </div>
                 ${plan.mg ? `<div class="tcd-note" style="margin:0 0 8px;"><span class="tcd-flag warn">Estimate</span> Management bonus ${plan.mg.now} → <b style="color:${plan.mg.next > plan.mg.now ? '#4ade80' : plan.mg.next < plan.mg.now ? '#f87171' : '#e8e8ea'} !important;">${plan.mg.next}</b>${plan.mg.who ? ` · ${escapeHTML(plan.mg.role)}: ${escapeHTML(plan.mg.who)}${plan.mg.slots > 1 ? ' (only the best manager is counted)' : ''}` : ` · no ${escapeHTML(plan.mg.role)} in this plan, so no bonus`}</div>` : ''}

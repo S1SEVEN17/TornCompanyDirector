@@ -906,6 +906,27 @@ ok((await post("/api", {s: f1.session, op: "stock", days: 30, level: 99})).alert
     "retention: another type's 120-day-old snapshot rows are removed, its recent ones and the Hub companies' type (37) are kept");
 }
 
+// ---- Dec 28 2026: NEW HIRE ESTIMATES - the Hub keeps the estimate of an employee Torn hasn't reported, then records Torn's first numbers ----
+{
+  const kvv = k => { const r = q("SELECT v FROM kv WHERE k = ?", k)[0]; return r ? JSON.parse(r.v) : null; };
+  env.DB._db.prepare("INSERT OR REPLACE INTO kv (k, at, v) VALUES ('ref:all', ?, ?)").run(Date.now(), JSON.stringify({companies: [{id: 37, name: "Private Security Firm",
+    positions: [{name: "Guard", ability: "None", working_stats: {required: {manual_labor: 1000, intelligence: 0, endurance: 2000}}}]}]}));
+  const base = await scriptReading(), t1 = Date.now() + 3600e3;
+  const withNew = ef => Object.assign({}, base, {company_employees: Object.assign({}, base.company_employees, {103: {name: "Newbie", position: "Guard", manual_labor: 500, intelligence: 10, endurance: 1000, effectiveness: ef}})});
+  Date.now = () => t1;
+  const a1 = await post("/api", {s: f1.session, op: "push", data: withNew({total: 0})});
+  const n1 = kvv("nh:900");
+  ok(a1.ok && n1 && n1["103"] && n1["103"].est.position === "Guard" && n1["103"].est.ws === 54 && n1["103"].est.total === 54 && !n1["103"].actual,
+    "new hire: Torn hasn't reported Newbie -> estimate kept (Guard, HR bonus x1.2: 27 + 27 working stats, no education / manager in this company)");
+  Date.now = () => t1 + 60000;
+  await post("/api", {s: f1.session, op: "push", data: withNew({working_stats: 46, settled_in: 0, director_education: 0, total: 46})});
+  const n2 = kvv("nh:900"), lg = q("SELECT note FROM collect_log WHERE company_id = 900 AND kind = 'newhire' ORDER BY id DESC LIMIT 1")[0];
+  ok(n2["103"].actual && n2["103"].actual.total === 46 && n2["103"].actual.ws === 46 && n2["103"].est.total === 54 && lg && /Newbie - estimated 54 as Guard, Torn 46/.test(lg.note),
+    "new hire: Torn's first numbers recorded next to the estimate, with a collection-log line");
+}
+ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.includes("function nhReal(e)") && homeT.includes('"incl. "+nhN+" estimate"'),
+  "page: new hires show an estimate (New · est., ~ totals that say they include estimates)");
+
 // 8. misc
 const g = await worker.fetch(new Request("https://hub.test/ping"), env, ctx);
 ok(g.status === 200 && (await g.text()).includes("running"), "GET /");

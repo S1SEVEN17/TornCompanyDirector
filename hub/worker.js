@@ -827,6 +827,8 @@ async function storeDay(env, u, cid, day, d, source) {
     .bind(Date.now(), cid, String(c.name || u.company_name || ""), num(c.company_type) || u.company_type, u.pid).run();
   // Dec 22 2026: the efficiency check (C) on the record just stored - no Torn call
   await effCheck(env, Object.assign({}, u, {company_type: num(c.company_type) || u.company_type}), cid, day, d).catch(() => {});
+  // Dec 28 2026: new hire estimates - remember the estimate / record Torn's first real numbers (no Torn call)
+  await newHireTrack(env, Object.assign({}, u, {company_type: num(c.company_type) || u.company_type}), cid, d).catch(() => {});
 }
 // LIVE READING (Dec 25 2026, answer 4 "Latest"): the newest reading after the report - from the hourly backup, Update HUB
 // or the script's refresh - kept next to the NEWEST stored day (company_day.staff / staff_at / trains_left; the column
@@ -841,6 +843,7 @@ async function storeLive(env, u, cid, d, source) {
   await env.DB.prepare("UPDATE company_day SET staff = ?, staff_at = ?, trains_left = ? WHERE company_id = ? AND day = ?").bind(JSON.stringify(live), at, trains, cid, row.day).run();
   await clog(env, cid, "staff", 1, "Live reading (" + (SOURCES[source] || source) + ") · " + (trains ?? "?") + " trains left");
   await fixRating(env, cid, row.day, num(d.company && d.company.rating), SOURCES[source] || source).catch(() => {});
+  await newHireTrack(env, u, cid, d).catch(() => {});   // Dec 28 2026: new hire estimates (no Torn call)
   return "done";
 }
 // a Torn read failed: the same handling everywhere (7 = no longer a director -> key removed; dead keys marked)
@@ -1179,6 +1182,71 @@ async function posReqs(env, type, pid) {
 }
 // the equation (the same as the script's effPerStat and the page's): FLOOR per required stat, each stat x m
 function effStat(stat, req, m) { if (!req || req <= 0 || !stat || stat <= 0) return 0; const s = stat * (m || 1); return Math.floor(Math.min(45, (45 / req) * s) + Math.max(0, 5 * (Math.log(s / req) / Math.log(2)))); }
+// NEW HIRE ESTIMATES (Dec 28 2026). User: "This user is showing 0 effectiveness, because they are a new employee ... How
+// can we estimate their effectiveness in the currently set role in this case? Include estimated bonuses from management"
+// then "Estimates are only there to fill in the blank data before its actually received" and "3. Yes, this can be
+// recorded and debugged later if needed." Until Torn's daily update, a new employee's effectiveness is 0 with no
+// breakdown. The page and the script show an estimate (working stats from the equation + settled-in 0 + the company's
+// director education + the manager rule; merits and addiction unknown = 0). Here, on every stored record and live
+// reading, the Hub keeps the newest estimate for each employee Torn hasn't reported yet, and when Torn's real numbers
+// first arrive it records them next to it (kv 'nh:<company>', NH_KEEP_DAYS) and writes one collection-log line
+// "New hire estimate". No Torn call. The rule's constants are the page's (MG_T / MG_K / MG_CAP) - keep them in step.
+const NH_KEEP_DAYS = 90, NH_MG_T = 125, NH_MG_K = 0.00239, NH_MG_CAP = 30;
+// Torn hasn't reported this employee's effectiveness yet: total 0 and no part of the breakdown above 0
+function nhUnreported(e) {
+  const ef = (e && e.effectiveness) || {};
+  if (num(ef.total) > 0) return false;
+  return !["working_stats", "settled_in", "merits", "director_education", "management"].some(k => num(ef[k]) > 0);
+}
+// the company type's manager role (the position with Torn's "Manager" ability)
+async function mgrRoleOf(env, type) {
+  const ref = await kvRead(env, "ref:all") || {};
+  let list = ref.companies || ref.company || []; if (!Array.isArray(list)) list = Object.keys(list).map(k => Object.assign({id: Number(k)}, list[k]));
+  const co = list.find(c => Number(c.id != null ? c.id : c.company_type) === Number(type));
+  let ps = co ? (co.positions || co.position || []) : []; if (!Array.isArray(ps)) ps = Object.keys(ps).map(k => Object.assign({name: k}, ps[k]));
+  const m = ps.find(p => /^manager$/i.test(String(p.ability || p.special_ability || "").trim()));
+  return m ? String(m.name || m.title || "").trim() : null;
+}
+async function newHireTrack(env, u, cid, d) {
+  const em = d && d.company_employees; if (!em || typeof em !== "object") return null;
+  const key = "nh:" + cid, rec = (await kvRead(env, key)) || {}, list = Object.entries(em).map(([id, e]) => Object.assign({id: String(id)}, e || {}));
+  const unrep = list.filter(nhUnreported), now = Date.now();
+  let changed = false;
+  // Torn's numbers arrived for someone estimated before -> record them once
+  for (const e of list) {
+    const r = rec[e.id]; if (!r || r.actual || nhUnreported(e)) continue;
+    const ef = e.effectiveness || {};
+    r.actual = {at: now, position: String(e.position || ""), total: num(ef.total), ws: num(ef.working_stats), settled: num(ef.settled_in), merits: num(ef.merits),
+      edu: num(ef.director_education), mgmt: num(ef.management), addiction: num(ef.addiction), inactivity: num(ef.inactivity)};
+    changed = true;
+    const same = r.actual.position === r.est.position;
+    await clog(env, cid, "newhire", 1, `New hire estimate: ${r.name} - estimated ${r.est.total} as ${r.est.position}, Torn ${r.actual.total}${same ? "" : " as " + r.actual.position}` +
+      ` (working stats ${r.est.ws} -> ${r.actual.ws ?? "?"}, management ${r.est.mgmt} -> ${r.actual.mgmt ?? 0}, merits ${r.actual.merits ?? 0}, addiction ${r.actual.addiction ?? 0})`);
+  }
+  if (unrep.length) {
+    const type = num(d.company && d.company.company_type) || u.company_type;
+    const reqs = await posReqs(env, type, u.pid), B = await wsBonus(env, u.pid), mr = await mgrRoleOf(env, type);
+    // the company's director education: the most common value among reported employees
+    const cnt = {}; list.filter(e => !nhUnreported(e)).forEach(e => { const v = num((e.effectiveness || {}).director_education); if (v != null) cnt[v] = (cnt[v] || 0) + 1; });
+    const edu = Number(Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0] || 0);
+    const wsOf = (e, pos) => { const r = reqs[pos]; if (!r || !(r.man || r.int || r.end)) return null; const st = {man: num(e.manual_labor) || 0, int: num(e.intelligence) || 0, end: num(e.endurance) || 0};
+      return ["man", "int", "end"].filter(k => r[k] > 0).reduce((t, k) => t + effStat(st[k], r[k], B.m), 0); };
+    // today's manager: the reported employee in the manager role with the highest total
+    let M = 0; if (mr) list.forEach(e => { if (e.position === mr && !nhUnreported(e)) M = Math.max(M, num((e.effectiveness || {}).total) || 0); });
+    for (const e of unrep) {
+      const pos = String(e.position || ""), w = wsOf(e, pos); if (w === null) continue;
+      const base = w + edu, mg = (mr && pos !== mr && M > 0) ? Math.min(NH_MG_CAP, Math.max(0, Math.ceil(NH_MG_K * M * (NH_MG_T - base)))) : 0;
+      const est = {at: now, position: pos, total: base + mg, ws: w, settled: 0, edu, mgmt: mg, manager: M};
+      const old = rec[e.id];
+      if (!old || old.actual) { rec[e.id] = {name: String(e.name || e.id), first: now, est}; changed = true; }
+      else if (old.est.total !== est.total || old.est.position !== pos) { old.est = est; changed = true; }
+    }
+  }
+  // keep NH_KEEP_DAYS
+  for (const [id, r] of Object.entries(rec)) if (now - (r.first || 0) > NH_KEEP_DAYS * 864e5) { delete rec[id]; changed = true; }
+  if (changed) await kvWrite(env, key, rec);
+  return rec;
+}
 async function effCheck(env, u, cid, day, d) {
   const em = d && d.company_employees; if (!em || typeof em !== "object") return null;
   const type = num(d.company && d.company.company_type) || u.company_type;
@@ -3006,7 +3074,7 @@ return {n:ds.length,income:s("income"),profit:s("profit"),customers:s("customers
    Overview revamp; the Overview is now drawn by ovTiles / ovBreakdown below) */
 function logRows(n){const box=el("div","rows");const L=(OV.log||[]).slice(0,n);if(!L.length)box.append(el("div","row dim","Nothing yet. The first entry appears at the next read."));
 L.forEach(x=>{const r=el("div","row"),m=el("div","m"),h=el("div");const wait=!x.ok&&/hadn't processed/.test(x.note||""),chk=!x.ok&&(x.kind==="effcheck"||x.kind==="education");   /* Dec 22 2026: + efficiency check / education entries (a difference is a note, not a failed read) */
-const KL={staff:"live reading",rating:"star rating",effcheck:"efficiency check",education:"education"};
+const KL={staff:"live reading",rating:"star rating",effcheck:"efficiency check",education:"education",newhire:"new hire estimate"};
 h.append(el("b",x.ok?"ok":wait||chk?"amber":"bad",x.ok?"OK":wait?"Waiting":chk?"Note":"Problem"),el("span","dim"," "+(KL[x.kind]||"daily read")+" · "+DT(x.at)+", "+T(x.at)));
 m.append(h,el("div","s",x.note||""));r.append(m);box.append(r)});return box}
 // the 30-day chart: income (faded amber) with net profit (green, red below 0) inside it; the axis carries its scale
@@ -3693,7 +3761,18 @@ const mgRole=()=>(AS&&AS.mgr&&AS.pos&&AS.pos[AS.mgr]&&asReqs(AS.mgr).length)?AS.
 function mgBonus(base,M){if(!(M>0)||base===null)return 0;return Math.min(MG_CAP,Math.max(0,Math.ceil(MG_K*M*(MG_T-base))))}
 const mgFixed=e=>(Number(e.settled)||0)+(Number(e.merits)||0)+(Number(e.edu)||0);
 const mgDeb=e=>(Number(e.addiction)||0)+(Number(e.inactivity)||0);
-const mgRest=e=>(e.eff==null?0:Number(e.eff))-((Number(e.ws)||0)+mgFixed(e)+(Number(e.mgmt)||0)+mgDeb(e));
+/* NEW HIRE ESTIMATES (Dec 28 2026, user: "This user is showing 0 effectiveness, because they are a new employee ... How
+   can we estimate their effectiveness in the currently set role in this case? Include estimated bonuses from management
+   or other factors." then "1. Both 2. Yes, but show that there is an estimated value ... Estimates are only there to
+   fill in the blank data before its actually received."). nhU = Torn hasn't reported them yet (total 0, no part of the
+   breakdown above 0). Their base = working stats from the equation (no Torn score to anchor to) + settled-in (0, or
+   full with the planning option) + the company's director education (nhEdu: the most common value among reported
+   employees); merits, addiction and inactivity unknown = 0; management by the rule. Shown as "~58" with an "est."
+   tag; Torn's real numbers replace it at the next update (the server records both: newHireTrack). */
+const nhU=e=>!!e&&!(Number(e.eff)>0)&&!["ws","settled","merits","edu","mgmt"].some(k=>Number(e[k])>0);
+function nhEdu(){const c={};((OV&&OV.employees)||[]).forEach(e=>{if(!nhU(e)&&e.edu!=null)c[e.edu]=(c[e.edu]||0)+1});return Number(Object.keys(c).sort((a,b)=>c[b]-c[a])[0]||0)}
+const nhCount=list=>(list||[]).filter(nhU).length;
+const mgRest=e=>nhU(e)?0:(e.eff==null?0:Number(e.eff))-((Number(e.ws)||0)+mgFixed(e)+(Number(e.mgmt)||0)+mgDeb(e));
 /* PLANNING OPTIONS (Dec 27 2026, user: "Include #6, 7, 8." / "Only 6,7,8. Deploy." with "Both on"): used by Suggested
    roster and Best manager (never by Current roster or the Estimate check, which stay Torn's own figures).
    #6 clean   - ignore addiction and inactivity: they're temporary, and the manager's debuffs would understate the bonus
@@ -3710,22 +3789,25 @@ const mgSettled=e=>MGO.settle?Math.max(Number(e.settled)||0,SETTLE_FULL):(Number
 const mgDebP=e=>MGO.clean?0:mgDeb(e);
 /* base effectiveness in position p: the reported working-stats score plus the equation's difference between p and the
    current role; real = Torn's settled-in as it is (the Estimate check), otherwise the planning options apply */
-function mgBaseIn(e,p,real){const tg=modelWs(e,p);if(tg===null)return null;const here=modelWs(e,e.position);
+function mgBaseIn(e,p,real){const tg=modelWs(e,p);if(tg===null)return null;if(nhU(e))return tg+(real?0:mgSettled(e))+nhEdu();const here=modelWs(e,e.position);
 return (here===null?tg:(Number(e.ws)||0)+(tg-here))+(real?Number(e.settled)||0:mgSettled(e))+(Number(e.merits)||0)+(Number(e.edu)||0)}
 /* the current manager(s): employees in the manager role; the one with the highest total counts ("Best one only").
    M = his real total (Estimate check); Mp = his total under the planning options */
-function mgNow(){const r=mgRole();if(!r||!OV||!OV.employees)return {M:0,Mp:0,who:null};let b=null;OV.employees.forEach(e=>{if(e.position===r&&(!b||(Number(e.eff)||0)>(Number(b.eff)||0)))b=e});
-const pr=b?mgProj(b,r,0,true,0):null;return {M:b?(Number(b.eff)||0):0,Mp:pr?pr.tot:(b?(Number(b.eff)||0):0),who:b}}
+function mgNow(){const r=mgRole();if(!r||!OV||!OV.employees)return {M:0,Mp:0,who:null};let b=null;const tot=e=>nhU(e)?(mgBaseIn(e,r,true)||0):(Number(e.eff)||0);
+OV.employees.forEach(e=>{if(e.position===r&&(!b||tot(e)>tot(b)))b=e});
+const pr=b?mgProj(b,r,0,true,0):null;return {M:b?tot(b):0,Mp:pr?pr.tot:(b?tot(b):0),who:b}}
 /* projected total of employee e in position p under a manager whose (planning) total is M (isMgr: e is the manager that
    counts - no bonus). Torn's own management figure is kept when nothing that sets it changes: same role, M equal to
    the real manager's real total (Mnow), same settled-in. */
 function mgProj(e,p,M,isMgr,Mnow){const base=mgBaseIn(e,p);if(base===null)return null;const r=mgRole();
-let b;if(isMgr||(r&&p===r))b=0;else if(p===e.position&&M===Mnow&&mgSettled(e)===(Number(e.settled)||0))b=Number(e.mgmt)||0;else b=mgBonus(base,M);
+let b;if(isMgr||(r&&p===r))b=0;else if(!nhU(e)&&p===e.position&&M===Mnow&&mgSettled(e)===(Number(e.settled)||0))b=Number(e.mgmt)||0;else b=mgBonus(base,M);
 return {tot:base+b+mgDebP(e)+mgRest(e),base,mg:b}}
+/* a new hire's estimate as Torn would show it today (settled-in 0, today's manager): the Current roster's "~58" */
+function nhReal(e){const r=mgRole(),n=mgNow(),w=modelWs(e,e.position);if(w===null)return null;const edu=nhEdu(),base=w+edu,isM=!!(r&&e.position===r),mg=isM?0:mgBonus(base,n.M);return {tot:base+mg,ws:w,edu,mg,mgr:n.who?(n.who.name||n.who.id):null}}
 /* each employee's planning "now": their current role under today's manager, with the planning options */
 function mgNowTot(e,n){const pr=mgProj(e,e.position,n.Mp,!!(n.who&&e===n.who),n.M);return pr?pr:{tot:e.eff==null?0:Number(e.eff),mg:Number(e.mgmt)||0}}
 /* today's estimate for the whole staff against Torn's real figures (the Estimate check tile) */
-function mgCheck(){const n=mgNow(),r=mgRole();if(!r||!n.who)return null;let est=0,rep=0;OV.employees.forEach(e=>{if(e===n.who||e.position===r)return;est+=mgBonus(mgBaseIn(e,e.position,true),n.M);rep+=Number(e.mgmt)||0});return {est,rep}}
+function mgCheck(){const n=mgNow(),r=mgRole();if(!r||!n.who)return null;let est=0,rep=0;OV.employees.forEach(e=>{if(e===n.who||e.position===r||nhU(e))return;est+=mgBonus(mgBaseIn(e,e.position,true),n.M);rep+=Number(e.mgmt)||0});return {est,rep}}
 /* the optimal roster under the plan; with no slots set yet it mirrors the current roster's shape (as the script).
    Dec 26 2026: management counted - when the plan has a manager slot, every eligible employee is tried as the manager
    (their total sets everyone's bonus) and the rest are assigned around them; the best overall arrangement wins. */
@@ -3830,21 +3912,24 @@ const c=asCfg(),plan=asBuild(),cur={};OV.employees.forEach(e=>{cur[e.position]=(
 const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am",L.staff_from==="staff"?"Live reading "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),
 el("span","dim",asViewer()?"Plan: "+ME.viewing.owner_name+"'s (changes here are only tried, never saved).":AS.plan?"Plan: your synced plan.":"Plan: none saved yet. Slots follow your current roster."));app.append(s0,mgOptsBar());
 if(plan&&plan.rows.length){const mv=plan.rows.filter(r=>r.to&&r.to!==r.from),gain=plan.totalNew-plan.totalNow,g=el("div","grid g4");
-g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Total eff now",fmt(plan.totalNow)),tile("Total eff suggested",fmt(plan.totalNew),"ok"),tile("Change",(gain>=0?"+":"")+fmt(gain),gain>=0?"ok":"bad"));app.append(g);
+const nhN=nhCount(OV.employees),nhS=nhN?"incl. "+nhN+" estimate"+(nhN===1?"":"s"):"";   /* Dec 28 2026: totals include new hires' estimates, and say so */
+g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Total eff now",(nhN?"~":"")+fmt(plan.totalNow),"",nhS),tile("Total eff suggested",(nhN?"~":"")+fmt(plan.totalNew),"ok",nhS),tile("Change",(gain>=0?"+":"")+fmt(gain),gain>=0?"ok":"bad"));app.append(g);
 /* Dec 26 2026: management line ("Mgmt column + total line") - the estimated bonus total now and after, and who manages */
 if(plan.mgRole){const ms=el("div","strip"),dm=plan.mgNew-plan.mgNow;ms.append(el("span","tag am","Estimate"));
 const tx=el("span","dim","Management bonus "+plan.mgNow+" → ");tx.append(el("b",dm>0?"ok":dm<0?"bad":"","" +plan.mgNew),document.createTextNode(plan.mgr?" · "+plan.mgRole+": "+plan.mgr+(plan.mgSlots>1?" (only the best manager is counted)":""):" · no "+plan.mgRole+" in this plan, so no bonus"));ms.append(tx);app.append(ms)}
 const h=el("h2","","Assignment ");h.append(el("span","tag am",mv.length?mv.length+" move"+(mv.length===1?"":"s"):"already optimal"));app.append(h);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th>"+(plan.mgRole?"<th class='hide-s'>Mgmt</th>":"")+"<th>Eff after</th><th>Δ</th></tr>";
 plan.rows.slice().sort((a,b)=>(b.delta==null?-1e9:b.delta)-(a.delta==null?-1e9:a.delta)).forEach(r=>{const id=String(r.id),pin=c.pins[id]||"",moved=r.to&&r.to!==r.from,tr=el("tr");
-const nm=el("td","l",r.name);nm.append(el("span","sub show-s","from "+r.from+(plan.mgRole&&r.mgNew!==null&&(r.mgNow||r.mgNew)?" · mgmt "+(r.mgNew===r.mgNow?r.mgNow:r.mgNow+"→"+r.mgNew):"")));
+const nm=el("td","l",r.name),isNew=nhU(OV.employees.find(e=>String(e.id)===String(r.id)));if(isNew){const tg=el("span","tag am","est.");tg.style.marginLeft="6px";nm.append(tg)}
+nm.append(el("span","sub show-s","from "+r.from+(plan.mgRole&&r.mgNew!==null&&(r.mgNow||r.mgNew)?" · mgmt "+(r.mgNew===r.mgNow?r.mgNow:r.mgNow+"→"+r.mgNew):"")));
 const sel=el("select",moved?"mv":"");sel.setAttribute("aria-label","Position for "+r.name);const o0=el("option","",(r.to?r.to:"unassigned")+" — auto");o0.value="";sel.append(o0);
 ps.forEach(p=>{const o=el("option","","force: "+p);o.value=p;if(pin===p)o.selected=true;sel.append(o)});
 sel.onchange=()=>{const pl=asPlanCopy();if(sel.value)pl.pins[id]=sel.value;else delete pl.pins[id];asSave(pl)};
 const tc=el("td","l");tc.append(sel);if(pin)tc.append(el("span","tag","forced"));
 const dl=el("td",(r.delta||0)>0?"ok":(r.delta||0)<0?"bad":"dim",r.delta===null?"—":(r.delta>0?"+":"")+fmt(r.delta));
 const mc=el("td","hide-s "+(r.mgNew===null?"dim":r.mgNew>r.mgNow?"ok":r.mgNew<r.mgNow?"bad":"dim"),r.mgNew===null?"—":r.mgNew===r.mgNow?String(r.mgNow):r.mgNow+" → "+r.mgNew);
-tr.append(nm,el("td","hide-s l",r.from),tc,el("td","hide-s",fmt(r.nowEff)));if(plan.mgRole)tr.append(mc);tr.append(el("td","",r.newEff===null?"—":fmt(r.newEff)),dl);t.append(tr)});w.append(t);app.append(w);
+const nwc=el("td","hide-s",(isNew?"~":"")+fmt(r.nowEff)),afc=el("td","",r.newEff===null?"—":(isNew?"~":"")+fmt(r.newEff));if(isNew){nwc.style.cssText=afc.style.cssText="font-style:italic;color:#f0c060"}
+tr.append(nm,el("td","hide-s l",r.from),tc,nwc);if(plan.mgRole)tr.append(mc);tr.append(afc,dl);t.append(tr)});w.append(t);app.append(w);
 if(plan.unassigned.length)app.append(el("p","bad","Unassigned (more employees than slots): "+plan.unassigned.join(", ")))}
 else app.append(el("p","dim","Set at least one role slot below to get a suggested roster."));
 if(ASMSG)app.append(el("p",/^Couldn|^Those/.test(ASMSG)?"bad":"dim",ASMSG));
@@ -3886,7 +3971,7 @@ const r=mgRole();if(!r){app.append(el("p","dim","This company type has no manage
 const n=mgNow(),cur=n.who,base=OV.employees.reduce((t,e)=>t+mgNowTot(e,n).tot,0),sg=v=>v>0?"+"+v:v<0?"−"+(-v):"0";
 const sc=OV.employees.map(e=>bmScen(e,cur,n.M)).filter(Boolean);if(!sc.length){app.append(el("p","dim","No employee data to compare yet."));return}
 const best=sc.slice().sort((a,b)=>b.tot-a.tot)[0],next=sc.filter(x=>x!==best).sort((a,b)=>b.tot-a.tot)[0],now=cur?sc.find(x=>x.c===cur):null,chk=mgCheck();
-const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am","Estimate"),el("span","dim","from the "+(L.staff_from==="staff"?"live reading "+T(L.staff_at):"daily record "+(L.day?md(L.day):""))+" · "+(cur?"each candidate swaps roles with "+(cur.name||cur.id)+", everyone else keeps their role.":"no "+r+" today: each candidate moves into the role, everyone else stays.")));app.append(s0,mgOptsBar());
+const L=OV.latest||{},s0=el("div","strip");s0.append(el("span","tag am","Estimate"),el("span","dim","from the "+(L.staff_from==="staff"?"live reading "+T(L.staff_at):"daily record "+(L.day?md(L.day):""))+" · "+(cur?"each candidate swaps roles with "+(cur.name||cur.id)+", everyone else keeps their role.":"no "+r+" today: each candidate moves into the role, everyone else stays.")+(nhCount(OV.employees)?" Includes "+nhCount(OV.employees)+" new hire estimate"+(nhCount(OV.employees)===1?"":"s")+" (est.).":"")));app.append(s0,mgOptsBar());
 const g=el("div","grid g3");
 g.append(tile(r+" now",cur?String(cur.name||cur.id):"None","",cur?"adds "+(now?now.mg:0)+" management points":"no management bonus today"),
 tile("Best manager",String(best.c.name||best.c.id),"ok",best.c===cur?(next?"keep · next best "+(next.c.name||next.c.id)+" "+sg(next.tot-base):"keep"):sg(best.tot-base)+" company eff"),
@@ -3897,7 +3982,7 @@ const w=el("div","tw");w.style.marginTop="12px";const t=el("table"),hr=el("tr");
 [["name","Candidate","l"],["role","Role now","l hide-s"],["M","As manager","hide-s"],["mg","Mgmt pts",""],["tot","Company eff",""],["d","vs now",""]].forEach(h=>{const th=el("th",h[2],h[1]+(BMS.k===h[0]?(BMS.d<0?" ▼":" ▲"):""));th.style.cursor="pointer";if(BMS.k===h[0])th.style.color="#f0c060";
 th.onclick=()=>{if(BMS.k===h[0])BMS.d=-BMS.d;else BMS={k:h[0],d:h[0]==="name"||h[0]==="role"?1:-1};draw()};hr.append(th)});t.append(hr);
 sc.forEach(x=>{const nm=String(x.c.name||x.c.id),open=BMO===nm,tr=el("tr"),d=x.tot-base;tr.style.cursor="pointer";if(open)tr.style.background="#2a2414";
-const c0=el("td","l");c0.append(el("b","",nm));if(x.c===cur)c0.append(el("span","tag","now"));if(x===best){const b2=el("span","tag ok","best");b2.style.marginLeft="6px";c0.append(b2)}
+const c0=el("td","l");c0.append(el("b","",nm));if(nhU(x.c)){const ne=el("span","tag am","est.");ne.style.marginLeft="6px";c0.append(ne)}if(x.c===cur)c0.append(el("span","tag","now"));if(x===best){const b2=el("span","tag ok","best");b2.style.marginLeft="6px";c0.append(b2)}
 c0.append(el("span","sub show-s",(x.c.position||"—")+" · "+x.M+" as mgr"));
 tr.append(c0,el("td","l dim hide-s",x.c.position||"—"),el("td","hide-s",String(x.M)),el("td","amber","+"+x.mg),el("td","",fmt(x.tot)),el("td",d>0?"ok":d<0?"bad":"dim",d===0?"—":sg(d)));
 tr.onclick=()=>{BMO=open?null:nm;draw()};t.append(tr);
@@ -3913,11 +3998,16 @@ function drawEmployees(){app.append(empSwitch());if(EV==="suggested"){drawSugges
 const L=OV.latest||{};const s=el("div","strip");
 s.append(el("span","tag am",L.staff_from==="staff"?"Live reading "+T(L.staff_at):"Daily record "+(L.day?md(L.day):"")),el("span","dim",(L.trains_left==null?"":L.trains_left+" trains left · ")+"working stats and effectiveness as Torn showed them then."));app.append(s);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th>Position</th><th>Eff</th><th class='hide-s'>Manual</th><th class='hide-s'>Intelligence</th><th class='hide-s'>Endurance</th><th>Wage</th><th class='hide-s'>Days</th><th class='hide-s'>Addiction</th><th class='hide-s'>Inactivity</th></tr>";
-OV.employees.slice().sort((a,b)=>(b.eff||0)-(a.eff||0)).forEach(e=>{const tr=el("tr"),ef=el("td","",e.eff==null?"—":String(e.eff));ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
+/* Dec 28 2026: new hires Torn hasn't reported yet show an estimate ("~58", New · est.) - needs the position requirements */
+const anyNew=OV.employees.some(nhU);if(anyNew&&!AS&&!ASLOAD)asLoad();
+const effOf=e=>{if(!nhU(e))return e.eff||0;const x=AS?nhReal(e):null;return x?x.tot:0};
+OV.employees.slice().sort((a,b)=>effOf(b)-effOf(a)).forEach(e=>{const tr=el("tr"),nw=nhU(e),x=nw&&AS?nhReal(e):null,ef=el("td","",nw?(x?"~"+x.tot:"…"):e.eff==null?"—":String(e.eff));
+if(nw){ef.style.color="#f0c060";ef.style.fontStyle="italic";if(x)ef.title="Estimate until Torn's first update: working stats "+x.ws+" + education "+x.edu+" + management ~"+x.mg+(x.mgr?" (from "+x.mgr+")":"")+"; merits and addiction unknown (0)"}else ef.style.color=effCol(e.eff);ef.style.fontWeight="700";
 const neg=v=>{const c=el("td","hide-s",v?String(v):"0");if(v)c.className="hide-s bad";return c};
-tr.append(el("td","",e.name),el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
+const nc=el("td","",e.name);if(nw){const tg=el("span","tag am","New · est.");tg.style.marginLeft="6px";nc.append(tg);if(x)nc.append(el("span","sub","stats "+x.ws+" · edu "+x.edu+" · mgmt ~"+x.mg+" · merits / addiction not known yet"))}
+tr.append(nc,el("td","dim",e.position),ef,el("td","hide-s",fmt(e.man)),el("td","hide-s",fmt(e.int)),el("td","hide-s",fmt(e.end)),el("td","",ms(e.wage)),el("td","hide-s",fmt(e.days)),neg(e.addiction),neg(e.inactivity));t.append(tr)});
 w.append(t);app.append(w);
-const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."));
+const wt=OV.employees.reduce((a,e)=>a+(e.wage||0),0);app.append(el("p","dim",OV.employees.length+" employees · wages "+money(wt)+" a day. Wage changes count from the next daily report."+(anyNew?" New · est. = Torn hasn't reported that employee's effectiveness yet; the estimate is working stats from the equation + your education + the estimated management bonus (settled-in 0; merits and addiction unknown). Torn's numbers replace it at the next update.":"")));
 /* Dec 25 2026: role composition moved here from Rankings (user: "Move to Employees tab.") */
 const rh=el("h2","","Role composition ");rh.append(el("span","dim","companies just above you"));app.append(rh,benchCard())}
 function drawCollection(){const m=ME.me,V=ME.viewing,c=V?{id:V.company_id}:m.company,on=V?!(ME.warning&&(ME.warning.kind==="key"||ME.warning.kind==="level")):m.key.state==="ok",nr=nextRun(),L=(OV&&OV.latest)||{};
