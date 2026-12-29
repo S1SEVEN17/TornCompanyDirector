@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.16.0
+// @version      0.16.1
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, hiring, finance, rankings and stock. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -53,6 +53,9 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.16.1 (Dec 29 2026): FIX - buttons that save a choice (Suggested roster slots / priority / Match current /
+ *     Reset, Finance Daily / Weekly / All time, ...) did nothing when the device's storage was full: every save is now
+ *     also kept for the page, so they always work; a save that can't be stored is logged in Settings > Debug.
  *   - 0.16.0 (Dec 28 2026): NEW HIRE ESTIMATES - an employee Torn hasn't reported yet (effectiveness 0, no breakdown)
  *     shows an estimate until the next update: working stats from the equation + settled-in + your education + the
  *     estimated management bonus (merits / addiction unknown). Current roster: "~58" with New · est.; Suggested roster
@@ -158,13 +161,22 @@
         'planPoolSrc', 'salaryPlan', 'stockAlertSeen']);
     let HUB_VIEW = 0;
     const sk = k => (HUB_VIEW && VIEW_KEYS.has(k)) ? k + '@' + HUB_VIEW : k;
+    // 0.16.1 PAGE COPY OF EVERY SAVE (Dec 29 2026). User: "Roster tab buttons on the suggested roster page do not work."
+    // and "Finance tab for daily/weekly/all time buttons don't work either." Those buttons save a choice and redraw from
+    // the saved value; when the device's storage is full (Torn PDA keeps script values in the page's own storage, which
+    // Torn shares) the save fails, so the redraw read the old value and nothing seemed to happen. Every save is now
+    // also kept for this page (_memSet, as JSON so later edits to the object don't leak in), and store.get reads that
+    // first: buttons always work, and a save that can't be stored is logged once (Settings > Debug) instead of silent.
+    const _memSet = Object.create(null);
+    let _saveFailLogged = false;
     function storeDelName(n) {   // deletes one stored name exactly as given (no company suffix added)
-        try { if (hasGM.del) { GM_deleteValue(GMK(n)); if (!IS_PDA) GM_deleteValue(n); } } catch (e) {}   // plain name: desktop leftovers only (0.5.1)
+        delete _memSet[n];        try { if (hasGM.del) { GM_deleteValue(GMK(n)); if (!IS_PDA) GM_deleteValue(n); } } catch (e) {}   // plain name: desktop leftovers only (0.5.1)
         try { localStorage.removeItem('TCD_' + n); } catch (e) {}
     }
     const store = {
         get(k, d) {
             const n = sk(k);   // 0.8.0: a shared company's copy has its own name
+            if (_memSet[n] !== undefined) { try { return JSON.parse(_memSet[n]); } catch (e) {} }   // 0.16.1: this page's own save
             try {
                 if (hasGM.get) {
                     const v = GM_getValue(GMK(n), undefined); if (v !== undefined) return v;
@@ -178,11 +190,15 @@
             // Write to ONE backing store, not both — dual writes doubled the footprint
             // of large keys like history for no benefit.
             let ok = false;
+            try { _memSet[n] = v === undefined ? undefined : JSON.stringify(v); } catch (e) { delete _memSet[n]; }   // 0.16.1
             try { if (hasGM.set) { GM_setValue(GMK(n), v); ok = true; } } catch (e) {}
             if (!ok) {
-                try { localStorage.setItem('TCD_' + n, JSON.stringify(v)); ok = true; }
+                try { localStorage.setItem('TCD_' + n, JSON.stringify(v)); ok = true;
+                    // 0.16.1: the GM save failed but this one worked - drop the old GM copy so the next page reads this one
+                    try { if (hasGM.del) GM_deleteValue(GMK(n)); } catch (e2) {} }
                 catch (e) { if (e && /quota/i.test(e.name + e.message)) pruneForQuota(k); }
             }
+            if (!ok && !_saveFailLogged) { _saveFailLogged = true; try { setTimeout(() => logErr('save', new Error('This device\'s storage is full - choices work on this page but may not be kept after a reload'), k), 0); } catch (e) {} }
             invalidateModelCache(k);
             return ok;   // TCD 0.5.3: callers that must know (the History copy) check this
         },
@@ -268,7 +284,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.16.0';
+        return '0.16.1';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
