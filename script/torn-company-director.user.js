@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.16.1
+// @version      0.16.2
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, hiring, finance, rankings and stock. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -53,6 +53,9 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.16.2 (Dec 29 2026): HISTORY FROM THE HUB ONLY - History is never saved on the device; each page reads the
+ *     Hub's days when a tab needs them. Copies saved by earlier versions are deleted (frees space, mostly on Torn PDA).
+ *     The "Don't save History on this device" setting is gone (always on).
  *   - 0.16.1 (Dec 29 2026): FIX - buttons that save a choice (Suggested roster slots / priority / Match current /
  *     Reset, Finance Daily / Weekly / All time, ...) did nothing when the device's storage was full: every save is now
  *     also kept for the page, so they always work; a save that can't be stored is logged in Settings > Debug.
@@ -284,7 +287,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.16.1';
+        return '0.16.2';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -1203,8 +1206,20 @@
     // TCD 0.6.0 "History without saving on the device" (user, Dec 7 2026, suggestion 4: "Yes"). A setting on this
     // device ('histHubOnly'): no History copy is saved here; the Hub's days are fetched into memory the first time a
     // page needs them (History, Employee, Finance, Advisor) and kept for that page only.
-    function histHubOnly() { return store.get('histHubOnly', false) === true; }
+    // 0.16.2 HUB HISTORY ONLY (Dec 29 2026). User: "Only keep the hub history. Dont hold it locally." History is never
+    // saved on any device now (the old "Don't save History on this device" setting is always on and gone from
+    // Settings): each page fetches the Hub's days into memory when a tab needs them. Any copy saved by an earlier
+    // version is deleted the first time each company's history is read on a page (histDropLocal), freeing that space.
+    function histHubOnly() { return true; }
+    const _histDropped = Object.create(null);
+    function histDropLocal() {
+        const n = sk('history'); if (_histDropped[n]) return; _histDropped[n] = true;
+        try { store.del('history'); store.del('hubHistMeta'); store.del('histHubOnly'); } catch (e) {}
+        // leftovers in this browser's storage under any company's name (desktop builds that saved there)
+        try { Object.keys(localStorage).forEach(k => { if (/^TCD_(history|hubHistMeta)(@|$)/.test(k)) localStorage.removeItem(k); }); } catch (e) {}
+    }
     function loadHistory() {
+        histDropLocal();
         const h = _histMem || (histHubOnly() ? {} : store.get('history', {})) || {};
         // Nothing here yet but signed in: fetch the Hub's days once per page (0.6.0: moved here from the History tab
         // so every tab that reads history gets them), then paint again.
@@ -1221,6 +1236,7 @@
     // Those aren't full captures, so drop them and rebuild affected weekly rollups.
     (function purgeBackfilled() {
         try {
+            if (histHubOnly()) return;   // 0.16.2: no local History copy to clean
             const h = store.get('history', {});
             const partials = Object.keys(h).filter(k => h[k] && h[k].partial);
             if (!partials.length) return;
@@ -1419,6 +1435,8 @@
     // Emergency valve: if localStorage refuses a write, shed the heaviest history
     // detail (oldest news first, then oldest days) and let the next write retry.
     function pruneForQuota(key) {
+        // 0.16.2: History isn't kept on the device any more, so a full store drops any old copy instead of rewriting it
+        if (histHubOnly()) { try { storeDelName(sk('history')); storeDelName(sk('hubHistMeta')); } catch (e) {} return; }
         try {
             const h = store.get('history', {});
             const days = Object.keys(h).filter(k => !h[k].weekly).sort();
@@ -3244,7 +3262,7 @@
             if (W) add('this week ' + moneyShort(W.profitSum) + ' so far', W.profitSum >= 0 ? 'good' : 'bad');
         } else if (tab === 'settings') {
             // (who is signed in is the first section right below, so the line is about this device instead)
-            if (histHubOnly()) add('History not saved on this device');
+            if (histHubOnly()) add('History read from the Hub');
             else { const h = loadHistory(); const n = Object.keys(h).filter(k => !h[k].weekly).length; add('History: ' + n + ' day' + (n === 1 ? '' : 's') + ' saved on this device'); }
             add(hubViewing() ? 'Director\'s settings' : 'Settings sync ' + (hubSyncOn() ? 'on' : 'off'));   // 0.8.0
         }
@@ -7576,15 +7594,12 @@
             <div id="tcd-debug-out"></div>
 
             <div class="tcd-h">Storage on this device</div>
+            <div class="tcd-note" style="margin-bottom:8px;">History isn't saved on this device: the Hub keeps every day, and each page reads them from the Hub when a tab needs them.</div>
             <div class="tcd-row" style="align-items:center;">
-                <label class="tcd-note" style="flex:1;">History days kept on this device<div style="color:#8a8a94;font-size:10px;">The Hub keeps every day; this caps the copy here. 0 = all. Default 120.</div></label>
+                <label class="tcd-note" style="flex:1;">History days read from the Hub<div style="color:#8a8a94;font-size:10px;">The newest days each page loads from the Hub. 0 = all. Default 120.</div></label>
                 <input class="tcd-input" id="tcd-histdays" type="number" min="0" max="3650" value="${Number(settings.historyDays) >= 0 ? Number(settings.historyDays) : 120}" style="flex:0 0 90px;">
                 <button class="tcd-btn ghost" id="tcd-histdays-save">Apply</button>
             </div>
-            <label class="tcd-row" style="align-items:center;margin-top:8px;cursor:pointer;">
-                <input type="checkbox" id="tcd-histhub" ${histHubOnly() ? 'checked' : ''} style="flex:none;">
-                <span class="tcd-note" style="flex:1;">Don't save History on this device<div style="color:#8a8a94;font-size:10px;">The days are fetched from the Hub when a tab needs them and kept for that page only. Frees space on Torn PDA; History takes a moment to fill on each visit.</div></span>
-            </label>
             <div id="tcd-storage-out"></div>
 
             <div class="tcd-row" style="margin-top:14px;gap:8px;flex-wrap:wrap;">
