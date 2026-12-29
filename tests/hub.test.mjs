@@ -1022,7 +1022,7 @@ ok(homeT.includes("const nhU=e=>") && homeT.includes('"New · est."') && homeT.i
   const kr = await post("/api", {s: f1.session, op: "recruits", emp: "all", contacted: "all"}), a1 = kr.rows.find(x => x.id === 5001);
   ok(a1 && a1.chk && a1.chk.stats && a1.chk.stats.trains === 42 && a1.chk.last_action.status === "Idle" && a1.chk.at === k1.at, "check now: the result is kept and comes back with the player list (after a refresh)");
 }
-ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"') && homeT.includes('grp("Hidden",seg("hidden"'), "page: City job filter, Check now, Active N/14 days");
+ok(homeT.includes('["city","City job"]') && homeT.includes('api("recruit_check",{id:p.id})') && homeT.includes('"Active "+p.active+"/"+RC.act_of+" days"') && homeT.includes('row("Company history",[["Trains received"') && homeT.includes(".rck{") && homeT.includes("<th>Average weekly</th>") && homeT.includes('row("Dropping a star"') && homeT.includes('grp("Hidden",seg("hidden"') && homeT.includes('"daily income added up, "+span+sameD'), "page: City job filter, Check now, Active N/14 days");
 
 // 7b. FactionRecruits (Dec 28 2026): the faction Hub's read-only link to the saved player list (service binding)
 {

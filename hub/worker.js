@@ -3761,7 +3761,7 @@ cols.append(L,Rt);app.append(cols)}
    first report up to the Hub's first record still can't be totalled (it had a report the Hub didn't read).
    Markers: the change against the day before and the same weekday a week earlier (daily), and against the 7 days
    ending 1 / 2 / 3 weeks earlier (weekly). Green = better for the company (income up, expenses down). */
-const OVW=4; // weeks on the weekly tiles: these 7 days + the 3 weeks before
+const OVW=4; // weeks on the weekly tiles: this Monday-Sunday week (so far) + the 3 weeks before
 function ovDay(k){const s=OV.days.find(x=>x.day===k);if(!s||s.income==null)return null;const b=BK[k],known=b&&!b.loading&&!b.missing;
 const bought=known?b.boughtTotal:null,ok=known&&bought!=null,exp=(s.wages||0)+(s.ads||0)+(bought||0);
 return {day:k,income:s.income,weekly:s.weekly,customers:s.customers,pop:s.pop,totEff:s.totEff,avgEff:s.avgEff,staff:s.staff,wages:s.wages,ads:s.ads,bought,exp:ok?exp:null,net:ok?s.income-exp:null,loading:!known&&!(b&&b.missing)}}
@@ -3776,10 +3776,18 @@ const sig=x=>(x.staff||[]).map(e=>e.name+"|"+e.wage).sort().join(";");
 if(sig(A)!==sig(B))return {day:k,unfillable:"employees or wages differ on "+md(bf.day)+" and "+md(af.day)};
 if(A.ads!==B.ads)return {day:k,unfillable:"the ad budget differs on "+md(bf.day)+" and "+md(af.day)};
 return {day:k,filled:true,wages:A.wages,ads:A.ads,exp:(A.wages||0)+(A.ads||0),from:[bf.day,af.day]}}
-function ovWeek(w){const end=addD(selDay(),-7*w),ks=[];for(let i=6;i>=0;i--)ks.push(addD(end,-i));
-const ds=ks.map(k=>ovDay(k)||ovFill(k)),miss=ds.filter(x=>x.unfillable),filled=ds.filter(x=>x.filled),e=ds[6],all=!miss.length&&ds.every(x=>x.exp!=null);
-const exp=all?ds.reduce((t,x)=>t+x.exp,0):null,inc=e&&e.weekly!=null?e.weekly:null;
-return {end,start:ks[0],income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss:miss.map(x=>x.day),why:miss.map(x=>md(x.day)+" not recorded ("+x.unfillable+")"),filled,loading:ds.some(x=>x&&x.loading)}}
+/* Dec 29 2026 CALENDAR WEEK - user: "This week should be the current week that we are working on, not the previous weeks
+   data included. Starting Monday - Sunday." The week is Monday to Sunday around the picked day, counted up to that day
+   (n = days so far); income and expenses are each day's figures added up (no longer Torn's rolling 7-day weekly). Earlier
+   weeks (w = 1..3) use the same days of their week (Mon to the same weekday), so the % changes compare like with like.
+   A day with no record: expenses can still come from ovFill (before the first report: $0 income too), but its income
+   can't be worked out, so the income and net are "—" with the reason. */
+function ovWeek(w){const D=selDay(),dow=(new Date(D+"T12:00:00Z").getUTCDay()+6)%7,start=addD(D,-dow-7*w),n=dow+1,ks=[];for(let i=0;i<n;i++)ks.push(addD(start,i));
+const ds=ks.map(k=>ovDay(k)||ovFill(k)),miss=ds.filter(x=>x.unfillable),filled=ds.filter(x=>x.filled),all=!miss.length&&ds.every(x=>x.exp!=null);
+const noInc=ds.filter(x=>!x.unfillable&&!x.loading&&x.income==null&&!x.before),incOk=!miss.length&&!noInc.length&&ds.every(x=>x.income!=null||x.before);
+const exp=all?ds.reduce((t,x)=>t+x.exp,0):null,inc=incOk?ds.reduce((t,x)=>t+(x.income||0),0):null;
+return {start,end:addD(start,6),last:ks[n-1],n,income:inc,exp,net:inc!=null&&exp!=null?inc-exp:null,miss:miss.map(x=>x.day).concat(noInc.map(x=>x.day)),
+why:miss.map(x=>md(x.day)+" not recorded ("+x.unfillable+")").concat(noInc.map(x=>md(x.day)+" not recorded (its income isn't known)")),filled,loading:ds.some(x=>x&&x.loading)}}
 /* one marker: the % change from an earlier figure; "—" when that figure isn't stored */
 function chip(lbl,cur,prev,goodUp){const c=el("span","chip");if(cur==null||prev==null||prev===0){c.textContent=lbl+" —";c.title="No stored figure to compare with";return c}
 const p=(cur-prev)/Math.abs(prev)*100,up=p>=0.05,dn=p<=-0.05;c.textContent=(up?"▲ ":dn?"▼ ":"= ")+(up||dn?Math.abs(p).toFixed(1)+"% ":"")+lbl;
@@ -3801,16 +3809,18 @@ ovTile("Net daily income",d0.net,d0.net>=0?"ok":"bad",[chip(y,d0.net,d1&&d1.net,
 const g1b=el("div","ovk two"),num1=(k,v,sub)=>{const t=el("div","tile ovt sm");t.append(el("div","k",k),el("div","v",v==null?"—":fmt(v)));if(sub)t.append(el("div","s",sub));return t};
 g1b.append(num1("Popularity",d0.pop,"Torn's figure on the report"),num1("Total effectiveness",d0.totEff,d0.avgEff!=null?"all employees added up · average "+d0.avgEff+(d0.staff!=null?" across "+d0.staff:""):"all employees added up"));
 const W=[];for(let w=0;w<OVW;w++)W.push(ovWeek(w));const w0=W[0],wl=j=>j===1?"vs last week":"vs "+j+" weeks ago";
-const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);return c});
+const span=w0.n===7?"Mon – Sun":w0.n===1?"Mon":"Mon – "+wd(w0.last);
+const ch=(f,good)=>W.slice(1).map((x,i)=>{const c=chip(wl(i+1),w0[f],x[f],good);if(x[f]==null&&x.miss.length)c.title=missTxt(x.miss);else if(x[f]!=null)c.title=(w0.n<7?span+" of that week ("+md(x.start)+" – "+md(x.last)+"): ":md(x.start)+" – "+md(x.end)+": ")+money(x[f]);return c});
 const fB=w0.filled.filter(x=>x.before),fN=w0.filled.filter(x=>!x.before);
 const fillTxt=[fB.length?"The company started "+(OV.created_at?T(OV.created_at)+" on ":"")+md(OV.created)+", first report "+md(OV.first_report)+" - "+fB.map(x=>md(x.day)).join(", ")+" had no report, so $0":"",
 fN.length?fN.map(x=>md(x.day)).join(", ")+" not recorded - "+(fN.length>1?"their":"its")+" wages and ads are the same on the records either side, so those are used":""].filter(Boolean).join(" · ");
 const g2=el("div","ovk"),why=w0.loading?"Loading…":w0.miss.length?w0.why.join(" · ")+" - can't be totalled":fillTxt;
-g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),"Torn's rolling 7 days"),
-ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"the same 7 days added up"),
+const sameD=w0.n<7?" · compared with "+span+" of earlier weeks":"";
+g2.append(ovTile("Weekly income",w0.income,"amber",ch("income",true),why||"daily income added up, "+span+sameD),
+ovTile("Weekly expenses",w0.exp,"bad",ch("exp",false),why||"daily expenses added up, "+span),
 ovTile("Net weekly income",w0.net,w0.net>=0?"ok":"bad",ch("net",true),why||"weekly income − weekly expenses"));
 const h1=el("h2","",late?"Today ":"Day ");h1.append(el("span","dim",wd(D)+" "+md(D)+" report"));
-const h2=el("h2","",late?"This week ":"Week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)));
+const h2=el("h2","",late?"This week ":"Week ");h2.append(el("span","dim",md(w0.start)+" – "+md(w0.end)+(w0.n<7?" · "+w0.n+" of 7 days":"")));
 /* Dec 19 2026 ("Add a total net income for all recorded data on the overview."): every stored day added up (op overview
    "total"); days the Hub has no record of aren't in it */
 box.append(h1,g1,g1b,h2,g2);return box}
