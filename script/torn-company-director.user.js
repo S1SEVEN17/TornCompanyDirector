@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Company Director
 // @namespace    TornCompanyDirector
-// @version      0.16.2
+// @version      0.16.3
 // @description  Company director's console backed by the Torn Company Director Hub: roster and effectiveness, training planner, advisor, hiring, finance, rankings and stock. Live from Torn when you refresh, with the Hub's daily records and hourly backups behind it. For directors and the players they share their company with (read-only). Desktop + Torn PDA.
 // @author       Chris5295 [974757]
 // @downloadURL  https://update.greasyfork.org/scripts/609468/Torn%20Company%20Director.user.js
@@ -53,6 +53,9 @@
  *     The Hub's daily efficiency check runs in the background only (no panel - user, Dec 22 2026: "I dont want the
  *     efficiency check panel, just run an occasional check and determine if the equation remains true").
  *     See effPerStat.
+ *   - 0.16.3 (Dec 31 2026): TRAINS TO THE BOOSTED CAP - trains remaining (Training "Meets requirements", Advisor, tab
+ *     summaries) count to the point where stat x 1.2 (HR Management bonus, when verified) reaches the requirement,
+ *     as TornW3B does. "Below requirements" still uses the base requirement and the reported stat.
  *   - 0.16.2 (Dec 29 2026): HISTORY FROM THE HUB ONLY - History is never saved on the device; each page reads the
  *     Hub's days when a tab needs them. Copies saved by earlier versions are deleted (frees space, mostly on Torn PDA).
  *     The "Don't save History on this device" setting is gone (always on).
@@ -287,7 +290,7 @@
     // the literal is the fallback for PDA and for grants that don't expose GM_info.
     const SCRIPT_VERSION = (() => {
         try { if (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) return String(GM_info.script.version); } catch (e) {}
-        return '0.16.2';
+        return '0.16.3';
     })();
     // "1.10.0" vs "1.9.2" -> 1 / 0 / -1, compared part by part as numbers so 10 > 9.
     function verCmp(a, b) {
@@ -1975,16 +1978,23 @@
     // if they train in `trainingPos` (which decides which stat gets +50 vs +25). Each
     // train advances both stats at once, so the total is the max across home-required
     // stats. Returns Infinity if the training role can't raise a still-deficient stat.
+    // 0.16.3 BOOSTED CAP (Dec 31 2026). User: "Use the boosted cap, like TornW3B when determining trains remaining for
+    // the Company Director script and HUB." A required stat counts as reached once stat x wsBonusM() (the 20% HR
+    // Management bonus, when verified) is at the requirement - the point where that stat's part of the equation hits
+    // its 45 cap. So the target base stat is ceil(req / m): Sales Executive 83,000 Int with x1.2 -> 69,167, and an
+    // employee at 69,093 is 2 trains (+50 each) away, as TornW3B shows. The "below requirements" flag itself still
+    // uses Torn's base requirement and the reported stat (user, Dec 22) - only the trains-remaining count changed.
     function trainsToMeetHomeReqs(emp, homePos, trainingPos) {
         const homeReqs = reqStatsFor(homePos);
         if (!homeReqs.length) return null;
+        const m = wsBonusM(), target = req => Math.ceil(req / m - 1e-9);
         const tReqs = reqStatsFor(trainingPos || homePos);
         const gainOf = stat => (tReqs[0] && stat === tReqs[0].stat) ? TRAIN_PRIMARY
             : (tReqs[1] && stat === tReqs[1].stat) ? TRAIN_SECONDARY : 0;
         let maxTrains = 0, reachable = true;
         const parts = homeReqs.map(r => {
             const sv = Number(emp[STAT_FIELD[r.stat]] || 0);
-            const deficit = Math.max(0, r.req - sv);
+            const deficit = Math.max(0, target(r.req) - sv);   // 0.16.3: to the boosted cap
             if (deficit === 0) return { stat: r.stat, trains: 0, met: true };
             const g = gainOf(r.stat);
             if (g === 0) { reachable = false; return { stat: r.stat, trains: Infinity, met: false }; }
@@ -4086,8 +4096,10 @@
     // effectiveness gained over N trains first ("3. No" to ranking by trains to the next point); keep "Train as" a
     // different role when it gains more ("4. Yes"). The gain is UNROUNDED working-stats effectiveness over N trains
     // (shown to two decimals so small gains don't read +0); "Train as" is the role whose +50 / +25 raises the home
-    // role's effectiveness most (a tie stays in the own role); "Meets requirements" = trains in the own role, against
-    // Torn's base requirements and the reported stats (never boosted). Tap a name for their stats against each
+    // role's effectiveness most (a tie stays in the own role); "Meets requirements" = trains in the own role to the
+    // BOOSTED cap (0.16.3: stat x wsBonusM() reaching Torn's requirement, as TornW3B counts it; the "short" flag still
+    // compares the reported stat with Torn's base requirement). User, Dec 31 2026: "Always use this boosted method for
+    // all effectiveness estimates." - every estimate goes through effPerStat / effPerStatRaw, which apply wsBonusM(). Tap a name for their stats against each
     // requirement. N = today's trains (max 20) when there are any, else the saved count (10 by default).
     const TRAIN_ABBR = { man: 'MAN', int: 'INT', end: 'END' };
     function effPerStatRaw(stat, req) {
@@ -4155,6 +4167,7 @@
                 `<b style="color:#4ade80 !important;">+${x.best.gain.toFixed(2)}</b>`,
                 own ? '<span class="z">own role</span>' : `<span style="color:#f0a020 !important;">${escapeHTML(x.best.pos)}</span>`,
                 !x.short.length ? '<span style="color:#4ade80 !important;">✓ met</span>'
+                    : x.trainsToReq === 0 ? '<span style="color:#f0c060 !important;">at the boosted cap</span>' + `<span class="sub">short ${x.short.map(r => TRAIN_ABBR[r.stat]).join(', ')} before the 20% HR bonus</span>`   // 0.16.3
                     : (x.trainsToReq === Infinity ? 'not by training' : fmt(x.trainsToReq) + ' trains') + `<span class="sub" style="color:#f87171 !important;">short ${x.short.map(r => TRAIN_ABBR[r.stat]).join(', ')}</span>`,
             ] }; });
         body.innerHTML = `<div class="tcd-cards" style="grid-template-columns:1fr 1fr;">${tile('Trains left today', trains !== undefined ? fmt(trains) : '—', 'amber')}${tile('Below requirements', belowN + ' of ' + list.length)}</div>
