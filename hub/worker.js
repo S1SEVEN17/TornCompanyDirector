@@ -3954,7 +3954,11 @@ const mp=ps.find(p=>/^manager$/i.test(String(p.ability||"").trim()));
 AS={pos,mgr:mp?String(mp.name||mp.title||"").trim():null,plan:data&&data.rosterPlan&&typeof data.rosterPlan==="object"?data.rosterPlan:null,
 err:co?"":(r.ok?"Torn's reference data has no positions for this company type.":(r.error||"Couldn't load the position requirements."))}}
 catch(e){AS={pos:{},plan:null,err:"Couldn't load the position requirements."}}ASLOAD=false;if(TAB==="employees"||TAB==="rankings")draw()}
-function asCfg(){const c=(AS&&AS.plan)||{};return {slots:c.slots||{},order:Array.isArray(c.order)?c.order:null,pins:c.pins||{},excluded:c.excluded||[],usePriority:c.usePriority===true}}
+/* Jan 1 2027: + mode ("max" / "priority" / "balance") and bal (the roles ticked for Balance role averages; null = every
+   role). usePriority stays for the script, which reads the same synced plan and knows only the first two modes - a plan
+   in balance mode reads there as Maximum total effectiveness (usePriority false). */
+function asCfg(){const c=(AS&&AS.plan)||{},mode=c.mode==="balance"?"balance":c.usePriority===true?"priority":"max";
+return {slots:c.slots||{},order:Array.isArray(c.order)?c.order:null,pins:c.pins||{},excluded:c.excluded||[],usePriority:mode==="priority",mode,bal:Array.isArray(c.bal)?c.bal:null}}
 function asReqs(p){if(!AS||!AS.pos)return [];const c=AS.pos[p];if(!c)return [];return ["man","int","end"].filter(s=>Number(c[s])>0).map(s=>({stat:s,req:Number(c[s])})).sort((a,b)=>b.req-a.req)}
 function asPositions(){return Object.keys(AS.pos).filter(p=>asReqs(p).length)}
 function asOrder(){const c=asCfg(),ps=asPositions(),o=(c.order||[]).filter(p=>ps.includes(p));ps.forEach(p=>{if(!o.includes(p))o.push(p)});return o}
@@ -4076,11 +4080,43 @@ const as=hungarian(val);others.forEach((e,i)=>{const j=as[i];if(j>=0){out.score+
 let best=null;if(mi>=0){const pinned=emps.filter(e=>c.pins[String(e.id)]===r),pool=pinned.length?pinned:emps.filter(e=>!c.pins[String(e.id)]);
 pool.forEach(e=>{const o=solve(e);if(!best||o.score>best.score)best=o})}
 if(!best)best=solve(null);
+/* Jan 1 2027 BALANCE ROLE AVERAGES. User: "I want to add a third optimization mode for the rosters. This will be based
+   on all roles having a total average effectiveness. Some roles, like Mill Operator have multiple employees, so this
+   would be the average of those employees, compared to the other roles. Prioritize distributing members between
+   selected roles to best match effectiveness." - chose "Make averages as even as possible" (even if the total drops),
+   "Tick roles to include", "Hub only". Starting from the maximum-total arrangement above (and from today's roster),
+   employees are swapped between seats (or with unassigned staff) while the gap between the highest and lowest average
+   of the ticked roles shrinks; a tie keeps the higher company total. Forced roles stay put; unticked roles only count
+   toward the total. Every try is scored with the same management estimate (whoever sits in the manager seat sets
+   everyone's bonus). Local search, so it is the best arrangement it finds - not proven optimal. */
+let balInfo=null;
+if(c.mode==="balance"){const inc=p=>!c.bal||c.bal.includes(p),broles=[...new Set(sl)].filter(inc);
+if(broles.length>=2){const N=sl.length,pinOk=(e,j)=>{const pn=e&&c.pins[String(e.id)];return !pn||pn===sl[j]};
+function evalA(A){const mg=mi>=0?A[mi]:null,M=mg?mgProj(mg,r,0,true,Mnow).tot:0,prs=A.map((e,j)=>{if(!e)return null;if(j===mi)return mgProj(e,r,0,true,Mnow)||{tot:0,base:0,mg:0};return mgProj(e,sl[j],M,false,Mnow)||{tot:0,base:0,mg:0}});
+const sum={},cnt={};let tot=0;sl.forEach((p,j)=>{const v=prs[j]?prs[j].tot:0;tot+=v;sum[p]=(sum[p]||0)+v;cnt[p]=(cnt[p]||0)+1});
+const av=broles.map(p=>sum[p]/cnt[p]);return {A,prs,tot,gap:Math.max(...av)-Math.min(...av),avg:broles.reduce((o,p,k)=>{o[p]=av[k];return o},{}),mg}}
+const better=(a,b)=>a.gap<b.gap-1e-9||(Math.abs(a.gap-b.gap)<=1e-9&&a.tot>b.tot+1e-9);
+function climb(A0){let cur=evalA(A0.slice()),extra=emps.filter(e=>!cur.A.includes(e)),imp=true,guard=0;
+while(imp&&guard++<60){imp=false;
+for(let i=0;i<N;i++)for(let j=i+1;j<N;j++){if(sl[i]===sl[j])continue;const a=cur.A[i],b=cur.A[j];if(!pinOk(b,i)||!pinOk(a,j))continue;const B=cur.A.slice();B[i]=b;B[j]=a;const t=evalA(B);if(better(t,cur)){cur=t;imp=true}}
+for(let i=0;i<N;i++)for(let x=0;x<extra.length;x++){const a=cur.A[i],b=extra[x];if(a&&c.pins[String(a.id)])continue;if(!pinOk(b,i))continue;const B=cur.A.slice();B[i]=b;const t=evalA(B);if(better(t,cur)){extra[x]=a;extra=extra.filter(Boolean);cur=t;imp=true}}}
+return cur}
+const fromBest=new Array(N).fill(null),taken=new Array(N).fill(false);if(best.cand&&mi>=0){fromBest[mi]=best.cand;taken[mi]=true}
+best.rows.forEach(x=>{if(!x.to||x.e===best.cand)return;for(let j=0;j<N;j++)if(!taken[j]&&sl[j]===x.to){fromBest[j]=x.e;taken[j]=true;break}});
+const fromNow=new Array(N).fill(null),tk2=new Array(N).fill(false);emps.forEach(e=>{for(let j=0;j<N;j++)if(!tk2[j]&&sl[j]===e.position&&pinOk(e,j)){fromNow[j]=e;tk2[j]=true;break}});
+const pinsFit=A=>emps.every(e=>{const pn=c.pins[String(e.id)];return !pn||A.some((x,j)=>x===e&&sl[j]===pn)});
+let win=climb(fromBest);if(pinsFit(fromNow)){const w2=climb(fromNow);if(better(w2,win))win=w2}
+const rowsB=[];win.A.forEach((e,j)=>{if(e)rowsB.push({e,to:sl[j],pr:win.prs[j]})});emps.forEach(e=>{if(!win.A.includes(e))rowsB.push({e,to:null,pr:null})});
+best={cand:win.mg,rows:rowsB};
+const nowAvg={};broles.forEach(p=>{const hs=OV.employees.filter(e=>e.position===p);nowAvg[p]=hs.length?hs.reduce((t,e)=>t+nowOf[String(e.id)].tot,0)/hs.length:null});
+const nv=broles.map(p=>nowAvg[p]).filter(v=>v!==null);
+balInfo={roles:broles.map(p=>({pos:p,seats:sl.filter(x=>x===p).length,now:nowAvg[p],nowN:OV.employees.filter(e=>e.position===p).length,after:win.avg[p]})),gapNow:nv.length>=2?Math.max(...nv)-Math.min(...nv):null,gapNew:win.gap}}
+else balInfo={tooFew:true}}
 const byId={};best.rows.forEach(x=>{byId[String(x.e.id)]=x});
 const rows=emps.map(e=>{const x=byId[String(e.id)]||{to:null,pr:null},nt=nowOf[String(e.id)],now=nt.tot,nw=x.pr?x.pr.tot:null;
 return {id:e.id,name:e.name||e.id,from:e.position||"—",to:x.to,nowEff:now,newEff:nw,delta:nw===null?null:nw-now,pinned:!!c.pins[String(e.id)],mgNow:nt.mg,mgNew:x.pr?x.pr.mg:null}});
 return {rows,slotList:sl,totalNow:rows.reduce((t,r)=>t+(r.nowEff||0),0),totalNew:rows.reduce((t,r)=>t+(r.newEff===null?0:r.newEff),0),unassigned:rows.filter(r=>!r.to).map(r=>r.name),
-mgRole:r,mgNow:rows.reduce((t,r)=>t+r.mgNow,0),mgNew:rows.reduce((t,r)=>t+(r.mgNew||0),0),mgr:best.cand?(best.cand.name||best.cand.id):null,mgSlots:sl.filter(p=>p===r).length}}
+mgRole:r,mgNow:rows.reduce((t,r)=>t+r.mgNow,0),mgNew:rows.reduce((t,r)=>t+(r.mgNew||0),0),mgr:best.cand?(best.cand.name||best.cand.id):null,mgSlots:sl.filter(p=>p===r).length,bal:balInfo}}
 /* save a director's plan into their synced settings (null = reset); a viewer's changes stay on screen only */
 async function asSave(plan){AS.plan=plan;
 if(asViewer()){ASMSG="Trying changes: nothing is saved, and "+ME.viewing.owner_name+"'s plan stays as it is.";draw();return}
@@ -4141,6 +4177,7 @@ const r=el("div","asbtns");r.style.alignItems="center";r.append(fb,el("span","di
 box.append(el("p","s","Rival work stats are usually hidden, so this compares role mix only; move suggestions are scored against your own employees' stats."));return box}
 function empSwitch(){const s=el("div","seg"),vs=[["current","Current roster"],["suggested","Suggested roster"]];if(!AS||mgRole())vs.push(["manager","Best manager"]);vs.forEach(x=>{const b=el("button",EV===x[0]?"on":"",x[1]);b.type="button";
 b.onclick=()=>{EV=x[0];try{localStorage.setItem("tcd_emp_view",x[0])}catch(e){}draw()};s.append(b)});return s}
+function fmt1(v){return (Math.round(v*10)/10).toLocaleString("en-US",{minimumFractionDigits:1,maximumFractionDigits:1})}
 function drawSuggested(){if(!AS){app.append(el("p","dim","Loading position requirements…"));if(!ASLOAD)asLoad();return}
 if(AS.err){app.append(el("p","dim",AS.err));return}
 const ps=asOrder();if(!ps.length){app.append(el("p","dim","No position requirements for this company type yet."));return}
@@ -4153,6 +4190,11 @@ g.append(tile("Slots configured",String(plan.slotList.length),"amber"),tile("Tot
 /* Dec 26 2026: management line ("Mgmt column + total line") - the estimated bonus total now and after, and who manages */
 if(plan.mgRole){const ms=el("div","strip"),dm=plan.mgNew-plan.mgNow;ms.append(el("span","tag am","Estimate"));
 const tx=el("span","dim","Management bonus "+plan.mgNow+" → ");tx.append(el("b",dm>0?"ok":dm<0?"bad":"","" +plan.mgNew),document.createTextNode(plan.mgr?" · "+plan.mgRole+": "+plan.mgr+(plan.mgSlots>1?" (only the best manager is counted)":""):" · no "+plan.mgRole+" in this plan, so no bonus"));ms.append(tx);app.append(ms)}
+/* Jan 1 2027: Balance role averages - each ticked role's average now and suggested, and the gap between them */
+if(plan.bal&&plan.bal.tooFew)app.append(el("p","bad","Tick at least two roles with slots to balance - until then this is the maximum-total roster."));
+if(plan.bal&&plan.bal.roles){const B=plan.bal,bs=el("div","strip");bs.append(el("span","tag am","Balance"));const bt=el("span","dim","Gap between role averages "+(B.gapNow===null?"—":fmt1(B.gapNow))+" → ");bt.append(el("b",B.gapNow!==null&&B.gapNew<B.gapNow?"ok":"",fmt1(B.gapNew)),document.createTextNode(" (highest role average minus lowest)"));bs.append(bt);app.append(bs);
+const bw=el("div","tw"),btb=el("table");btb.innerHTML="<tr><th class='l'>Role</th><th>Seats</th><th>Avg now</th><th>Avg suggested</th></tr>";
+B.roles.slice().sort((a,b)=>b.after-a.after).forEach(x=>{const tr=el("tr");tr.append(el("td","l",x.pos),el("td","",String(x.seats)+(x.nowN!==x.seats?" (now "+x.nowN+")":"")),el("td","dim",x.now===null?"—":fmt1(x.now)),el("td","",fmt1(x.after)));btb.append(tr)});bw.append(btb);app.append(bw)}
 const h=el("h2","","Assignment ");h.append(el("span","tag am",mv.length?mv.length+" move"+(mv.length===1?"":"s"):"already optimal"));app.append(h);
 const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Employee</th><th class='hide-s l'>From</th><th class='l'>To</th><th class='hide-s'>Eff now</th>"+(plan.mgRole?"<th class='hide-s'>Mgmt</th>":"")+"<th>Eff after</th><th>Δ</th></tr>";
 plan.rows.slice().sort((a,b)=>(b.delta==null?-1e9:b.delta)-(a.delta==null?-1e9:a.delta)).forEach(r=>{const id=String(r.id),pin=c.pins[id]||"",moved=r.to&&r.to!==r.from,tr=el("tr");
@@ -4171,24 +4213,29 @@ else app.append(el("p","dim","Set at least one role slot below to get a suggeste
 if(ASMSG)app.append(el("p",/^Couldn|^Those/.test(ASMSG)?"bad":"dim",ASMSG));
 const cols=el("div","cols c2r");cols.style.marginTop="6px";const left=el("div"),right=el("div");
 left.append(el("h2","","Benchmark vs higher-rated companies"),benchCard());
-right.append(el("h2","","Optimisation mode"));const sg=el("div","seg");[[false,"Maximum total effectiveness"],[true,"Respect role priority"]].forEach(x=>{const b=el("button",c.usePriority===x[0]?"on":"",x[1]);b.type="button";
-b.onclick=()=>{if(c.usePriority===x[0])return;const pl=asPlanCopy();pl.usePriority=x[0];asSave(pl)};sg.append(b)});right.append(sg);
-right.append(el("p","dim",c.usePriority?"Higher roles are protected: no seat in a role above your lowest-priority one ends up weaker than today (by total effectiveness). Only the lowest role in the list can give ground; within that, roles higher up are weighted more.":"Every role counts equally: the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected."));
-const h2=el("h2","",c.usePriority?"Role slots & priority ":"Role slots ");h2.append(el("span","dim",c.usePriority?"highest priority first":"order ignored in this mode"));right.append(h2);
-const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>Slots</th></tr>";const inputs={};
+right.append(el("h2","","Optimisation mode"));const sg=el("div","seg");sg.style.flexWrap="wrap";[["max","Maximum total effectiveness"],["priority","Respect role priority"],["balance","Balance role averages"]].forEach(x=>{const b=el("button",c.mode===x[0]?"on":"",x[1]);b.type="button";
+b.onclick=()=>{if(c.mode===x[0])return;const pl=asPlanCopy();pl.mode=x[0];pl.usePriority=x[0]==="priority";asSave(pl)};sg.append(b)});right.append(sg);
+right.append(el("p","dim",c.mode==="priority"?"Higher roles are protected: no seat in a role above your lowest-priority one ends up weaker than today (by total effectiveness). Only the lowest role in the list can give ground; within that, roles higher up are weighted more."
+:c.mode==="balance"?"The roles you tick are balanced: employees are spread so those roles' average effectiveness is as even as possible (the smallest gap between the highest and lowest role average), even if the company total drops. Unticked roles are still filled. When two arrangements are equally even, the higher total wins. Slot counts and forced roles are respected.":"Every role counts equally: the solver returns the arrangement with the highest total effectiveness. Slot counts are still respected."));
+const h2=el("h2","",c.usePriority?"Role slots & priority ":"Role slots ");h2.append(el("span","dim",c.usePriority?"highest priority first":c.mode==="balance"?"tick the roles to balance":"order ignored in this mode"));right.append(h2);
+const w=el("div","tw"),t=el("table");t.innerHTML="<tr><th>Position</th><th>Slots</th>"+(c.mode==="balance"?"<th>Balance</th>":"")+"</tr>";const inputs={};
 ps.forEach((p,i)=>{const tr=el("tr"),pc=el("td","l");
 if(c.usePriority){const mk=(lab,dir,dis)=>{const b=el("button","b5 ord",lab);b.type="button";b.disabled=dis;b.setAttribute("aria-label",(dir<0?"Move up: ":"Move down: ")+p);
 b.onclick=()=>{const o=asOrder(),k=o.indexOf(p);o.splice(k,1);o.splice(k+dir,0,p);const pl=asPlanCopy();pl.order=o;asSave(pl)};return b};
 pc.append(mk("▲",-1,i===0),mk("▼",1,i===ps.length-1),el("span","tag am","#"+(i+1)),document.createTextNode(" "))}
 pc.append(document.createTextNode(p));pc.append(el("span","sub","now: "+(cur[p]||0)+(c.usePriority?" · weight ×"+asWeight(p).toFixed(1):"")));
 const planned=c.slots[p],val=planned===undefined||planned===""?(cur[p]||0):planned,inp=el("input","slot");inp.type="number";inp.min="0";inp.max="50";inp.value=String(val);inp.setAttribute("aria-label","Slots: "+p);inputs[p]=inp;
-const sc=el("td");sc.append(inp);tr.append(pc,sc);t.append(tr)});w.append(t);right.append(w);
+const sc=el("td");sc.append(inp);tr.append(pc,sc);
+/* Jan 1 2027: Balance role averages - a tick per role (all ticked until you change one) */
+if(c.mode==="balance"){const bc=el("td"),cb=el("input");cb.type="checkbox";cb.checked=!c.bal||c.bal.includes(p);cb.setAttribute("aria-label","Balance "+p);cb.style.cssText="width:20px;height:20px;accent-color:#f0a020";
+cb.onchange=()=>{const pl=asPlanCopy(),all=ps.slice();let b2=pl.bal?pl.bal.slice():all;if(cb.checked){if(!b2.includes(p))b2.push(p)}else b2=b2.filter(x=>x!==p);pl.bal=b2;asSave(pl)};bc.append(cb);tr.append(bc)}
+t.append(tr)});w.append(t);right.append(w);
 const bt=el("div","asbtns"),ap=el("button","b1","Apply slots"),mi=el("button","b5","Match current roster"),rs=el("button","b3","Reset plan");[ap,mi,rs].forEach(b=>{b.type="button"});
 ap.onclick=()=>{const pl=asPlanCopy();ps.forEach(p=>{pl.slots[p]=Math.max(0,Number(inputs[p].value)||0)});asSave(pl)};
 mi.onclick=()=>{const pl=asPlanCopy();pl.slots={};ps.forEach(p=>{pl.slots[p]=cur[p]||0});asSave(pl)};
 rs.onclick=()=>{if(!confirm("Reset the roster plan (slots, priority order, forced roles)?"))return;asSave(null)};
 bt.append(ap,mi,rs);right.append(bt);cols.append(right,left);app.append(cols);
-app.append(el("p","s","Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan. Set a role in the To column to force that employee; leave it on auto to let the solver choose."+(mgRole()?" Management is estimated: each employee tried as "+mgRole()+" sets everyone's bonus (max 30 each, from their base effectiveness and the manager's total), and the best arrangement wins. Staying put under the same manager keeps Torn's own figure.":"")+" Planning options: "+(MGO.clean?"addiction and inactivity ignored":"addiction and inactivity counted")+", "+(MGO.settle?"everyone at full settled-in":"settled-in as it is today")+" - Eff now uses the same options, so Change is only what the moves do."))}
+app.append(el("p","s",(c.mode==="balance"?"Balance role averages starts from the maximum-total arrangement (solved exactly, Hungarian algorithm) and swaps employees between seats until the ticked roles' averages are as even as it can find - a search, so it is the best it found, not a proven best.":"Assignment is solved exactly (Hungarian algorithm) for maximum total effectiveness under your plan.")+" Set a role in the To column to force that employee; leave it on auto to let the solver choose."+(mgRole()?" Management is estimated: each employee tried as "+mgRole()+" sets everyone's bonus (max 30 each, from their base effectiveness and the manager's total), and the best arrangement wins. Staying put under the same manager keeps Torn's own figure.":"")+" Planning options: "+(MGO.clean?"addiction and inactivity ignored":"addiction and inactivity counted")+", "+(MGO.settle?"everyone at full settled-in":"settled-in as it is today")+" - Eff now uses the same options, so Change is only what the moves do."))}
 /* BEST MANAGER (Dec 26 2026). User: "Enable this equation into the script and HUB as a "Best Manager" selection, along
    with the amount of estimated management points they would add. Show examples of this." - approved layout: a third
    Employees view; tiles (manager now, best manager, Estimate check: "Keep it"); one row per employee tried as the
