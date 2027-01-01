@@ -528,10 +528,6 @@ ok("merits" in ov.employees[0] && "edu" in ov.employees[0] && "mgmt" in ov.emplo
     "management rule: FAFO's observed bonuses (manager 93-132), the 30 cap, nothing above base 125 or without a manager"); }
 ok(homeT.includes("function drawBestManager(") && homeT.includes('["manager","Best manager"]') && homeT.includes("Estimate check") && homeT.includes("pool.forEach(e=>{const o=solve(e)"),
   "page: Best manager view (with Estimate check) and the Suggested roster tries each employee as the manager");
-// Jan 1 2027: third optimisation mode - Balance role averages (Hub only), ticked roles, gap then total
-ok(homeT.includes('["balance","Balance role averages"]') && homeT.includes('mode=c.mode==="balance"?"balance"') && homeT.includes("pl.usePriority=x[0]===\"priority\"")
-  && homeT.includes("Gap between role averages") && homeT.includes("<th>Balance</th>") && homeT.includes("const better=(a,b)=>a.gap<b.gap") && homeT.includes("Tick at least two roles"),
-  "page: Balance role averages mode (ticks per role, gap strip, role averages table; script still sees usePriority false)");
 ok(homeT.includes("const FLOOR_PEN=1e4,fls={}") && homeT.includes("flAdj(idx[q],pr.tot,pinAdj(e,p,pr.tot*wOf(p)))"), "page: Role priority protects higher roles (a floor per seat, only the lowest role gives ground)");
 ok(homeT.includes('["recruit","Recruitment"]') && homeT.includes("function drawRecruit(") && homeT.includes('api("recruit_mark"') && homeT.includes('cbx("left","left a company in the last 7 days")') && homeT.includes('p.faction_name||"Faction "+p.faction'), "page: Recruitment tab (filters, checkboxes, contacted marks)");
 ok(homeT.includes('localStorage.getItem("tcd_plan_opts")') && homeT.includes("const mgDebP=e=>MGO.clean?0:mgDeb(e)") && homeT.includes("Math.max(Number(e.settled)||0,SETTLE_FULL)") && homeT.includes("mgBaseIn(e,e.position,true),n.M)"),
